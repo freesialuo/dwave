@@ -946,9 +946,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .ok()
                 .and_then(|overlap| watermark.checked_sub_signed(overlap))
         });
+        // Full scans use the narrow unassigned predicate, but an issue that
+        // gains an applicant leaves that result set, so incremental scans
+        // read the broader scope to see the change and drop it locally.
+        let incremental = RemoteQuery {
+            assigned_applicant: None,
+            ..remote.clone()
+        };
         while let Some(run) = &state.run {
+            let query = if run.kind == ScanKind::Incremental {
+                &incremental
+            } else {
+                remote
+            };
             let Some(result) =
-                self.request(|source| source.issues_page(remote, run.cursor.as_deref()))
+                self.request(|source| source.issues_page(query, run.cursor.as_deref()))
             else {
                 return Ok(false);
             };

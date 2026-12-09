@@ -514,6 +514,45 @@ fn unassigned_scope_pushes_wave_predicate_but_still_checks_github_assignees() ->
 }
 
 #[test]
+fn incremental_unassigned_sync_sees_newly_assigned_issues() -> Result<()> {
+    let mut store = Store::memory()?;
+    let free = issue("free", 300, false, RECENT);
+    let taken = issue("taken", 400, false, RECENT);
+    let mut now_taken = issue("taken", 400, false, "2026-11-24T16:05:00Z");
+    now_taken["assignedApplicant"] = json!({"id": "applicant"});
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![free.clone()]),
+        page(100, None, None, 2, vec![free.clone(), taken]),
+        page(100, None, None, 2, vec![now_taken, free]),
+    ]);
+    let filter = Filter {
+        assigned: Some(false),
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let first = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(ids(&first), ["free", "taken"]);
+    let second = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert!(!second.partial);
+    assert_eq!(ids(&second), ["free"]);
+    let pushed: Vec<_> = source
+        .queries()
+        .iter()
+        .map(|query| query.assigned_applicant)
+        .collect();
+    // Probe and full page stay narrow; the incremental page reads the
+    // broader scope so the newly assigned issue is refreshed.
+    assert_eq!(pushed, [Some(false), Some(false), None]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn warm_open_scope_serves_unassigned_queries_without_requests() -> Result<()> {
     let mut store = Store::memory()?;
     let mut wave_assigned = issue("wave-assigned", 500, false, RECENT);
