@@ -129,15 +129,15 @@ Run `dwave <command> --help` for full option details on any subcommand.
 
 **Built-in presets (`dwave preset list`):**
 
-| Preset | Filter | Approx. pages (fresh cache, program-wide) | Notes |
+| Preset | Filter | Cost on a fresh cache (program-wide) | Notes |
 |---|---|---|---|
-| `untouched` | `state=open`, `--never-applied`, `--no-pr` | ~38 | Open issues with no Wave PR link |
-| `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | ~25 | Same results as `unassigned` in practice (see below) |
-| `unassigned` | `state=open`, `--unassigned`, `--no-pr` | ~25 | Open unassigned issues with no Wave PR link |
-| `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | ~32 | Fits the default budget of 50 requests. Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
+| `untouched` | `state=open`, `--never-applied`, `--no-pr` | 1 page (passthrough); ~38 pages when synced (`--new-since-last`, `--full`, `--sort points\|created`) | Open issues with no Wave PR link |
+| `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | ~25 pages | Same results as `unassigned` in practice (see below) |
+| `unassigned` | `state=open`, `--unassigned`, `--no-pr` | ~25 pages | Open unassigned issues with no Wave PR link |
+| `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | ~32 pages | Fits the default budget of 50 requests. Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
 | `repo` | `state=open` | repository-dependent | Requires at least one `--repo OWNER/REPO` |
 
-Page counts are rough figures for the Stellar program (about 930 repositories and 8,000 open issues, 100 issues per page) and grow with the program. Adding a single `--repo OWNER/REPO` makes any preset cheap (about 2–3 requests on a fresh cache). Later runs within `listing_ttl` are free, and incremental syncs usually take a few requests.
+Page counts are rough figures for the Stellar program (about 930 repositories and 8,000 open issues, 100 issues per page) and grow with the program. Adding a single `--repo OWNER/REPO` makes any preset cheap (about 2–3 requests on a fresh cache). Later runs within `listing_ttl` are free, and incremental syncs usually take a few requests. `--unassigned` scopes fetch only Wave-unassigned issues, so an issue that gains an applicant can stay listed until the next full resync (`full_interval`, 24h), the same as `--no-pr` and `state=open` scopes.
 
 - **Applications are invisible.** The public API reports no applications (pending counts are always `0`, and `--has-applications` matches nothing), so `--pending`, `--never-applied` / `--has-applications`, and `open-pending-0` cannot tell whether anyone has applied. Check the issue on Wave before applying.
 - **Wave PR status lags GitHub.** In a sample of 238 untouched issues, about 4–6% already had an open GitHub PR that closes them (mostly days to two weeks old), because a new PR does not refresh the Wave issue. `issues` queries that filter on no PR (`--no-pr`, `untouched`, `unassigned`, `open-pending-0`) without `--github` add a warning (on `stderr`, or in `meta.warnings` with `--json`); verify candidates with `--github` before applying.
@@ -148,7 +148,7 @@ When saving a preset with `dwave preset save`, omitted `--state` defaults to `op
 
 ```sh
 dwave repos --search wallet --language Rust        # fuzzy over repo names; caches repo UUIDs
-dwave issues --repo owner/name --preset untouched  # ~2-3 requests instead of ~38 pages
+dwave issues --repo owner/name --preset high-value  # ~2-3 requests instead of ~34
 dwave issue show 'owner/name#123' --github         # confirm no open PR on GitHub
 dwave watch add 'owner/name#123'                   # track one issue, or poll the repo:
 dwave issues --repo owner/name --preset untouched --new-since-last
