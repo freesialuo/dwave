@@ -56,9 +56,10 @@ cargo run --release -p dwave -- --help
 dwave program use stellar
 dwave waves --current
 
-# Browse a cheap server-filtered preset, or inspect a custom query plan first.
-dwave issues --preset untouched --limit 20
-dwave issues --repo owner/repo --pending 0 --no-pr --explain
+# Find a repository, then query it (a single --repo keeps queries to a few requests).
+dwave repos --search wallet --language Rust
+dwave issues --repo owner/repo --preset untouched --limit 20
+dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
 # Inspect a specific issue with GitHub cross-checking, then watch it.
 dwave issue show 'owner/repo#123' --github
@@ -80,6 +81,7 @@ Run `dwave <command> --help` for full option details on any subcommand.
 | `dwave program show [<slug>]` | Show details for `<slug>` or the active program |
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
 | `dwave waves [--current]` | List waves in the selected program (`--current` filters to active waves) |
+| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks] [--limit <n>]` | List the program's repositories (default sort `issues`, default limit `20`, max `100`) |
 | `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale) |
 | `dwave sync [--scope <preset>] [filters] [--full] [--explain]` | Populate or refresh the local cache for a scope |
 | `dwave issue show <ref> [--github]` | Inspect one issue (with optional GitHub state, assignees, and timeline PRs) |
@@ -117,25 +119,42 @@ Run `dwave <command> --help` for full option details on any subcommand.
 
 **Server-pushed vs. local filters:**
 
-- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, `--search <text>`, plus a single `--repo <OWNER/REPO>` once its Wave repository UUID is known in cache.
-- **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned`, `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple `--repo <OWNER/REPO>` (OR), `--updated-since <dur>`, and `--sort points|created`.
+- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, `--search <text>` (fuzzy over issue title, body, and author, not repository name), `--unassigned` (pushed as "no Wave applicant assigned"; the local re-check also counts GitHub assignees), and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely.
+- **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned`, `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|created`.
 
 **Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query and the `local` filters applied to cached rows):**
 
 - **Passthrough**: When every active filter and sort is server-pushable (and `--full` / `--new-since-last` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`.
-- **Scoped sync**: When any predicate or sort requires local evaluation, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
+- **Scoped sync**: When any predicate or sort requires local evaluation, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. If a scope's full sync cannot fit the remaining budget, the error suggests a concrete value: rerun once with `--max-requests N` (later runs sync incrementally), or narrow with `--repo OWNER/REPO`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
 
 **Built-in presets (`dwave preset list`):**
 
-| Preset | Filter | Cost | Notes |
+| Preset | Filter | Approx. pages (fresh cache, program-wide) | Notes |
 |---|---|---|---|
-| `untouched` | `state=open`, `--never-applied`, `--no-pr` | `cheap` | Narrower than `--pending 0`: excludes issues with earlier withdrawn or rejected applications |
-| `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | `broad` | Includes issues with past non-pending applications; combine with `--repo` or raise `--max-requests` |
-| `unassigned` | `state=open`, `--unassigned`, `--no-pr` | `broad` | Open unassigned issues with no Wave PR link |
-| `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | `broad` | Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
-| `repo` | `state=open` | `repository-dependent` | Requires at least one `--repo OWNER/REPO` |
+| `untouched` | `state=open`, `--never-applied`, `--no-pr` | ~38 | Open issues with no Wave PR link |
+| `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | ~25 | Same results as `unassigned` in practice (see below) |
+| `unassigned` | `state=open`, `--unassigned`, `--no-pr` | ~25 | Open unassigned issues with no Wave PR link |
+| `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | ~32 | Fits the default budget of 50 requests. Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
+| `repo` | `state=open` | repository-dependent | Requires at least one `--repo OWNER/REPO` |
+
+Page counts are rough figures for the Stellar program (about 930 repositories and 8,000 open issues, 100 issues per page) and grow with the program. Adding a single `--repo OWNER/REPO` makes any preset cheap (about 2–3 requests on a fresh cache). Later runs within `listing_ttl` are free, and incremental syncs usually take a few requests.
+
+- **Applications are invisible.** The public API reports no applications (pending counts are always `0`, and `--has-applications` matches nothing), so `--pending`, `--never-applied` / `--has-applications`, and `open-pending-0` cannot tell whether anyone has applied. Check the issue on Wave before applying.
+- **Wave PR status lags GitHub.** In a sample of 238 untouched issues, about 4–6% already had an open GitHub PR that closes them (mostly days to two weeks old), because a new PR does not refresh the Wave issue. `issues` queries that filter on no PR (`--no-pr`, `untouched`, `unassigned`, `open-pending-0`) without `--github` add a warning (on `stderr`, or in `meta.warnings` with `--json`); verify candidates with `--github` before applying.
 
 When saving a preset with `dwave preset save`, omitted `--state` defaults to `open`; pass `--state all` to match any state.
+
+**Discover a repo, then narrow:**
+
+```sh
+dwave repos --search wallet --language Rust        # fuzzy over repo names; caches repo UUIDs
+dwave issues --repo owner/name --preset untouched  # ~2-3 requests instead of ~38 pages
+dwave issue show 'owner/name#123' --github         # confirm no open PR on GitHub
+dwave watch add 'owner/name#123'                   # track one issue, or poll the repo:
+dwave issues --repo owner/name --preset untouched --new-since-last
+```
+
+`dwave repos` shows each repository's open issue count, points remaining, and languages; it supports `--json` / `--ndjson`, is cached for `listing_ttl`, and honors `--fresh`, `--offline`, and `--max-requests`.
 
 ## JSON Output, Watch Events, and Automation
 
@@ -180,7 +199,7 @@ Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating
 - `github_changed` (`from`, `to`)
 - `disappeared` / `reappeared`
 
-The first successful `watch check` for an issue seeds its baseline snapshot without emitting changes. Similarly, `issues --new-since-last` seeds its baseline on the first complete run (returning no items) and delivers newly seen matches on subsequent runs, retaining any matches not yet delivered across pages.
+The first successful `watch check` for an issue seeds its baseline snapshot without emitting changes. Similarly, `issues --new-since-last` seeds its baseline on the first complete run (returning no items) and delivers newly seen matches on subsequent runs, retaining any matches not yet delivered across pages. Seeding a program-wide scope is heavy: `issues --preset untouched --new-since-last` took about 40 requests (~11 MB) on a fresh cache, then about 3 requests (~0.7 MB) per run afterwards. Add `--repo OWNER/REPO` for a narrow watch that seeds in a few requests, or give the seeding run a larger `--max-requests` if needed.
 
 ### Exit Codes & Scheduled Jobs
 
@@ -205,7 +224,7 @@ else
 fi
 ```
 
-Replace `watch check --github` with `issues --preset untouched --new-since-last` for scheduled discovery.
+Replace `watch check --github` with `issues --repo OWNER/REPO --preset untouched --new-since-last` for scheduled discovery. One job per repository keeps each run cheap; a program-wide job works too, but its first run uses about 40 of the default 50 requests, so seed it once by hand (with a larger `--max-requests` if the program has grown).
 
 ## Configuration & GitHub Access
 
