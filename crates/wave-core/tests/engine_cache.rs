@@ -1054,6 +1054,39 @@ fn failed_repo_lookup_falls_back_to_the_program_wide_scope() -> Result<()> {
 }
 
 #[test]
+fn repo_listed_without_a_uuid_falls_back_to_local_filtering() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut record = repo_record(REPO, REPO_UUID, 1, 0);
+    record["repo"]
+        .as_object_mut()
+        .expect("repo object")
+        .remove("id");
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(Some(REPO), 1, 100, false, vec![record]),
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("listed repository owner/repo without its UUID")));
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([

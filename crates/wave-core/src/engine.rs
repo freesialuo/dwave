@@ -343,14 +343,25 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
             self.store
                 .save_repo_ids(program_id, &page.data, Utc::now())?;
-            let found = page.data.iter().any(|record| {
-                repo_name(record).is_some_and(|name| name.eq_ignore_ascii_case(repo))
-                    && record["repo"]["id"]
+            let mut named = page
+                .data
+                .iter()
+                .filter(|record| {
+                    repo_name(record).is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                })
+                .peekable();
+            if named.peek().is_some() {
+                if named.any(|record| {
+                    record["repo"]["id"]
                         .as_str()
                         .is_some_and(|id| !id.is_empty())
-            });
-            if found {
-                return Ok(Vec::new());
+                }) {
+                    return Ok(Vec::new());
+                }
+                // The repository is in the program, but Wave omitted its UUID.
+                return Ok(vec![format!(
+                    "Wave listed repository {repo} without its UUID; filtering the program-wide listing locally"
+                )]);
             }
             if page.next_cursor.is_none() {
                 let slug = program_slug.trim().to_ascii_lowercase();

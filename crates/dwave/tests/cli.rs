@@ -674,7 +674,12 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
             };
             Ok(Page {
                 data: vec![
-                    record("small-id", "org/project-docs", 2, json!({ "Rust": 10 })),
+                    record(
+                        "small-id",
+                        "org/project-docs-with-a-name-longer-than-forty-characters",
+                        2,
+                        json!({ "Rust": 10 }),
+                    ),
                     record(
                         "project-id",
                         "org/project",
@@ -727,7 +732,11 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     assert!(lines[1].contains(" 19 "));
     assert!(lines[1].contains("24400"));
     assert!(lines[1].ends_with("Rust, TypeScript, CSS"));
-    assert!(lines[2].starts_with("org/project-docs"));
+    // Long names stay complete so they can be pasted into `issues --repo`.
+    assert!(
+        lines[2].starts_with("org/project-docs-with-a-name-longer-than-forty-characters "),
+        "{stdout}"
+    );
     assert!(lines[3].starts_with("2 of 7 repositories"));
 
     let mut json_args = args.to_vec();
@@ -743,7 +752,7 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     assert_eq!(listing["data"][0]["futureField"], "preserved");
     assert_eq!(
         listing["data"][1]["repo"]["gitHubRepoFullName"],
-        "org/project-docs"
+        "org/project-docs-with-a-name-longer-than-forty-characters"
     );
 
     json_args.pop();

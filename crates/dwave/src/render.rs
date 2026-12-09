@@ -298,7 +298,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 writeln!(
                     out,
                     "{:<40} {:>5} {:>11}  {}",
-                    fit(&cell(&row["repo"]["gitHubRepoFullName"]), 40),
+                    // Never truncate: the name is what `issues --repo` takes.
+                    cell(&row["repo"]["gitHubRepoFullName"]),
                     cell(&row["issueCount"]),
                     cell(&row["pointsRemaining"]),
                     fit(&languages(&row["repo"]["languages"]), 40),
