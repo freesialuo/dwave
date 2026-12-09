@@ -545,3 +545,86 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         json!([{ "issue_id": ISSUE_ID, "removed": true }])
     );
 }
+
+#[test]
+fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, ListingOptions},
+        filter::Filter,
+        source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
+    };
+
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            Ok(Page {
+                data: vec![json!({
+                    "id": ISSUE_ID, "state": "open", "title": "No PR yet",
+                    "waveProgramId": "stellar-id", "updatedAt": "2026-02-20T00:00:00Z",
+                    "prLink": null, "assignedApplicant": null, "gitHubIssueNumber": 77,
+                    "repo": {"gitHubRepoFullName": "org/project"},
+                })],
+                total: Some(1),
+                next_cursor: None,
+            })
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+    }
+
+    const LAG: &str = "Wave PR status can lag behind GitHub; verify with --github before applying";
+    let fixture = Fixture::new("no-pr-lag");
+    {
+        let mut store = fixture.store();
+        Engine::new(&mut store, &Source, EngineConfig::default())
+            .list("stellar", &Filter::default(), ListingOptions::default())
+            .unwrap();
+    }
+    let lag_warnings = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--offline", "--json"]);
+        let output = envelope(&fixture.run(&args), 0);
+        assert_eq!(output["data"][0]["title"], "No PR yet");
+        output["meta"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| *warning == LAG)
+            .count()
+    };
+    assert_eq!(lag_warnings(&["issues", "--no-pr"]), 1);
+    assert_eq!(lag_warnings(&["issues", "--preset", "unassigned"]), 1);
+    assert_eq!(lag_warnings(&["issues"]), 0);
+    assert_eq!(lag_warnings(&["issues", "--no-pr", "--github"]), 0);
+
+    let human = fixture.run(&["issues", "--no-pr", "--offline"]);
+    assert_status(&human, 0);
+    assert!(String::from_utf8_lossy(&human.stderr).contains(&format!("Warning: {LAG}")));
+    let empty = envelope(
+        &fixture.run(&[
+            "issues",
+            "--no-pr",
+            "--search",
+            "absent",
+            "--offline",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(empty["data"], json!([]));
+    assert!(!empty["meta"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|warning| warning == LAG));
+}

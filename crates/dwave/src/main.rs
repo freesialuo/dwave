@@ -288,6 +288,16 @@ impl<'a> App<'a> {
         });
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
+        // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
+        let listed = report
+            .data
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty());
+        if filter.has_pr == Some(false) && !args.github && listed {
+            report.meta.warnings.push(
+                "Wave PR status can lag behind GitHub; verify with --github before applying".into(),
+            );
+        }
         report.changed = changed;
         if let Some(issues) = report
             .data
