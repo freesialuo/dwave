@@ -599,7 +599,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             ),
             filter.plan(program_id.into(), None, options.sort, true),
         ];
-        for candidate in supersets {
+        // The unassigned predicate only narrows the download; a warm scope
+        // without it still holds every row the local check needs.
+        let unassigned_supersets = supersets
+            .clone()
+            .map(|mut candidate| {
+                candidate.remote.assigned_applicant = None;
+                candidate
+            })
+            .into_iter()
+            .filter(|_| planned.remote.assigned_applicant.is_some());
+        for candidate in supersets.into_iter().chain(unassigned_supersets) {
             if candidate.mode == planned.mode && candidate.remote == planned.remote {
                 continue;
             }
@@ -749,8 +759,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
+                        let spent = self.config.max_requests.saturating_sub(remaining);
+                        let suggested =
+                            (spent + estimate + estimate.div_ceil(20)).next_multiple_of(10);
                         bail!(
-                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; narrow filters (for example, --repo or --no-pr) or raise --max-requests"
+                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
                         );
                     }
                     Some(estimate) if estimate > remaining => {}

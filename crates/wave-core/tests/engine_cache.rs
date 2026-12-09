@@ -25,11 +25,15 @@ enum Reply {
     Issue(Option<Value>),
 }
 
-struct Fixture(RefCell<VecDeque<Reply>>);
+/// Scripted replies plus every listing query the engine sent.
+struct Fixture(RefCell<VecDeque<Reply>>, RefCell<Vec<RemoteQuery>>);
 
 impl Fixture {
     fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
-        Self(RefCell::new(replies.into_iter().collect()))
+        Self(
+            RefCell::new(replies.into_iter().collect()),
+            RefCell::default(),
+        )
     }
 
     fn next(&self) -> Reply {
@@ -41,6 +45,10 @@ impl Fixture {
 
     fn complete(&self) {
         assert!(self.0.borrow().is_empty(), "missing expected API request");
+    }
+
+    fn queries(&self) -> Vec<RemoteQuery> {
+        self.1.borrow().clone()
     }
 }
 
@@ -73,6 +81,7 @@ impl WaveSource for Fixture {
         assert_eq!(query.limit, limit);
         assert_eq!(query.search.as_deref(), search);
         assert_eq!(cursor, expected);
+        self.1.borrow_mut().push(query.clone());
         Ok(page)
     }
 
@@ -415,14 +424,101 @@ fn bounded_first_scope_probe_reports_cost_without_broad_scan() -> Result<()> {
         ..Filter::default()
     };
     let options = ListingOptions::default();
-    let error = engine.list("stellar", &filter, options).unwrap_err();
-    assert!(error.to_string().contains("90 page requests"));
+    let error = engine
+        .list("stellar", &filter, options)
+        .unwrap_err()
+        .to_string();
+    // Two of the default 50 requests went to the program and the probe:
+    // (2 + 90 + 5) rounded up to a multiple of ten.
+    assert!(error.contains("90 page requests"), "{error}");
+    assert!(error.contains("with 48 remaining"), "{error}");
+    assert!(error.contains("--max-requests 100 "), "{error}");
+    assert!(source
+        .queries()
+        .iter()
+        .all(|query| query.assigned_applicant == Some(false)));
     assert_eq!(
         engine
             .explain("stellar", &filter, options)?
             .estimated_requests,
         Some(90)
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn unassigned_scope_pushes_wave_predicate_but_still_checks_github_assignees() -> Result<()> {
+    let mut store = Store::memory()?;
+    let free = issue("free", 300, false, RECENT);
+    let mut github_assigned = issue("github-assigned", 400, false, RECENT);
+    github_assigned["assignees"] = json!([{"login": "someone"}]);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![free.clone()]),
+        page(100, None, None, 2, vec![free, github_assigned]),
+    ]);
+    let filter = Filter {
+        assigned: Some(false),
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let result = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert!(!result.partial);
+    assert_eq!(ids(&result), ["free"]);
+    assert_eq!(result.plan.remote.assigned_applicant, Some(false));
+    assert_eq!(result.plan.local.assigned, Some(false));
+    let queries = source.queries();
+    assert_eq!(queries.len(), 2);
+    assert!(queries
+        .iter()
+        .all(|query| query.assigned_applicant == Some(false)));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn warm_open_scope_serves_unassigned_queries_without_requests() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut wave_assigned = issue("wave-assigned", 500, false, RECENT);
+    wave_assigned["assignedApplicant"] = json!({"id": "applicant"});
+    let mut github_assigned = issue("github-assigned", 400, false, RECENT);
+    github_assigned["assignees"] = json!([{"login": "someone"}]);
+    let rows = vec![
+        wave_assigned,
+        github_assigned,
+        issue("free", 300, false, RECENT),
+        issue("small", 10, false, RECENT),
+    ];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 4, rows[..1].to_vec()),
+        page(100, None, None, 4, rows),
+    ]);
+    let options = ListingOptions {
+        sort: Sort::Points,
+        ..ListingOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let warm = engine.list("stellar", &Filter::default(), options)?;
+    assert_eq!(warm.total, 4);
+    assert_eq!(warm.plan.remote.assigned_applicant, None);
+
+    let high_value = Filter {
+        assigned: Some(false),
+        points: Some(Bounds {
+            min: Some(200),
+            max: None,
+        }),
+        ..Filter::default()
+    };
+    let result = engine.list("stellar", &high_value, options)?;
+    assert!(!result.partial);
+    assert_eq!(ids(&result), ["free"]);
+    assert_eq!(result.as_of, warm.as_of);
+    assert_eq!(result.plan.remote.assigned_applicant, None);
+    // The program and the warm scope's probe plus single page only.
+    assert_eq!(source.queries().len(), 2);
     source.complete();
     Ok(())
 }

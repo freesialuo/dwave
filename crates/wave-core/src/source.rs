@@ -23,6 +23,11 @@ pub struct RemoteQuery {
     pub state: Option<String>,
     pub has_applications: Option<bool>,
     pub has_pr: Option<bool>,
+    /// Wave's own `assignedApplicant` predicate (`applicantAssigned`). It
+    /// ignores GitHub assignees, so the remote set is a superset of the local
+    /// `assigned` filter. Omitted when unset so existing scope keys stay valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_applicant: Option<bool>,
     pub search: Option<String>,
     pub repo_id: Option<String>,
     pub sort_by: Option<String>,
@@ -35,6 +40,8 @@ impl RemoteQuery {
         self.program_id == requested.program_id
             && (self.state.is_none() || self.state == requested.state)
             && (self.has_pr.is_none() || self.has_pr == requested.has_pr)
+            && (self.assigned_applicant.is_none()
+                || self.assigned_applicant == requested.assigned_applicant)
             && (self.search.is_none() || self.search == requested.search)
             && (self.repo_id.is_none() || self.repo_id == requested.repo_id)
             // The remote predicate supplies application history when the row
@@ -143,6 +150,7 @@ impl WaveSource for HttpWaveSource {
         let mut url = self.endpoint(&["issues"]);
         let has_applications = query.has_applications.map(|value| value.to_string());
         let has_pr = query.has_pr.map(|value| value.to_string());
+        let assigned_applicant = query.assigned_applicant.map(|value| value.to_string());
         {
             let mut query_pairs = url.query_pairs_mut();
             query_pairs
@@ -152,6 +160,7 @@ impl WaveSource for HttpWaveSource {
                 ("state", query.state.as_deref()),
                 ("hasApplications", has_applications.as_deref()),
                 ("hasPr", has_pr.as_deref()),
+                ("applicantAssigned", assigned_applicant.as_deref()),
                 ("search", query.search.as_deref()),
                 ("repoId", query.repo_id.as_deref()),
                 ("sortBy", query.sort_by.as_deref()),
@@ -270,4 +279,57 @@ fn validate_segment(segment: &str) -> Result<()> {
         "invalid Wave endpoint identifier"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteQuery;
+
+    fn open_query() -> RemoteQuery {
+        RemoteQuery {
+            program_id: "program".into(),
+            state: Some("open".into()),
+            sort_by: Some("updatedAt".into()),
+            sort_order: Some("desc".into()),
+            limit: 100,
+            ..RemoteQuery::default()
+        }
+    }
+
+    #[test]
+    fn unset_assigned_applicant_keeps_existing_scope_keys() {
+        // Scope keys persisted before `assigned_applicant` existed.
+        let key = r#"{"program_id":"program","state":"open","has_applications":null,"has_pr":null,"search":null,"repo_id":null,"sort_by":"updatedAt","sort_order":"desc","limit":100}"#;
+        assert_eq!(serde_json::to_string(&open_query()).unwrap(), key);
+        assert_eq!(
+            serde_json::from_str::<RemoteQuery>(key).unwrap(),
+            open_query()
+        );
+        let unassigned = RemoteQuery {
+            assigned_applicant: Some(false),
+            ..open_query()
+        };
+        assert!(serde_json::to_string(&unassigned)
+            .unwrap()
+            .contains(r#""has_pr":null,"assigned_applicant":false,"search""#));
+    }
+
+    #[test]
+    fn assigned_applicant_scopes_cover_only_matching_requests() {
+        let any = open_query();
+        let unassigned = RemoteQuery {
+            assigned_applicant: Some(false),
+            ..open_query()
+        };
+        let assigned = RemoteQuery {
+            assigned_applicant: Some(true),
+            ..open_query()
+        };
+        assert!(any.covers(&any));
+        assert!(any.covers(&unassigned));
+        assert!(any.covers(&assigned));
+        assert!(unassigned.covers(&unassigned));
+        assert!(!unassigned.covers(&any));
+        assert!(!unassigned.covers(&assigned));
+    }
 }

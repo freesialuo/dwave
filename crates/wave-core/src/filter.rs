@@ -116,6 +116,9 @@ impl Filter {
                 state: self.constrained_state().map(str::to_ascii_lowercase),
                 has_applications: self.never_applied.map(|never| !never),
                 has_pr: self.has_pr,
+                // Wave's predicate ignores GitHub assignees, so only the
+                // unassigned side narrows safely; `local` keeps the exact check.
+                assigned_applicant: (self.assigned == Some(false)).then_some(false),
                 search: self.search.clone(),
                 repo_id,
                 sort_by: Some("updatedAt".into()),
