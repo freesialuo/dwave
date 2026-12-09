@@ -23,6 +23,11 @@ pub struct RemoteQuery {
     pub state: Option<String>,
     pub has_applications: Option<bool>,
     pub has_pr: Option<bool>,
+    /// Wave's own `assignedApplicant` predicate (`applicantAssigned`). It
+    /// ignores GitHub assignees, so the remote set is a superset of the local
+    /// `assigned` filter. Omitted when unset so existing scope keys stay valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_applicant: Option<bool>,
     pub search: Option<String>,
     pub repo_id: Option<String>,
     pub sort_by: Option<String>,
@@ -35,12 +40,57 @@ impl RemoteQuery {
         self.program_id == requested.program_id
             && (self.state.is_none() || self.state == requested.state)
             && (self.has_pr.is_none() || self.has_pr == requested.has_pr)
+            && (self.assigned_applicant.is_none()
+                || self.assigned_applicant == requested.assigned_applicant)
             && (self.search.is_none() || self.search == requested.search)
             && (self.repo_id.is_none() || self.repo_id == requested.repo_id)
             // The remote predicate supplies application history when the row
             // only carries a pending count.
             && self.has_applications == requested.has_applications
     }
+}
+
+/// Sort keys accepted by Wave's repository listing. Wave always sorts descending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoSort {
+    #[default]
+    Issues,
+    Stars,
+    Forks,
+}
+
+impl RepoSort {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Issues => "issueCount",
+            Self::Stars => "stargazersCount",
+            Self::Forks => "forksCount",
+        }
+    }
+
+    /// The sort value of a program-repository record.
+    pub fn value(self, record: &Value) -> Option<u64> {
+        match self {
+            Self::Issues => record["issueCount"].as_u64(),
+            Self::Stars => record["repo"]["stargazersCount"].as_u64(),
+            Self::Forks => record["repo"]["forksCount"].as_u64(),
+        }
+    }
+}
+
+/// Query for `GET /api/wave-programs/{id}/repos`, which paginates by page number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoQuery {
+    /// Wave's fuzzy match over repository names and descriptions.
+    pub search: Option<String>,
+    /// Primary languages; Wave matches any of them.
+    pub languages: Vec<String>,
+    /// `None` keeps Wave's own (search relevance) order.
+    pub sort: Option<RepoSort>,
+    pub limit: u32,
+    /// One-based page number.
+    pub page: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +105,12 @@ pub trait WaveSource {
     fn waves(&self, program_id: &str, limit: u32) -> Result<Vec<Wave>>;
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>>;
     fn issue(&self, id: &str) -> Result<Option<Issue>>;
+
+    /// List repositories enrolled in a program. Records keep Wave's JSON; the
+    /// page's `next_cursor` holds the next page number when there is one.
+    fn program_repos(&self, _program_id: &str, _query: &RepoQuery) -> Result<Page<Value>> {
+        bail!("this Wave source cannot list program repositories")
+    }
 
     /// Resolve the public issue title for a cold GitHub reference lookup.
     fn github_issue_title(&self, _repo: &str, _number: u64) -> Result<Option<String>> {
@@ -143,6 +199,7 @@ impl WaveSource for HttpWaveSource {
         let mut url = self.endpoint(&["issues"]);
         let has_applications = query.has_applications.map(|value| value.to_string());
         let has_pr = query.has_pr.map(|value| value.to_string());
+        let assigned_applicant = query.assigned_applicant.map(|value| value.to_string());
         {
             let mut query_pairs = url.query_pairs_mut();
             query_pairs
@@ -152,6 +209,7 @@ impl WaveSource for HttpWaveSource {
                 ("state", query.state.as_deref()),
                 ("hasApplications", has_applications.as_deref()),
                 ("hasPr", has_pr.as_deref()),
+                ("applicantAssigned", assigned_applicant.as_deref()),
                 ("search", query.search.as_deref()),
                 ("repoId", query.repo_id.as_deref()),
                 ("sortBy", query.sort_by.as_deref()),
@@ -200,6 +258,47 @@ impl WaveSource for HttpWaveSource {
             );
         }
         Ok(issue)
+    }
+
+    fn program_repos(&self, program_id: &str, query: &RepoQuery) -> Result<Page<Value>> {
+        validate_segment(program_id)?;
+        let page = query.page.max(1);
+        let mut url = self.endpoint(&["wave-programs", program_id, "repos"]);
+        {
+            let mut query_pairs = url.query_pairs_mut();
+            query_pairs
+                .append_pair("limit", &query.limit.clamp(1, PAGE_LIMIT).to_string())
+                .append_pair("page", &page.to_string());
+            if let Some(search) = query.search.as_deref() {
+                query_pairs.append_pair("search", search);
+            }
+            if !query.languages.is_empty() {
+                query_pairs.append_pair("primaryLanguages", &query.languages.join(","));
+            }
+            if let Some(sort) = query.sort {
+                query_pairs.append_pair("sortBy", sort.wire());
+            }
+        }
+
+        let result: WirePage<Value> = self
+            .get(url)?
+            .context("Wave repository listing was not found")?;
+        for record in &result.data {
+            ensure_record(record, "repository")?;
+        }
+        let pagination = result
+            .pagination
+            .context("Wave repository listing omitted pagination")?;
+        let next_cursor = match pagination.has_next_page {
+            Some(true) => Some((page + 1).to_string()),
+            Some(false) => None,
+            None => bail!("Wave repository pagination omitted completion metadata"),
+        };
+        Ok(Page {
+            data: result.data,
+            total: pagination.total,
+            next_cursor,
+        })
     }
 
     fn github_issue_title(&self, repo: &str, number: u64) -> Result<Option<String>> {
@@ -270,4 +369,57 @@ fn validate_segment(segment: &str) -> Result<()> {
         "invalid Wave endpoint identifier"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteQuery;
+
+    fn open_query() -> RemoteQuery {
+        RemoteQuery {
+            program_id: "program".into(),
+            state: Some("open".into()),
+            sort_by: Some("updatedAt".into()),
+            sort_order: Some("desc".into()),
+            limit: 100,
+            ..RemoteQuery::default()
+        }
+    }
+
+    #[test]
+    fn unset_assigned_applicant_keeps_existing_scope_keys() {
+        // Scope keys persisted before `assigned_applicant` existed.
+        let key = r#"{"program_id":"program","state":"open","has_applications":null,"has_pr":null,"search":null,"repo_id":null,"sort_by":"updatedAt","sort_order":"desc","limit":100}"#;
+        assert_eq!(serde_json::to_string(&open_query()).unwrap(), key);
+        assert_eq!(
+            serde_json::from_str::<RemoteQuery>(key).unwrap(),
+            open_query()
+        );
+        let unassigned = RemoteQuery {
+            assigned_applicant: Some(false),
+            ..open_query()
+        };
+        assert!(serde_json::to_string(&unassigned)
+            .unwrap()
+            .contains(r#""has_pr":null,"assigned_applicant":false,"search""#));
+    }
+
+    #[test]
+    fn assigned_applicant_scopes_cover_only_matching_requests() {
+        let any = open_query();
+        let unassigned = RemoteQuery {
+            assigned_applicant: Some(false),
+            ..open_query()
+        };
+        let assigned = RemoteQuery {
+            assigned_applicant: Some(true),
+            ..open_query()
+        };
+        assert!(any.covers(&any));
+        assert!(any.covers(&unassigned));
+        assert!(any.covers(&assigned));
+        assert!(unassigned.covers(&unassigned));
+        assert!(!unassigned.covers(&any));
+        assert!(!unassigned.covers(&assigned));
+    }
 }

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions};
 use wave_core::filter::{Bounds, Filter, Mode, Sort};
-use wave_core::source::{Page, RemoteQuery, WaveSource};
+use wave_core::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource};
 use wave_core::store::Store;
 
 const PROGRAM: &str = "program";
@@ -23,13 +23,33 @@ enum Reply {
         page: Page<Value>,
     },
     Issue(Option<Value>),
+    Repos {
+        search: Option<&'static str>,
+        page_number: u32,
+        limit: u32,
+        page: Page<Value>,
+    },
+    RepoBudget,
+    RepoError,
 }
 
-struct Fixture(RefCell<VecDeque<Reply>>);
+/// Scripted replies plus every listing query the engine sent.
+struct Fixture(RefCell<VecDeque<Reply>>, RefCell<Vec<RemoteQuery>>);
 
 impl Fixture {
     fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
-        Self(RefCell::new(replies.into_iter().collect()))
+        Self(
+            RefCell::new(replies.into_iter().collect()),
+            RefCell::default(),
+        )
+    }
+
+    fn repo_ids(&self) -> Vec<Option<String>> {
+        self.1
+            .borrow()
+            .iter()
+            .map(|query| query.repo_id.clone())
+            .collect()
     }
 
     fn next(&self) -> Reply {
@@ -41,6 +61,10 @@ impl Fixture {
 
     fn complete(&self) {
         assert!(self.0.borrow().is_empty(), "missing expected API request");
+    }
+
+    fn queries(&self) -> Vec<RemoteQuery> {
+        self.1.borrow().clone()
     }
 }
 
@@ -73,7 +97,28 @@ impl WaveSource for Fixture {
         assert_eq!(query.limit, limit);
         assert_eq!(query.search.as_deref(), search);
         assert_eq!(cursor, expected);
+        self.1.borrow_mut().push(query.clone());
         Ok(page)
+    }
+
+    fn program_repos(&self, program_id: &str, query: &RepoQuery) -> Result<Page<Value>> {
+        assert_eq!(program_id, PROGRAM);
+        match self.next() {
+            Reply::Repos {
+                search,
+                page_number,
+                limit,
+                page,
+            } => {
+                assert_eq!(query.search.as_deref(), search);
+                assert_eq!(query.page, page_number);
+                assert_eq!(query.limit, limit);
+                Ok(page)
+            }
+            Reply::RepoBudget => Err(BudgetExhausted.into()),
+            Reply::RepoError => anyhow::bail!("HTTP 500 from Wave API"),
+            _ => panic!("expected a different API request"),
+        }
     }
 
     fn issue(&self, _: &str) -> Result<Option<Value>> {
@@ -415,14 +460,140 @@ fn bounded_first_scope_probe_reports_cost_without_broad_scan() -> Result<()> {
         ..Filter::default()
     };
     let options = ListingOptions::default();
-    let error = engine.list("stellar", &filter, options).unwrap_err();
-    assert!(error.to_string().contains("90 page requests"));
+    let error = engine
+        .list("stellar", &filter, options)
+        .unwrap_err()
+        .to_string();
+    // Two of the default 50 requests went to the program and the probe:
+    // (2 + 90 + 5) rounded up to a multiple of ten.
+    assert!(error.contains("90 page requests"), "{error}");
+    assert!(error.contains("with 48 remaining"), "{error}");
+    assert!(error.contains("--max-requests 100 "), "{error}");
+    assert!(source
+        .queries()
+        .iter()
+        .all(|query| query.assigned_applicant == Some(false)));
     assert_eq!(
         engine
             .explain("stellar", &filter, options)?
             .estimated_requests,
         Some(90)
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn unassigned_scope_pushes_wave_predicate_but_still_checks_github_assignees() -> Result<()> {
+    let mut store = Store::memory()?;
+    let free = issue("free", 300, false, RECENT);
+    let mut github_assigned = issue("github-assigned", 400, false, RECENT);
+    github_assigned["assignees"] = json!([{"login": "someone"}]);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![free.clone()]),
+        page(100, None, None, 2, vec![free, github_assigned]),
+    ]);
+    let filter = Filter {
+        assigned: Some(false),
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let result = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert!(!result.partial);
+    assert_eq!(ids(&result), ["free"]);
+    assert_eq!(result.plan.remote.assigned_applicant, Some(false));
+    assert_eq!(result.plan.local.assigned, Some(false));
+    let queries = source.queries();
+    assert_eq!(queries.len(), 2);
+    assert!(queries
+        .iter()
+        .all(|query| query.assigned_applicant == Some(false)));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn incremental_unassigned_sync_sees_newly_assigned_issues() -> Result<()> {
+    let mut store = Store::memory()?;
+    let free = issue("free", 300, false, RECENT);
+    let taken = issue("taken", 400, false, RECENT);
+    let mut now_taken = issue("taken", 400, false, "2026-11-24T16:05:00Z");
+    now_taken["assignedApplicant"] = json!({"id": "applicant"});
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![free.clone()]),
+        page(100, None, None, 2, vec![free.clone(), taken]),
+        page(100, None, None, 2, vec![now_taken, free]),
+    ]);
+    let filter = Filter {
+        assigned: Some(false),
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let first = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(ids(&first), ["free", "taken"]);
+    let second = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert!(!second.partial);
+    assert_eq!(ids(&second), ["free"]);
+    let pushed: Vec<_> = source
+        .queries()
+        .iter()
+        .map(|query| query.assigned_applicant)
+        .collect();
+    // Probe and full page stay narrow; the incremental page reads the
+    // broader scope so the newly assigned issue is refreshed.
+    assert_eq!(pushed, [Some(false), Some(false), None]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn warm_open_scope_serves_unassigned_queries_without_requests() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut wave_assigned = issue("wave-assigned", 500, false, RECENT);
+    wave_assigned["assignedApplicant"] = json!({"id": "applicant"});
+    let mut github_assigned = issue("github-assigned", 400, false, RECENT);
+    github_assigned["assignees"] = json!([{"login": "someone"}]);
+    let rows = vec![
+        wave_assigned,
+        github_assigned,
+        issue("free", 300, false, RECENT),
+        issue("small", 10, false, RECENT),
+    ];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 4, rows[..1].to_vec()),
+        page(100, None, None, 4, rows),
+    ]);
+    let options = ListingOptions {
+        sort: Sort::Points,
+        ..ListingOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let warm = engine.list("stellar", &Filter::default(), options)?;
+    assert_eq!(warm.total, 4);
+    assert_eq!(warm.plan.remote.assigned_applicant, None);
+
+    let high_value = Filter {
+        assigned: Some(false),
+        points: Some(Bounds {
+            min: Some(200),
+            max: None,
+        }),
+        ..Filter::default()
+    };
+    let result = engine.list("stellar", &high_value, options)?;
+    assert!(!result.partial);
+    assert_eq!(ids(&result), ["free"]);
+    assert_eq!(result.as_of, warm.as_of);
+    assert_eq!(result.plan.remote.assigned_applicant, None);
+    // The program and the warm scope's probe plus single page only.
+    assert_eq!(source.queries().len(), 2);
     source.complete();
     Ok(())
 }
@@ -692,8 +863,11 @@ fn learning_repo_id_does_not_restart_an_unfinished_scope() -> Result<()> {
     matching["repo"]["id"] = json!("1d9c0e08-0a2d-477f-bafd-89e389039fc9");
     let mut other = issue("b", 2, false, RECENT);
     other["repo"]["gitHubRepoFullName"] = json!("another/repo");
+    // The gateway budget runs out on the repository lookup, so the first run
+    // falls back to the program-wide scope and learns the UUID from an issue.
     let source = Fixture::new([
         Reply::Program,
+        Reply::RepoBudget,
         page(1, None, None, 100, vec![matching.clone()]),
         page(100, None, Some("continue-broad"), 101, vec![matching]),
         page(100, Some("continue-broad"), None, 101, vec![other]),
@@ -704,17 +878,417 @@ fn learning_repo_id_does_not_restart_an_unfinished_scope() -> Result<()> {
     };
     let options = ListingOptions::default();
     let config = EngineConfig {
-        max_requests: 3,
+        max_requests: 4,
         ..EngineConfig::default()
     };
     let partial =
         Engine::new(&mut store, &source, config.clone()).list("stellar", &filter, options)?;
     assert!(partial.partial);
+    assert!(partial
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("before resolving repository")));
+    assert_eq!(partial.plan.remote.repo_id, None);
     let mut engine = Engine::new(&mut store, &source, config);
     let resumed = engine.list("stellar", &filter, options)?;
     assert!(!resumed.partial);
     assert_eq!(ids(&resumed), ["a"]);
     assert_eq!(ids(&engine.list("stellar", &filter, options)?), ["a"]);
+    source.complete();
+    Ok(())
+}
+
+const REPO_UUID: &str = "34cd190c-38d7-4de6-bc24-66a5682bc07c";
+
+fn repo_record(name: &str, id: &str, issues: u64, stars: u64) -> Value {
+    json!({
+        "id": format!("program-repo-{id}"),
+        "waveProgramId": PROGRAM,
+        "status": "approved",
+        "issueCount": issues,
+        "pointsRemaining": 1000,
+        "repo": {
+            "id": id,
+            "gitHubRepoFullName": name,
+            "languages": {"Rust": 10},
+            "stargazersCount": stars,
+        },
+    })
+}
+
+fn repos_reply(
+    search: Option<&'static str>,
+    page_number: u32,
+    limit: u32,
+    has_next: bool,
+    data: Vec<Value>,
+) -> Reply {
+    Reply::Repos {
+        search,
+        page_number,
+        limit,
+        page: Page {
+            total: Some(data.len() as u64),
+            data,
+            next_cursor: has_next.then(|| (page_number + 1).to_string()),
+        },
+    }
+}
+
+fn repo_issue(id: &str, points: u32) -> Value {
+    let mut value = issue(id, points, false, RECENT);
+    value["repo"]["id"] = json!(REPO_UUID);
+    value
+}
+
+#[test]
+fn cold_repo_filter_resolves_its_uuid_once_and_pushes_repo_id() -> Result<()> {
+    let mut store = Store::memory()?;
+    // Wave's fuzzy search also returns repositories with similar names.
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some("Owner/Repo"),
+            1,
+            100,
+            false,
+            vec![
+                repo_record("owner/repo-extra", "similar-id", 50, 0),
+                repo_record("other/owner-repo", "other-id", 40, 0),
+                repo_record("OWNER/REPO", REPO_UUID, 3, 0),
+            ],
+        ),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+        page(1, None, None, 1, vec![repo_issue("a", 5)]),
+        page(100, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec!["Owner/Repo".into()],
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let first = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(first.plan.mode, Mode::Passthrough);
+    assert_eq!(first.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(ids(&first), ["a"]);
+    assert!(!first.partial);
+
+    // A later scoped preset reuses the stored UUID without another lookup.
+    let high_value = Filter {
+        points: Some(Bounds {
+            min: Some(1),
+            max: None,
+        }),
+        ..filter.clone()
+    };
+    let scoped = engine.list("stellar", &high_value, ListingOptions::default())?;
+    assert_eq!(scoped.plan.mode, Mode::ScopedSync);
+    assert_eq!(scoped.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(ids(&scoped), ["a"]);
+    assert_eq!(source.repo_ids(), vec![Some(REPO_UUID.to_owned()); 3]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_lookup_continues_to_later_search_pages() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            true,
+            vec![repo_record("owner/repository", "similar-id", 9, 0)],
+        ),
+        repos_reply(
+            Some(REPO),
+            2,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 1, 0)],
+        ),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn failed_repo_lookup_falls_back_to_the_program_wide_scope() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::RepoError,
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("could not resolve repository owner/repo")));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_listed_without_a_uuid_falls_back_to_local_filtering() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut record = repo_record(REPO, REPO_UUID, 1, 0);
+    record["repo"]
+        .as_object_mut()
+        .expect("repo object")
+        .remove("id");
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(Some(REPO), 1, 100, false, vec![record]),
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("listed repository owner/repo without its UUID")));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn tight_budget_skips_the_repo_lookup_to_keep_the_listing_affordable() -> Result<()> {
+    let mut store = Store::memory()?;
+    // The program fetch leaves two requests: enough for the probe and one page,
+    // not for a repository search as well.
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, config).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing.warnings.iter().any(
+        |warning| warning.contains("request budget too small to resolve repository owner/repo")
+    ));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_lookup_stops_paging_before_it_spends_the_listing_budget() -> Result<()> {
+    let mut store = Store::memory()?;
+    // The program fetch leaves three requests: one search page, then the
+    // probe and one listing page. A second search page would starve the listing.
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            true,
+            vec![repo_record("owner/repository", "similar-id", 9, 0)],
+        ),
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        max_requests: 4,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, config).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing.warnings.iter().any(
+        |warning| warning.contains("request budget too small to resolve repository owner/repo")
+    ));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some("owner/missing"),
+            1,
+            100,
+            false,
+            vec![repo_record("owner/missing-fork", "similar-id", 2, 0)],
+        ),
+    ]);
+    let filter = Filter {
+        repos: vec!["owner/missing".into()],
+        ..Filter::default()
+    };
+    let error = Engine::new(&mut store, &source, EngineConfig::default())
+        .list("stellar", &filter, ListingOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "repository owner/missing is not in the Wave program stellar; find repositories with: dwave repos --search missing"
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn offline_explain_and_multi_repo_filters_do_not_resolve_remotely() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let single = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let explain = engine.explain("stellar", &single, ListingOptions::default())?;
+    assert_eq!(explain.remote.repo_id, None);
+
+    // Different repositories keep the program-wide scope with a local OR filter.
+    let several = Filter {
+        repos: vec![REPO.into(), "another/repo".into()],
+        ..Filter::default()
+    };
+    let listing = engine.list("stellar", &several, ListingOptions::default())?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..ListingOptions::default()
+    };
+    let cached = engine.list("stellar", &single, offline)?;
+    assert_eq!(cached.plan.remote.repo_id, None);
+    assert_eq!(ids(&cached), ["a"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_listing_is_cached_sorted_and_teaches_repo_ids() -> Result<()> {
+    let mut store = Store::memory()?;
+    let listed = vec![
+        repo_record("small/repo", "small-id", 1, 50),
+        repo_record(REPO, REPO_UUID, 9, 5),
+        repo_record("mid/repo", "mid-id", 4, 0),
+    ];
+    let source = Fixture::new([
+        Reply::Repos {
+            search: Some("repo"),
+            page_number: 1,
+            limit: 3,
+            page: Page {
+                data: listed,
+                total: Some(12),
+                next_cursor: Some("2".into()),
+            },
+        },
+        Reply::Program,
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let query = RepoQuery {
+        search: Some("  repo ".into()),
+        languages: vec!["Rust".into(), "rust".into()],
+        sort: Some(RepoSort::Issues),
+        limit: 3,
+        page: 1,
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let fetched = engine.repos(PROGRAM, &query, Freshness::Default)?;
+    let names: Vec<_> = fetched
+        .data
+        .data
+        .iter()
+        .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [REPO, "mid/repo", "small/repo"]);
+    assert_eq!(fetched.data.total, Some(12));
+    assert!(!fetched.partial);
+
+    // Within the TTL, and offline, the listing is served from the cache.
+    let cached = engine.repos(PROGRAM, &query, Freshness::Default)?;
+    assert_eq!(cached.data.data, fetched.data.data);
+    assert_eq!(
+        cached.as_of.map(|at| at.timestamp_millis()),
+        fetched.as_of.map(|at| at.timestamp_millis())
+    );
+    let offline = engine.repos(PROGRAM, &query, Freshness::Offline)?;
+    assert_eq!(offline.data.data.len(), 3);
+    let uncached = engine.repos(
+        PROGRAM,
+        &RepoQuery {
+            sort: Some(RepoSort::Stars),
+            ..query.clone()
+        },
+        Freshness::Offline,
+    )?;
+    assert!(uncached.partial && uncached.data.data.is_empty());
+
+    // Discovery already taught the UUID, so --repo needs no lookup request.
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
     source.complete();
     Ok(())
 }

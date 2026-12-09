@@ -4,7 +4,7 @@ mod render;
 use anyhow::{anyhow, Context, Result};
 use args::{
     CacheCommand, Cli, Command, ConfigCommand, FilterArgs, IssueCommand, IssuesArgs, PresetCommand,
-    ProgramCommand, SyncArgs, WatchCommand,
+    ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
@@ -20,7 +20,7 @@ use wave_core::{
     filter::Filter,
     gateway::{Gateway, HostPolicy},
     github::{GitHubClient, GitHubResult},
-    source::HttpWaveSource,
+    source::{HttpWaveSource, RepoQuery},
     store::Store,
     watch::{WatchEntry, Watcher},
 };
@@ -227,6 +227,7 @@ impl<'a> App<'a> {
                 Ok(report_for(View::Fields, refresh)?.program(program))
             }
             Command::Waves { current } => self.waves(program, *current),
+            Command::Repos(args) => self.repos(program, args),
             Command::Issues(args) => self.issues(program, args),
             Command::Sync(args) => self.sync(program, args),
             Command::Issue(IssueCommand::Show { reference, github }) => {
@@ -263,6 +264,34 @@ impl<'a> App<'a> {
         Ok(report_for(View::Waves, refresh)?.program(program))
     }
 
+    fn repos(&mut self, program: &str, args: &ReposArgs) -> Result<Report> {
+        let freshness = self.freshness;
+        let mut engine = self.engine();
+        let resolved = engine.program(program, freshness)?;
+        let id = issue_id(&resolved.data).context("program response missing its ID")?;
+        let query = RepoQuery {
+            search: args.search.clone(),
+            languages: args.languages.clone(),
+            sort: Some(args.sort.into()),
+            limit: args.limit,
+            page: 1,
+        };
+        let refresh = engine.repos(id, &query, freshness)?;
+        let count = refresh.data.data.len() as u64;
+        let total = refresh.data.total.unwrap_or(count).max(count);
+        let mut report = Report::new(View::Repos, Value::Array(refresh.data.data), refresh.as_of)
+            .program(program);
+        report.page = Some(render::Page {
+            page: 1,
+            limit: args.limit,
+            total,
+        });
+        report.meta.partial = refresh.partial || resolved.partial;
+        report.meta.warnings = refresh.warnings;
+        report.meta.warnings.extend(resolved.warnings);
+        Ok(report)
+    }
+
     fn issues(&mut self, program: &str, args: &IssuesArgs) -> Result<Report> {
         let filter = self.filter(args.preset.as_deref(), &args.filter)?;
         let options = ListingOptions {
@@ -288,6 +317,16 @@ impl<'a> App<'a> {
         });
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
+        // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
+        let listed = report
+            .data
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty());
+        if filter.has_pr == Some(false) && !args.github && listed {
+            report.meta.warnings.push(
+                "Wave PR status can lag behind GitHub; verify with --github before applying".into(),
+            );
+        }
         report.changed = changed;
         if let Some(issues) = report
             .data

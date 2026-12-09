@@ -1,13 +1,19 @@
 use crate::filter::{github_issue_number, issue_time, repo_name, Filter, Mode, Plan, Sort};
-use crate::source::{BudgetExhausted, Page, RemoteQuery, WaveSource, PAGE_LIMIT};
+use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
 use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
 const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// Wave's repository search is fuzzy and loosely ranked, so an exact
+/// `owner/repo` is not always on the first page.
+const REPO_LOOKUP_PAGES: u32 = 5;
+/// One repository-search request plus the listing's probe and first page.
+const REPO_LOOKUP_MIN_BUDGET: u64 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Freshness {
@@ -143,6 +149,13 @@ pub struct Listing {
     pub plan: Plan,
 }
 
+/// One page of Wave program-repository records, kept verbatim.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoPage {
+    pub data: Vec<Value>,
+    pub total: Option<u64>,
+}
+
 pub struct Engine<'a, S: WaveSource + ?Sized> {
     store: &'a mut Store,
     source: &'a S,
@@ -208,6 +221,170 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         }
         Ok(cached_value(cached, Vec::new(), false, "waves", ttl, now))
+    }
+
+    /// One page of a program's repositories, cached for the listing TTL.
+    /// Every returned repository also teaches the store its UUID for `--repo`.
+    pub fn repos(
+        &mut self,
+        program_id: &str,
+        query: &RepoQuery,
+        freshness: Freshness,
+    ) -> Result<Refresh<RepoPage>> {
+        ensure!(
+            (1..=PAGE_LIMIT).contains(&query.limit) && query.page > 0,
+            "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
+        );
+        let mut languages: Vec<_> = query
+            .languages
+            .iter()
+            .map(|language| language.trim().to_lowercase())
+            .filter(|language| !language.is_empty())
+            .collect();
+        languages.sort_unstable();
+        languages.dedup();
+        let query = RepoQuery {
+            search: query
+                .search
+                .as_deref()
+                .map(str::trim)
+                .filter(|search| !search.is_empty())
+                .map(str::to_owned),
+            languages,
+            ..query.clone()
+        };
+        let key = serde_json::to_string(&(program_id, &query))?;
+        let cached: Option<Cached<RepoPage>> = self.store.cached_repo_listing(&key)?;
+        let now = Utc::now();
+        let ttl = self.config.listing_ttl;
+        let as_of = cached.as_ref().map(|value| value.fetched_at);
+        if freshness.allows_fetch(as_of, ttl, now) {
+            match self.request(|source| source.program_repos(program_id, &query)) {
+                Some(result) => {
+                    let page = result?;
+                    let mut data = page.data;
+                    // Wave ignores sortBy=issueCount while searching; order the
+                    // page locally so every sort key behaves the same way.
+                    if let Some(sort) = query.sort {
+                        data.sort_by_key(|record| std::cmp::Reverse(sort.value(record)));
+                    }
+                    let data = RepoPage {
+                        data,
+                        total: page.total,
+                    };
+                    let now = Utc::now();
+                    self.store.save_repo_ids(program_id, &data.data, now)?;
+                    self.store.save_repo_listing(&key, &data, now)?;
+                    return Ok(Refresh::fetched(data, now));
+                }
+                None => {
+                    return Ok(cached_value(
+                        cached,
+                        RepoPage::default(),
+                        true,
+                        "repository listing",
+                        ttl,
+                        now,
+                    ))
+                }
+            }
+        }
+        Ok(cached_value(
+            cached,
+            RepoPage::default(),
+            false,
+            "repository listing",
+            ttl,
+            now,
+        ))
+    }
+
+    /// Learn the UUID of a single `--repo` so the listing can push `repoId`
+    /// instead of scanning the whole program. Returns warnings when it cannot.
+    fn resolve_repo(
+        &mut self,
+        program_id: &str,
+        program_slug: &str,
+        filter: &Filter,
+        freshness: Freshness,
+    ) -> Result<Vec<String>> {
+        let Some(repo) = filter.repos.first() else {
+            return Ok(Vec::new());
+        };
+        if freshness == Freshness::Offline
+            || filter
+                .repos
+                .iter()
+                .any(|name| !name.eq_ignore_ascii_case(repo))
+            || self.store.repo_id(program_id, repo)?.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let mut query = RepoQuery {
+            search: Some(repo.clone()),
+            limit: PAGE_LIMIT,
+            page: 1,
+            ..RepoQuery::default()
+        };
+        while query.page <= REPO_LOOKUP_PAGES {
+            // Before every search page, leave room for the listing itself (a
+            // probe and one page), so a lookup that yields no UUID cannot
+            // starve the local-filtering fallback.
+            if self.remaining() < REPO_LOOKUP_MIN_BUDGET {
+                return Ok(vec![format!(
+                    "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
+                )]);
+            }
+            let Some(result) = self.request(|source| source.program_repos(program_id, &query))
+            else {
+                return Ok(vec![format!(
+                    "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
+                )]);
+            };
+            // The lookup only narrows the scope; an unexpected response from
+            // the undocumented endpoint must not block the listing itself.
+            let page = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "could not resolve repository {repo} ({error:#}); filtering the program-wide listing locally"
+                    )])
+                }
+            };
+            self.store
+                .save_repo_ids(program_id, &page.data, Utc::now())?;
+            let mut named = page
+                .data
+                .iter()
+                .filter(|record| {
+                    repo_name(record).is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                })
+                .peekable();
+            if named.peek().is_some() {
+                if named.any(|record| {
+                    record["repo"]["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                }) {
+                    return Ok(Vec::new());
+                }
+                // The repository is in the program, but Wave omitted its UUID.
+                return Ok(vec![format!(
+                    "Wave listed repository {repo} without its UUID; filtering the program-wide listing locally"
+                )]);
+            }
+            if page.next_cursor.is_none() {
+                let slug = program_slug.trim().to_ascii_lowercase();
+                let hint = repo.rsplit('/').next().unwrap_or(repo);
+                bail!(
+                    "repository {repo} is not in the Wave program {slug}; find repositories with: dwave repos --search {hint}"
+                );
+            }
+            query.page += 1;
+        }
+        Ok(vec![format!(
+            "repository {repo} was not among the first {REPO_LOOKUP_PAGES} pages of Wave's repository search; filtering the program-wide listing locally"
+        )])
     }
 
     pub fn issue(
@@ -418,6 +595,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             });
         }
         let program_id = record_id(&program.data)?;
+        let resolution = self.resolve_repo(program_id, program_slug, filter, options.freshness)?;
         let mut plan = self.plan(program_id, filter, options)?;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
@@ -433,6 +611,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut state = initial.clone();
         let mut partial = program.partial;
         let mut warnings = program.warnings;
+        warnings.extend(resolution);
         let now = Utc::now();
 
         if options.freshness != Freshness::Offline
@@ -599,7 +778,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             ),
             filter.plan(program_id.into(), None, options.sort, true),
         ];
-        for candidate in supersets {
+        // The unassigned predicate only narrows the download; a warm scope
+        // without it still holds every row the local check needs.
+        let unassigned_supersets = supersets
+            .clone()
+            .map(|mut candidate| {
+                candidate.remote.assigned_applicant = None;
+                candidate
+            })
+            .into_iter()
+            .filter(|_| planned.remote.assigned_applicant.is_some());
+        for candidate in supersets.into_iter().chain(unassigned_supersets) {
             if candidate.mode == planned.mode && candidate.remote == planned.remote {
                 continue;
             }
@@ -749,8 +938,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
+                        let spent = self.config.max_requests.saturating_sub(remaining);
+                        let suggested =
+                            (spent + estimate + estimate.div_ceil(20)).next_multiple_of(10);
                         bail!(
-                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; narrow filters (for example, --repo or --no-pr) or raise --max-requests"
+                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
                         );
                     }
                     Some(estimate) if estimate > remaining => {}
@@ -775,9 +967,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .ok()
                 .and_then(|overlap| watermark.checked_sub_signed(overlap))
         });
+        // Full scans use the narrow unassigned predicate, but an issue that
+        // gains an applicant leaves that result set, so incremental scans
+        // read the broader scope to see the change and drop it locally.
+        let incremental = RemoteQuery {
+            assigned_applicant: None,
+            ..remote.clone()
+        };
         while let Some(run) = &state.run {
+            let query = if run.kind == ScanKind::Incremental {
+                &incremental
+            } else {
+                remote
+            };
             let Some(result) =
-                self.request(|source| source.issues_page(remote, run.cursor.as_deref()))
+                self.request(|source| source.issues_page(query, run.cursor.as_deref()))
             else {
                 return Ok(false);
             };
