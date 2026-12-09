@@ -43,6 +43,49 @@ impl RemoteQuery {
     }
 }
 
+/// Sort keys accepted by Wave's repository listing. Wave always sorts descending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoSort {
+    #[default]
+    Issues,
+    Stars,
+    Forks,
+}
+
+impl RepoSort {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Issues => "issueCount",
+            Self::Stars => "stargazersCount",
+            Self::Forks => "forksCount",
+        }
+    }
+
+    /// The sort value of a program-repository record.
+    pub fn value(self, record: &Value) -> Option<u64> {
+        match self {
+            Self::Issues => record["issueCount"].as_u64(),
+            Self::Stars => record["repo"]["stargazersCount"].as_u64(),
+            Self::Forks => record["repo"]["forksCount"].as_u64(),
+        }
+    }
+}
+
+/// Query for `GET /api/wave-programs/{id}/repos`, which paginates by page number.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoQuery {
+    /// Wave's fuzzy match over repository names and descriptions.
+    pub search: Option<String>,
+    /// Primary languages; Wave matches any of them.
+    pub languages: Vec<String>,
+    /// `None` keeps Wave's own (search relevance) order.
+    pub sort: Option<RepoSort>,
+    pub limit: u32,
+    /// One-based page number.
+    pub page: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page<T> {
     pub data: Vec<T>,
@@ -55,6 +98,12 @@ pub trait WaveSource {
     fn waves(&self, program_id: &str, limit: u32) -> Result<Vec<Wave>>;
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>>;
     fn issue(&self, id: &str) -> Result<Option<Issue>>;
+
+    /// List repositories enrolled in a program. Records keep Wave's JSON; the
+    /// page's `next_cursor` holds the next page number when there is one.
+    fn program_repos(&self, _program_id: &str, _query: &RepoQuery) -> Result<Page<Value>> {
+        bail!("this Wave source cannot list program repositories")
+    }
 
     /// Resolve the public issue title for a cold GitHub reference lookup.
     fn github_issue_title(&self, _repo: &str, _number: u64) -> Result<Option<String>> {
@@ -200,6 +249,47 @@ impl WaveSource for HttpWaveSource {
             );
         }
         Ok(issue)
+    }
+
+    fn program_repos(&self, program_id: &str, query: &RepoQuery) -> Result<Page<Value>> {
+        validate_segment(program_id)?;
+        let page = query.page.max(1);
+        let mut url = self.endpoint(&["wave-programs", program_id, "repos"]);
+        {
+            let mut query_pairs = url.query_pairs_mut();
+            query_pairs
+                .append_pair("limit", &query.limit.clamp(1, PAGE_LIMIT).to_string())
+                .append_pair("page", &page.to_string());
+            if let Some(search) = query.search.as_deref() {
+                query_pairs.append_pair("search", search);
+            }
+            if !query.languages.is_empty() {
+                query_pairs.append_pair("primaryLanguages", &query.languages.join(","));
+            }
+            if let Some(sort) = query.sort {
+                query_pairs.append_pair("sortBy", sort.wire());
+            }
+        }
+
+        let result: WirePage<Value> = self
+            .get(url)?
+            .context("Wave repository listing was not found")?;
+        for record in &result.data {
+            ensure_record(record, "repository")?;
+        }
+        let pagination = result
+            .pagination
+            .context("Wave repository listing omitted pagination")?;
+        let next_cursor = match pagination.has_next_page {
+            Some(true) => Some((page + 1).to_string()),
+            Some(false) => None,
+            None => bail!("Wave repository pagination omitted completion metadata"),
+        };
+        Ok(Page {
+            data: result.data,
+            total: pagination.total,
+            next_cursor,
+        })
     }
 
     fn github_issue_title(&self, repo: &str, number: u64) -> Result<Option<String>> {

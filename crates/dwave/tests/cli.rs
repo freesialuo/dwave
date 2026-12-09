@@ -545,3 +545,144 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         json!([{ "issue_id": ISSUE_ID, "removed": true }])
     );
 }
+
+#[test]
+fn repos_lists_cached_program_repositories_for_humans_and_machines() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, Freshness},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+    };
+
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            anyhow::bail!("fixture has no issue listing")
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+
+        fn program_repos(
+            &self,
+            program_id: &str,
+            query: &RepoQuery,
+        ) -> anyhow::Result<Page<Value>> {
+            assert_eq!(program_id, "stellar-id");
+            assert_eq!(query.search.as_deref(), Some("project"));
+            assert_eq!(query.languages, ["rust"]);
+            assert_eq!(query.sort, Some(RepoSort::Issues));
+            let record = |id: &str, name: &str, issues: u64, languages: Value| {
+                json!({
+                    "id": format!("program-repo-{id}"),
+                    "issueCount": issues,
+                    "pointsRemaining": 24400,
+                    "futureField": "preserved",
+                    "repo": { "id": id, "gitHubRepoFullName": name, "languages": languages },
+                })
+            };
+            Ok(Page {
+                data: vec![
+                    record("small-id", "org/project-docs", 2, json!({ "Rust": 10 })),
+                    record(
+                        "project-id",
+                        "org/project",
+                        19,
+                        json!({ "CSS": 5, "Rust": 900, "TypeScript": 100 }),
+                    ),
+                ],
+                total: Some(7),
+                next_cursor: Some("2".into()),
+            })
+        }
+    }
+
+    let fixture = Fixture::new("repos");
+    {
+        let mut store = fixture.store();
+        let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
+        engine.program("stellar", Freshness::Fresh).unwrap();
+        engine
+            .repos(
+                "stellar-id",
+                &RepoQuery {
+                    search: Some("project".into()),
+                    languages: vec!["Rust".into()],
+                    sort: Some(RepoSort::Issues),
+                    limit: 20,
+                    page: 1,
+                },
+                Freshness::Fresh,
+            )
+            .unwrap();
+    }
+    let args = [
+        "repos",
+        "--search",
+        "project",
+        "--language",
+        "Rust",
+        "--offline",
+    ];
+
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[0].starts_with("REPO"), "{stdout}");
+    assert!(lines[0].contains("OPEN") && lines[0].contains("POINTS LEFT"));
+    assert!(lines[0].ends_with("LANGUAGES"));
+    assert!(lines[1].starts_with("org/project "), "{stdout}");
+    assert!(lines[1].contains(" 19 "));
+    assert!(lines[1].contains("24400"));
+    assert!(lines[1].ends_with("Rust, TypeScript, CSS"));
+    assert!(lines[2].starts_with("org/project-docs"));
+    assert!(lines[3].starts_with("2 of 7 repositories"));
+
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let listing = envelope(&fixture.run(&json_args), 0);
+    assert_eq!(listing["meta"]["program"], "stellar");
+    assert_eq!(listing["meta"]["partial"], false);
+    assert_eq!(
+        listing["page"],
+        json!({ "page": 1, "limit": 20, "total": 7 })
+    );
+    assert_eq!(listing["data"][0]["repo"]["id"], "project-id");
+    assert_eq!(listing["data"][0]["futureField"], "preserved");
+    assert_eq!(
+        listing["data"][1]["repo"]["gitHubRepoFullName"],
+        "org/project-docs"
+    );
+
+    json_args.pop();
+    json_args.push("--ndjson");
+    let ndjson = fixture.run(&json_args);
+    assert_status(&ndjson, 0);
+    let records: Vec<Value> = String::from_utf8_lossy(&ndjson.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["data"][0]["repo"]["id"], "small-id");
+
+    // A different query is not cached; offline reports that instead of guessing.
+    let uncached = envelope(
+        &fixture.run(&["repos", "--sort", "stars", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(uncached["data"], json!([]));
+    assert_eq!(uncached["meta"]["partial"], true);
+
+    for limit in ["0", "101"] {
+        assert_status(&fixture.run(&["repos", "--limit", limit, "--offline"]), 2);
+    }
+}

@@ -9,7 +9,7 @@ use wave_core::gateway::{
     BudgetExhausted, Fetched, Gateway, GetRequest, HostPolicy, HttpResponse, HttpStatus,
     HttpTransport, Metrics, TransportError,
 };
-use wave_core::source::{HttpWaveSource, RemoteQuery, WaveSource};
+use wave_core::source::{HttpWaveSource, RemoteQuery, RepoQuery, RepoSort, WaveSource};
 
 struct RequestLog {
     url: Url,
@@ -150,6 +150,83 @@ fn recorded_wave_shapes_and_encoded_query_round_trip() -> Result<()> {
     .collect();
     assert_eq!(observed, expected);
     assert_eq!(requests[3].url.path(), format!("/api/issues/{issue_id}"));
+    Ok(())
+}
+
+#[test]
+fn program_repos_encodes_filters_and_uses_page_numbers() -> Result<()> {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/wave_api.json"))?;
+    let mut more = fixture["program_repos"].clone();
+    more["pagination"]["hasNextPage"] = json!(true);
+    let transport = FixtureTransport::new([
+        json_response(&fixture["program_repos"]),
+        json_response(&more),
+        json_response(&json!({"data": [{"repo": {}}], "pagination": {"hasNextPage": false}})),
+        json_response(&json!({"data": [], "pagination": {"total": 0}})),
+    ]);
+    let source = HttpWaveSource::with_base_url(transport.gateway(4), "https://wave.example/")?;
+    let program_id = fixture["program"]["id"].as_str().unwrap();
+
+    let page = source.program_repos(
+        program_id,
+        &RepoQuery {
+            search: Some("Example/Demo".into()),
+            limit: 400,
+            ..RepoQuery::default()
+        },
+    )?;
+    assert_eq!(
+        page.data,
+        fixture["program_repos"]["data"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+    );
+    assert_eq!(page.total, Some(2));
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(
+        page.data[0]["repo"]["id"],
+        "ec5256d8-5fa7-47ab-b7b8-72bd5e06454a"
+    );
+
+    let next = source.program_repos(
+        program_id,
+        &RepoQuery {
+            languages: vec!["rust".into(), "go".into()],
+            sort: Some(RepoSort::Stars),
+            limit: 20,
+            page: 3,
+            ..RepoQuery::default()
+        },
+    )?;
+    assert_eq!(next.next_cursor.as_deref(), Some("4"));
+
+    let missing_id = source.program_repos(program_id, &RepoQuery::default());
+    assert!(missing_id
+        .unwrap_err()
+        .to_string()
+        .contains("repository omitted its ID"));
+    let no_completion = source.program_repos(program_id, &RepoQuery::default());
+    assert!(no_completion
+        .unwrap_err()
+        .to_string()
+        .contains("omitted completion metadata"));
+    assert!(source.program_repos("..", &RepoQuery::default()).is_err());
+
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let path = format!("/api/wave-programs/{program_id}/repos");
+    assert_eq!(requests[0].url.path(), path);
+    assert_eq!(
+        requests[0].url.query(),
+        Some("limit=100&page=1&search=Example%2FDemo")
+    );
+    assert_eq!(requests[1].url.path(), path);
+    assert_eq!(
+        requests[1].url.query(),
+        Some("limit=20&page=3&primaryLanguages=rust%2Cgo&sortBy=stargazersCount")
+    );
+    assert_eq!(requests[2].url.query(), Some("limit=1&page=1"));
     Ok(())
 }
 

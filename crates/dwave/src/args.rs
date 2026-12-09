@@ -4,6 +4,7 @@ use wave_core::{
     config::{parse_duration, validate_filter},
     engine::Freshness,
     filter::{Bounds, Filter, Sort},
+    source::RepoSort,
 };
 
 #[derive(Parser)]
@@ -76,6 +77,8 @@ pub enum Command {
         #[arg(long)]
         current: bool,
     },
+    /// Find repositories in the selected program to pass to `issues --repo`.
+    Repos(ReposArgs),
     /// Refresh the cache for a query scope.
     Sync(SyncArgs),
     /// List issues in the selected program.
@@ -144,6 +147,42 @@ pub struct IssuesArgs {
     /// Show the query plan using cached estimates.
     #[arg(long)]
     pub explain: bool,
+}
+
+#[derive(Args)]
+pub struct ReposArgs {
+    /// Fuzzy-match repository names and descriptions (for example, owner/repo).
+    #[arg(long, value_name = "TEXT")]
+    pub search: Option<String>,
+
+    /// Limit to a primary language. Repeat to match any supplied language.
+    #[arg(long = "language", value_name = "LANG")]
+    pub languages: Vec<String>,
+
+    /// Sort by open issues, stars, or forks, descending.
+    #[arg(long, value_enum, default_value = "issues")]
+    pub sort: RepoSortArg,
+
+    /// Number of repositories to show, up to 100.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub limit: u32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum RepoSortArg {
+    Issues,
+    Stars,
+    Forks,
+}
+
+impl From<RepoSortArg> for RepoSort {
+    fn from(sort: RepoSortArg) -> Self {
+        match sort {
+            RepoSortArg::Issues => Self::Issues,
+            RepoSortArg::Stars => Self::Stars,
+            RepoSortArg::Forks => Self::Forks,
+        }
+    }
 }
 
 #[derive(Args)]

@@ -112,7 +112,15 @@ CREATE TABLE watch_observations (
     fetched_at INTEGER NOT NULL
 );";
 
-const MIGRATIONS: &[&str] = &[SCHEMA, DISCOVERY_RESULTS, WATCH_OBSERVATIONS];
+// Cached `dwave repos` pages, keyed by program and normalized query.
+const REPO_LISTINGS: &str = "
+CREATE TABLE repo_listings (
+    key TEXT PRIMARY KEY NOT NULL,
+    raw_json TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);";
+
+const MIGRATIONS: &[&str] = &[SCHEMA, DISCOVERY_RESULTS, WATCH_OBSERVATIONS, REPO_LISTINGS];
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -199,6 +207,7 @@ pub struct CacheStats {
     pub programs: u64,
     pub waves: u64,
     pub repos: u64,
+    pub repo_listings: u64,
     pub issues: u64,
     pub sync_scopes: u64,
     pub scope_memberships: u64,
@@ -214,6 +223,7 @@ pub struct PruneStats {
     pub programs: usize,
     pub waves: usize,
     pub repos: usize,
+    pub repo_listings: usize,
     pub issues: usize,
     pub sync_scopes: usize,
     pub stale_memberships: usize,
@@ -344,6 +354,50 @@ impl Store {
              WHERE waves.fetched_at <= excluded.fetched_at",
             program_id, data, now,
         )
+    }
+
+    pub(crate) fn cached_repo_listing<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<Cached<T>>> {
+        self.cached_metadata(
+            "SELECT raw_json, fetched_at FROM repo_listings WHERE key = ?1",
+            key,
+        )
+    }
+
+    pub(crate) fn save_repo_listing<T: Serialize + ?Sized>(
+        &self,
+        key: &str,
+        data: &T,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.save_metadata(
+            "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
+             WHERE repo_listings.fetched_at <= excluded.fetched_at",
+            key, data, now,
+        )
+    }
+
+    /// Learn repository UUIDs from program-repository records.
+    pub(crate) fn save_repo_ids(
+        &mut self,
+        program_id: &str,
+        records: &[Value],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for record in records {
+            let repo = &record["repo"];
+            let name = repo_name(record).filter(|name| !name.is_empty());
+            let id = repo["id"].as_str().filter(|id| !id.is_empty());
+            if let (Some(name), Some(id)) = (name, id) {
+                write_repo_id(&tx, program_id, name, id, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn cached_metadata<T: DeserializeOwned>(
@@ -678,6 +732,7 @@ impl Store {
             programs: count("programs")?,
             waves: count("waves")?,
             repos: count("repos")?,
+            repo_listings: count("repo_listings")?,
             issues: count("issues WHERE raw_json IS NOT NULL")?,
             sync_scopes: count("sync_state")?,
             scope_memberships: count("scope_membership")?,
@@ -698,6 +753,7 @@ impl Store {
             programs: tx.execute("DELETE FROM programs WHERE fetched_at < ?1", cutoff)?,
             waves: tx.execute("DELETE FROM waves WHERE fetched_at < ?1", cutoff)?,
             repos: tx.execute("DELETE FROM repos WHERE fetched_at < ?1", cutoff)?,
+            repo_listings: tx.execute("DELETE FROM repo_listings WHERE fetched_at < ?1", cutoff)?,
             stale_memberships: tx.execute(
                 "DELETE FROM scope_membership WHERE stale = 1 AND last_seen < ?1",
                 cutoff,
@@ -803,12 +859,23 @@ fn write_issue<'a>(
         ],
     )?;
     if let (Some(program_id), Some(name), Some(repo_id)) = (program_id, repo_name, repo_id) {
-        conn.execute(
-            "INSERT INTO repos VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(program_id, name) DO UPDATE SET id=excluded.id, fetched_at=excluded.fetched_at
-             WHERE repos.fetched_at <= excluded.fetched_at",
-            params![program_id, name, repo_id, now.timestamp_millis()],
-        )?;
+        write_repo_id(conn, program_id, name, repo_id, now)?;
     }
     Ok(id)
+}
+
+fn write_repo_id(
+    conn: &Connection,
+    program_id: &str,
+    name: &str,
+    repo_id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO repos VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(program_id, name) DO UPDATE SET id=excluded.id, fetched_at=excluded.fetched_at
+         WHERE repos.fetched_at <= excluded.fetched_at",
+        params![program_id, name, repo_id, now.timestamp_millis()],
+    )?;
+    Ok(())
 }
