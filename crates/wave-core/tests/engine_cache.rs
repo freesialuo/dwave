@@ -1087,6 +1087,38 @@ fn repo_listed_without_a_uuid_falls_back_to_local_filtering() -> Result<()> {
 }
 
 #[test]
+fn tight_budget_skips_the_repo_lookup_to_keep_the_listing_affordable() -> Result<()> {
+    let mut store = Store::memory()?;
+    // The program fetch leaves two requests: enough for the probe and one page,
+    // not for a repository search as well.
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, config).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing.warnings.iter().any(
+        |warning| warning.contains("request budget too small to resolve repository owner/repo")
+    ));
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([

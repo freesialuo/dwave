@@ -12,6 +12,8 @@ const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(500);
 /// Wave's repository search is fuzzy and loosely ranked, so an exact
 /// `owner/repo` is not always on the first page.
 const REPO_LOOKUP_PAGES: u32 = 5;
+/// One repository-search request plus the listing's probe and first page.
+const REPO_LOOKUP_MIN_BUDGET: u64 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Freshness {
@@ -317,6 +319,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             || self.store.repo_id(program_id, repo)?.is_some()
         {
             return Ok(Vec::new());
+        }
+        // Leave room for the listing itself (a probe and one page), so a lookup
+        // that yields no UUID cannot starve the local-filtering fallback.
+        if self.remaining() < REPO_LOOKUP_MIN_BUDGET {
+            return Ok(vec![format!(
+                "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
+            )]);
         }
         let mut query = RepoQuery {
             search: Some(repo.clone()),
