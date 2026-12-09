@@ -159,7 +159,8 @@ pub struct ReposArgs {
     #[arg(long = "language", value_name = "LANG")]
     pub languages: Vec<String>,
 
-    /// Sort by open issues, stars, or forks, descending.
+    /// Sort by open issues, stars, or forks, descending. With --search, this
+    /// orders Wave's best matches rather than the whole program.
     #[arg(long, value_enum, default_value = "issues")]
     pub sort: RepoSortArg,
 

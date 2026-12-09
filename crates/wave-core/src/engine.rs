@@ -331,7 +331,16 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
                 )]);
             };
-            let page = result?;
+            // The lookup only narrows the scope; an unexpected response from
+            // the undocumented endpoint must not block the listing itself.
+            let page = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "could not resolve repository {repo} ({error:#}); filtering the program-wide listing locally"
+                    )])
+                }
+            };
             self.store
                 .save_repo_ids(program_id, &page.data, Utc::now())?;
             let found = page.data.iter().any(|record| {

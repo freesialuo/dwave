@@ -30,6 +30,7 @@ enum Reply {
         page: Page<Value>,
     },
     RepoBudget,
+    RepoError,
 }
 
 struct Fixture(RefCell<VecDeque<Reply>>, RefCell<Vec<RemoteQuery>>);
@@ -110,6 +111,7 @@ impl WaveSource for Fixture {
                 Ok(page)
             }
             Reply::RepoBudget => Err(BudgetExhausted.into()),
+            Reply::RepoError => anyhow::bail!("HTTP 500 from Wave API"),
             _ => panic!("expected a different API request"),
         }
     }
@@ -888,6 +890,34 @@ fn repo_lookup_continues_to_later_search_pages() -> Result<()> {
         ListingOptions::default(),
     )?;
     assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn failed_repo_lookup_falls_back_to_the_program_wide_scope() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::RepoError,
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("could not resolve repository owner/repo")));
     source.complete();
     Ok(())
 }
