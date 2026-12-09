@@ -1119,6 +1119,45 @@ fn tight_budget_skips_the_repo_lookup_to_keep_the_listing_affordable() -> Result
 }
 
 #[test]
+fn repo_lookup_stops_paging_before_it_spends_the_listing_budget() -> Result<()> {
+    let mut store = Store::memory()?;
+    // The program fetch leaves three requests: one search page, then the
+    // probe and one listing page. A second search page would starve the listing.
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            true,
+            vec![repo_record("owner/repository", "similar-id", 9, 0)],
+        ),
+        page(1, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+        page(100, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let config = EngineConfig {
+        max_requests: 4,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, config).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id, None);
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing.warnings.iter().any(
+        |warning| warning.contains("request budget too small to resolve repository owner/repo")
+    ));
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([

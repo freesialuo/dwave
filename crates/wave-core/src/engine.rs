@@ -320,13 +320,6 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         {
             return Ok(Vec::new());
         }
-        // Leave room for the listing itself (a probe and one page), so a lookup
-        // that yields no UUID cannot starve the local-filtering fallback.
-        if self.remaining() < REPO_LOOKUP_MIN_BUDGET {
-            return Ok(vec![format!(
-                "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
-            )]);
-        }
         let mut query = RepoQuery {
             search: Some(repo.clone()),
             limit: PAGE_LIMIT,
@@ -334,6 +327,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             ..RepoQuery::default()
         };
         while query.page <= REPO_LOOKUP_PAGES {
+            // Before every search page, leave room for the listing itself (a
+            // probe and one page), so a lookup that yields no UUID cannot
+            // starve the local-filtering fallback.
+            if self.remaining() < REPO_LOOKUP_MIN_BUDGET {
+                return Ok(vec![format!(
+                    "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
+                )]);
+            }
             let Some(result) = self.request(|source| source.program_repos(program_id, &query))
             else {
                 return Ok(vec![format!(
