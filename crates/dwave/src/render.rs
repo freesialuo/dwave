@@ -19,6 +19,7 @@ pub enum View {
     Issues,
     Issue,
     Waves,
+    Repos,
     WatchList,
     WatchRemoved,
     Changes,
@@ -284,6 +285,37 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
+        View::Repos => {
+            heading(
+                out,
+                color,
+                &format!(
+                    "{:<40} {:>5} {:>11}  LANGUAGES",
+                    "REPO", "OPEN", "POINTS LEFT"
+                ),
+            )?;
+            for row in rows {
+                writeln!(
+                    out,
+                    "{:<40} {:>5} {:>11}  {}",
+                    fit(&cell(&row["repo"]["gitHubRepoFullName"]), 40),
+                    cell(&row["issueCount"]),
+                    cell(&row["pointsRemaining"]),
+                    fit(&languages(&row["repo"]["languages"]), 40),
+                )?;
+            }
+            if rows.is_empty() {
+                writeln!(out, "No matching repositories")?;
+            } else if let Some(page) = &report.page {
+                writeln!(
+                    out,
+                    "{} of {} repositories · use one with: dwave issues --repo OWNER/REPO",
+                    rows.len(),
+                    page.total
+                )?;
+            }
+            Ok(())
+        }
         View::WatchList => {
             heading(
                 out,
@@ -406,6 +438,31 @@ fn assignee(issue: &Value) -> String {
     } else {
         assignees.into_iter().collect::<Vec<_>>().join(", ")
     }
+}
+
+/// Wave reports languages as `{name: bytes}`; show the largest first.
+fn languages(value: &Value) -> String {
+    let mut names: Vec<(u64, String)> = match value {
+        Value::Object(languages) => languages
+            .iter()
+            .map(|(name, bytes)| (bytes.as_u64().unwrap_or(0), clean(name)))
+            .collect(),
+        Value::Array(languages) => languages
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|name| (0, clean(name)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        return "-".into();
+    }
+    names.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    names
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn pr_label(issue: &Value) -> &'static str {

@@ -118,5 +118,115 @@
     "excludedFromPendingApplicationLimit": false,
     "completedAt": null,
     "resolvedInWave": null
+  },
+  "program_repos": {
+    "data": [
+      {
+        "id": "680ab28f-8440-4341-9962-c653ad45eabd",
+        "waveProgramId": "a8858f1e-e6e8-401a-936c-8d94caab25dc",
+        "status": "approved",
+        "appliedAt": "2026-09-13T03:52:19.823Z",
+        "reviewedAt": "2026-10-12T17:04:24.628Z",
+        "rejectionReason": null,
+        "issueCount": 19,
+        "pointsUsed": 1400,
+        "pointsBudget": 25000,
+        "pointsRemaining": 23600,
+        "pointsBudgetOverride": null,
+        "orgPointsUsed": 1400,
+        "orgPointsBudget": 75000,
+        "orgPointsRemaining": 73600,
+        "repo": {
+          "id": "ec5256d8-5fa7-47ab-b7b8-72bd5e06454a",
+          "gitHubRepoName": "demo",
+          "gitHubRepoFullName": "example/demo",
+          "gitHubRepoUrl": "https://github.com/example/demo",
+          "description": "Fixture repository.",
+          "languages": {
+            "CSS": 1915,
+            "Dockerfile": 5147,
+            "JavaScript": 733,
+            "TypeScript": 1001711
+          },
+          "stargazersCount": 3,
+          "forksCount": 68,
+          "tags": []
+        },
+        "org": {
+          "id": "5e7a93cc-1341-4dc6-8ee8-a89a150e33ea",
+          "gitHubOrgId": 40,
+          "gitHubOrgLogin": "example",
+          "gitHubOrgName": null,
+          "gitHubOrgAvatarUrl": "https://avatars.example/40",
+          "accountType": "User"
+        },
+        "appliedBy": {
+          "id": "9f4c8a6b-0d24-484a-a727-c37804baaf47",
+          "gitHubUsername": "example",
+          "gitHubName": "Fixture Maintainer",
+          "gitHubAvatarUrl": "https://avatars.example/40"
+        },
+        "isFeatured": false,
+        "pointsMultiplier": 1,
+        "featuredAt": null,
+        "featuredBy": null
+      },
+      {
+        "id": "7c1d0e44-52b8-4f0b-9a55-3d0f4f3a1e21",
+        "waveProgramId": "a8858f1e-e6e8-401a-936c-8d94caab25dc",
+        "status": "approved",
+        "appliedAt": "2026-09-13T03:52:19.823Z",
+        "reviewedAt": "2026-10-12T17:04:24.628Z",
+        "rejectionReason": null,
+        "issueCount": 3,
+        "pointsUsed": 600,
+        "pointsBudget": 25000,
+        "pointsRemaining": 24400,
+        "pointsBudgetOverride": null,
+        "orgPointsUsed": 600,
+        "orgPointsBudget": 75000,
+        "orgPointsRemaining": 74400,
+        "repo": {
+          "id": "0b6f1f35-8d2e-4a8b-9d4e-6c1f2b7e9a10",
+          "gitHubRepoName": "demo-extras",
+          "gitHubRepoFullName": "example/demo-extras",
+          "gitHubRepoUrl": "https://github.com/example/demo-extras",
+          "description": "Fixture repository.",
+          "languages": {
+            "Rust": 52000,
+            "Shell": 900
+          },
+          "stargazersCount": 0,
+          "forksCount": 231,
+          "tags": []
+        },
+        "org": {
+          "id": "5e7a93cc-1341-4dc6-8ee8-a89a150e33ea",
+          "gitHubOrgId": 40,
+          "gitHubOrgLogin": "example",
+          "gitHubOrgName": null,
+          "gitHubOrgAvatarUrl": "https://avatars.example/40",
+          "accountType": "User"
+        },
+        "appliedBy": {
+          "id": "9f4c8a6b-0d24-484a-a727-c37804baaf47",
+          "gitHubUsername": "example",
+          "gitHubName": "Fixture Maintainer",
+          "gitHubAvatarUrl": "https://avatars.example/40"
+        },
+        "isFeatured": false,
+        "pointsMultiplier": 1,
+        "featuredAt": null,
+        "featuredBy": null
+      }
+    ],
+    "pagination": {
+      "page": 1,
+      "limit": 100,
+      "total": 2,
+      "totalPages": 1,
+      "hasNextPage": false,
+      "hasPreviousPage": false
+    }
   }
 }
