@@ -52,17 +52,18 @@ cargo run --release -p dwave -- --help
 ## Quick Start
 
 ```sh
-# Select a Wave program and view its active wave.
+# Select a Wave program and view its active wave (dates in local time, with a countdown).
 dwave program use stellar
 dwave waves --current
 
 # Find a repository, then query it (a single --repo keeps queries to a few requests).
 dwave repos --search wallet --language Rust
-dwave repos --limit 100 --page 2                      # page through every repository
+dwave repos --limit 100 --page 2                      # 0 requests once the catalogue is cached
 dwave issues --repo owner/repo --preset untouched --limit 20
 
 # Count open, unassigned, no-PR issues per repository (one 26-request sync, then free).
 dwave sync --scope unassigned
+dwave repos --sort available                          # rank repositories by available issues
 dwave issues --preset unassigned --group-by repo
 dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
@@ -85,8 +86,8 @@ Run `dwave <command> --help` for full option details on any subcommand.
 |---|---|
 | `dwave program show [<slug>]` | Show details for `<slug>` or the active program |
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
-| `dwave waves [--current]` | List waves in the selected program with their USD budget (`--current` filters to active waves) |
-| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks] [--limit <n>] [--page <n>]` | List the program's repositories with points multipliers and tags (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
+| `dwave waves [--current]` | List waves in the selected program with their USD budget, start and end in local time, and a countdown (`--current` filters to active waves) |
+| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks\|available\|weighted] [--limit <n>] [--page <n>]` | List the program's repositories with open and available issue counts, points left, multipliers, and tags, sorted over every matching repository (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
 | `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale) |
 | `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set |
 | `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
@@ -122,21 +123,31 @@ Run `dwave <command> --help` for full option details on any subcommand.
 
 To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
 
+**Waves.** The `dwave waves` table has the columns `WAVE`, `STATUS`, `BUDGET`, `START`, `END`, and `WHEN`. `START` and `END` are in the machine's local time zone as `YYYY-MM-DD Ddd HH:MM ±HH:MM` (each date carries its own offset, so rows on either side of a daylight-saving change can differ). `WHEN` says where now falls: `starts in …`, `ends in …`, `started … ago`, or `ended … ago` (rounded down to `Nd Hh`, `Hh Mm`, `Mm`, or `<1m`), or `-` when neither date is known. A footer names the current local offset. `--json` and `--ndjson` keep Wave's raw UTC `startDate` and `endDate`. When no wave is active, `waves --current` prints `No matching waves`.
+
 ### Filtering, Presets, and Query Modes
 
-`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
+`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`, descending; ties fall back to the other timestamp, then repository name, issue number, and Wave ID, and issues without points sort last under `points`; a passthrough page listing keeps Wave's order), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
 
 **Server-pushed vs. local filters:**
 
-- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely, and `--explain` (which makes no requests) shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
+- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely. `--explain` resolves the UUID only when it has to measure a scope of unknown size (see below); otherwise, and always with `--offline`, it shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
 - **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned` (`--unassigned` also narrows the synced scope to issues with no Wave applicant assigned; the local check also counts GitHub assignees), `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|created`.
 
 **Title search.** `issues --search TEXT` matches a case-insensitive, literal substring of the issue title. For example, `--search Card` matches `ProposalCard`. Use a single `--repo OWNER/REPO` to keep the scan small. Searches share cached listings across keywords. A complete program-wide search with `--all` can exceed the default request budget, so use `--explain` to inspect its cost.
 
-**Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query, the `local` filters applied to cached rows, the estimated requests, whether the cache is fresh, what the next run would fetch, and the request budget):**
+**Execution modes (inspect with `--explain`, described below):**
 
 - **Passthrough**: When every active filter and sort is server-pushable (and `--full`, `--new-since-last`, `--group-by`, and `--all` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`. A paged program-wide title search scans issues in update order until it confirms a match on the next page, exhausts the scope, or reaches its request budget. After a budget stop, repeat the query to continue from the saved cursor. For a paged program-wide search, `--fresh` restarts at the newest issues.
 - **Scoped sync**: For repository title searches, whole-set queries, and filters or sorts that require a synced listing, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. If a scope's full sync cannot fit the remaining budget, the error suggests a concrete value: rerun once with `--max-requests N` (later runs sync incrementally), or narrow with `--repo OWNER/REPO`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
+
+**Explaining a query (`--explain` on `issues` and `sync`).** The plan lists the mode, the `remote` query, the `local` filters applied to cached rows, the scope's size, whether the cache is fresh, what the next run would fetch and what that costs, and the request budget. Size and cost are reported separately:
+
+- `Full sync size: N pages (M issues in scope)` is what a complete sync of the scope takes (`Uncached fetch size: N pages` for a passthrough listing), whatever the cache holds.
+- `Next run:` is what the next run would actually spend: `0 requests (cache is fresh)`, a page or two for an incremental sync, or a full sync plus any program record, `--repo` lookup, and size probe it still needs. When a full sync will not fit the budget, it adds `exceeds the request budget, rerun with --max-requests S`.
+- `Measured with: N requests (stored for the next run: …)` appears only when the explain itself made requests.
+
+Before spending a request, `--explain` uses what the cache already knows: the scope's own stored probe, the exact total of a cached page listing with the same filters, or an upper bound (`at most`) from a broader cached scope. A scoped sync whose next run is a full sync of unknown (or only bounded) size is then measured with one `limit=1` probe request, plus the program record if it was never cached and usually one repository lookup for a single `--repo` whose UUID is unknown. These requests count against `--max-requests` and are stored, so a run within `listing_ttl` does not repeat them and the measurement costs nothing extra overall; a probe that finds a never-synced scope empty has already synced it. Passthrough listings and scopes of known size are never probed, and `--offline --explain` never makes a request (an unmeasured scope then shows `Full sync size: unknown`). For example, all open Stellar issues take about 81 pages: a cold `dwave issues --state open --sort points --explain` spends 2 requests (program record and probe) and suggests `--max-requests 90`, after which the run spends 81 requests. If a real run hits the same limit, its error reads `scope needs about N page requests …; rerun once with --max-requests S`, and the rerun does not probe again within `listing_ttl`.
 
 **Built-in presets (`dwave preset list`):**
 
@@ -165,19 +176,33 @@ dwave watch add 'owner/name#123'                   # track one issue, or poll th
 dwave issues --repo owner/name --preset untouched --new-since-last
 ```
 
-`dwave repos` shows each repository's open issue count, points remaining, points multiplier, languages, and tags; it supports `--json` / `--ndjson`, is cached for `listing_ttl` per page, and honors `--fresh`, `--offline`, and `--max-requests`. Each page costs one request (at most `--limit 100` repositories); the footer and the JSON `page` object (`pages`, `next_page`) say which `--page` to request next.
+`dwave repos` shows one row per repository with these columns (`-` means unknown, `0` a known zero; the `REPO` column widens to the longest name and is never truncated):
+
+| Column | Meaning |
+|---|---|
+| `ALL OPEN` | Wave's own count of the repository's open issues (`issueCount`), including assigned issues and issues that already have a PR |
+| `AVAILABLE` | Open issues with no assignee and no Wave PR link, counted from the cached `unassigned` scope; `-` until that scope is completely synced |
+| `WEIGHTED PTS` | Points of those available issues times the repository's multiplier |
+| `POINTS LEFT` | The repository's remaining points budget (`pointsRemaining`) |
+| `MULT` | The repository's points multiplier |
+
+`AVAILABLE` relies on Wave's PR flag, which can lag GitHub (see **Wave PR status lags GitHub** above), so it can include issues that already have an open PR on GitHub.
+
+`dwave repos` fetches every repository matching the program, `--search`, and `--language` (one request per 100 repositories, plus the program record when it is not cached: about 11 requests for Stellar's ~930 repositories on a cold cache), sorts that whole set locally, and then pages it. `--sort issues|stars|forks|available|weighted` orders by `ALL OPEN`, stars, forks, `AVAILABLE`, or `WEIGHTED PTS`, all descending (ties fall back to the other availability column for `available` and `weighted`, then `ALL OPEN`, then the name), so `--search` results are ranked the same way as the whole program. `--limit` sets the page size (1–100) and `--page N` continues exactly where page N-1 stopped; the footer and the JSON `page` object (`total` repositories sorted, `pages`, `next_page`) say which `--page` to request next. The catalogue is cached for `listing_ttl` per program, search, and language set, so changing `--sort`, `--limit`, or `--page` afterwards costs 0 requests.
+
+`--sort issues`, `stars`, and `forks` never request issues: they read `AVAILABLE` and `WEIGHTED PTS` from the cache, and when those counts are older than `listing_ttl` they still show them with an "as of" warning. Fill or refresh them with `dwave sync --scope unassigned` (the same scope as `dwave sync --unassigned --no-pr`; about 26 requests on a cold Stellar cache, incremental afterwards). `--sort available` and `--sort weighted` sync that scope themselves first (about 37 requests in all on a cold Stellar cache, within the default budget of 50); if the budget cannot cover the sync, the command fails with a `--max-requests` suggestion and the catalogue stays cached. If the budget runs out partway through the catalogue, the result is marked partial with a warning saying how many repositories were listed and sorted; rerun without `--fresh` to continue from the next upstream page. `repos` supports `--json` / `--ndjson`, `--fresh` refetches the catalogue, and `--offline` serves the cached one (an unfinished one as partial).
 
 **Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
 
 ```sh
-dwave issues --preset unassigned --group-by repo --explain  # cost, cache state, and budget; no requests
+dwave issues --preset unassigned --group-by repo --explain  # size, next-run cost, budget; at most 2 requests
 dwave sync --scope unassigned                               # ~26 requests on a fresh cache
 dwave issues --preset unassigned --group-by repo            # 0 requests: issues, points, weighted points per repo
 dwave issues --preset unassigned --repo owner/name          # 0 requests: drill into one repository
 dwave --ndjson issues --preset unassigned --all             # every matching issue, one envelope per line
 ```
 
-Groups are ordered by issue count; `--limit` / `--page` page the groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
+Groups are ordered by issue count, then weighted points, then name; with `--sort points` by total points (then weighted points and issue count), and with `--sort updated` or `--sort created` by each group's most recently updated or created issue. This costs no extra requests. `--limit` / `--page` page the sorted groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
 
 ## JSON Output, Watch Events, and Automation
 
@@ -210,6 +235,16 @@ Passing `--json` outputs a single JSON document; `--ndjson` emits one envelope p
 ```
 
 For title searches, `page.total_exact: false` means `total` counts confirmed matches so far and `pages` is a lower bound. The field is omitted once the total is exact. A search advertises `next_page` only after confirming a match on that page. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
+
+`dwave repos` records are Wave's program-repository records with one added field, `dwave_available`: `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
+
+With `--explain`, `data` is the plan. `estimated_requests` is the page requests of a full sync of the scope (or of an uncached passthrough listing), not the cost of the next run. Explain-only fields, omitted when they do not apply:
+
+- `estimate_basis`: where the size comes from: `probe` (a stored probe within `listing_ttl` that the next full sync reuses), `scope` (the probe of this scope's last full sync, or an expired one), `listing` (a cached page listing with the same filters), or `upper_bound` (a broader cached scope, so the size is an upper bound).
+- `estimated_issues`: the issue total behind the size.
+- `next_run`: `{"requests", "bound", "program", "repo_lookup", "probe", "pages"}`, the requests the next run would make in all and by kind; `bound` is `exact`, `about`, `at_most`, `at_least`, or `unknown` (then `requests` and `pages` are `null`).
+- `measured`: `{"requests", "program", "repo_lookup", "probe"}`, what this explain itself fetched and stored (`program` and `probe` are booleans).
+- `suggested_max_requests`: a `--max-requests` value that lets the next run finish its sync when the current budget does not.
 
 Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
 
