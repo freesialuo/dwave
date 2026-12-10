@@ -5,7 +5,7 @@
 //! rollup of available issues.
 
 use crate::filter::{repo_name, Filter};
-use crate::rollup::RepoGroup;
+use crate::rollup::{group_by_repo, RepoGroup};
 use crate::source::RepoSort;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -76,6 +76,18 @@ pub(crate) struct Availability {
 }
 
 impl Availability {
+    /// Indexes available issues by their own repository UUID, and by name
+    /// only those without one, so issues of distinct repositories never merge
+    /// under a shared or missing name.
+    pub(crate) fn from_issues(issues: &[Value], as_of: DateTime<Utc>) -> Self {
+        // One group per issue keeps that issue's own UUID.
+        let groups: Vec<RepoGroup> = issues
+            .iter()
+            .flat_map(|issue| group_by_repo(std::slice::from_ref(issue)))
+            .collect();
+        Self::new(&groups, as_of)
+    }
+
     pub(crate) fn new(groups: &[RepoGroup], as_of: DateTime<Utc>) -> Self {
         let mut index = Self {
             by_id: HashMap::new(),
@@ -273,6 +285,50 @@ mod tests {
         assert!(records
             .iter()
             .all(|record| record[AVAILABLE_FIELD].is_null()));
+    }
+
+    #[test]
+    fn available_issues_join_by_their_own_repository_id_before_the_name() {
+        let as_of = Utc::now();
+        let issue = |id: Option<&str>, name: Option<&str>, points: u64| {
+            json!({
+                "points": points,
+                "pointsMultiplier": 2,
+                "repo": { "id": id, "gitHubRepoFullName": name },
+            })
+        };
+        let rollup = Availability::from_issues(
+            &[
+                // Two repositories whose issues carry no name.
+                issue(Some("a-id"), None, 10),
+                issue(Some("b-id"), None, 20),
+                issue(Some("b-id"), Some(""), 30),
+                // A renamed repository under both names.
+                issue(Some("c-id"), Some("old/c"), 1),
+                issue(Some("c-id"), Some("new/c"), 2),
+                // Without a UUID the name joins, in any letter case.
+                issue(None, Some("No/Uuid"), 5),
+                issue(None, Some("no/uuid"), 5),
+            ],
+            as_of,
+        );
+        let mut records = vec![
+            record("x/a", Some("a-id"), 0, 0),
+            record("x/b", Some("b-id"), 0, 0),
+            record("new/c", Some("c-id"), 0, 0),
+            record("no/uuid", Some("d-id"), 0, 0),
+            record("NO/UUID", None, 0, 0),
+        ];
+        Availability::annotate(Some(&rollup), &mut records);
+        let counts = |index: usize| {
+            let available = &records[index][AVAILABLE_FIELD];
+            (available["issues"].as_u64(), available["points"].as_u64())
+        };
+        assert_eq!(counts(0), (Some(1), Some(10)));
+        assert_eq!(counts(1), (Some(2), Some(50)));
+        assert_eq!(counts(2), (Some(2), Some(3)));
+        assert_eq!(counts(3), (Some(2), Some(10)));
+        assert_eq!(counts(4), (Some(2), Some(10)));
     }
 
     #[test]

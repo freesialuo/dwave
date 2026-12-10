@@ -3,7 +3,6 @@ use crate::filter::{
     NextRun, NextSync, Plan, Sort,
 };
 use crate::repos::{self, available_filter, Availability, RepoOrder};
-use crate::rollup::group_by_repo;
 use crate::source::{
     BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource, PAGE_LIMIT,
 };
@@ -407,7 +406,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let rollup = available
             .as_of
             .filter(|_| !available.partial)
-            .map(|as_of| Availability::new(&group_by_repo(&available.data), as_of));
+            .map(|as_of| Availability::from_issues(&available.data, as_of));
         // A ranked online run has just synced the scope or found it fresh.
         let read_only = !ranked || options.freshness == Freshness::Offline;
         match &rollup {
