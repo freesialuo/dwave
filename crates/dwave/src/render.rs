@@ -507,20 +507,32 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             match &report.page {
+                Some(page) if rows.is_empty() && !page.total_exact => writeln!(
+                    out,
+                    "No repositories on page {} of the {} listed so far",
+                    page.page, page.total
+                )?,
                 Some(page) if rows.is_empty() && page.total > 0 => writeln!(
                     out,
                     "No repositories on page {} of {}",
                     page.page, page.pages
                 )?,
                 _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
-                Some(page) => writeln!(
-                    out,
-                    "{} · {} of {} repositories{} · use one with: dwave issues --repo OWNER/REPO",
-                    page.label(),
-                    rows.len(),
-                    page.total,
-                    page.next_hint()
-                )?,
+                Some(page) => {
+                    let qualifier = if page.total_exact {
+                        ""
+                    } else {
+                        " listed so far"
+                    };
+                    writeln!(
+                        out,
+                        "{} · {} of {} repositories{qualifier}{} · use one with: dwave issues --repo OWNER/REPO",
+                        page.label(),
+                        rows.len(),
+                        page.total,
+                        page.next_hint()
+                    )?
+                }
                 None => {}
             }
             Ok(())

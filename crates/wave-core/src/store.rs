@@ -397,9 +397,13 @@ impl Store {
         )
     }
 
-    pub(crate) fn delete_repo_listing(&self, key: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM repo_listings WHERE key = ?1", [key])?;
+    /// Delete a listing saved at or before `saved_at`: a newer one, such as
+    /// the progress of a fetch that started later, stays.
+    pub(crate) fn delete_repo_listing(&self, key: &str, saved_at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM repo_listings WHERE key = ?1 AND fetched_at <= ?2",
+            params![key, saved_at.timestamp_millis()],
+        )?;
         Ok(())
     }
 
@@ -955,6 +959,30 @@ fn write_repo_id(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_finished_fetch_keeps_the_progress_of_a_later_one() -> Result<()> {
+        let path = std::env::current_exe()?
+            .with_file_name(format!("repo-progress-{}.db", rand::random::<u64>()));
+        let older = Store::open(&path)?;
+        let newer = Store::open(&path)?;
+        let started = Utc::now() - chrono::TimeDelta::seconds(10);
+        let later = started + chrono::TimeDelta::seconds(5);
+        older.save_repo_listing("progress", &json!(["older"]), started)?;
+        // A later fetch saves its own progress while the older one runs.
+        newer.save_repo_listing("progress", &json!(["newer"]), later)?;
+        // The older fetch finishes and clears only what it saved.
+        older.delete_repo_listing("progress", started)?;
+        let kept: Option<Cached<Value>> = older.cached_repo_listing("progress")?;
+        assert_eq!(kept.map(|kept| kept.data), Some(json!(["newer"])));
+        // Older progress cannot replace it either.
+        older.save_repo_listing("progress", &json!(["older"]), started)?;
+        let kept: Option<Cached<Value>> = newer.cached_repo_listing("progress")?;
+        assert_eq!(kept.map(|kept| kept.data), Some(json!(["newer"])));
+        newer.delete_repo_listing("progress", later)?;
+        assert!(newer.cached_repo_listing::<Value>("progress")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn selected_listing_keeps_its_rows_during_a_generation_rollover() -> Result<()> {
