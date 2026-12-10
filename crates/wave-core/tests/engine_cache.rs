@@ -186,6 +186,45 @@ fn issue(id: &str, points: u32, pr: bool, updated_at: &str) -> Value {
 
 const RECENT: &str = "2026-11-24T16:00:00Z";
 
+#[test]
+fn title_search_keeps_rows_from_a_sync_that_learns_the_repository_id() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = repo_issue("match", 1);
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::RepoBudget,
+        page(1, None, None, 100, vec![row.clone()]),
+        page(100, None, Some("next"), 101, vec![row]),
+    ]);
+    let mut engine = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 4,
+            ..EngineConfig::default()
+        },
+    );
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        search: Some("test".into()),
+        ..Filter::default()
+    };
+    let result = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Fresh,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert!(result.partial);
+    assert!(!result.total_exact);
+    assert_eq!(ids(&result), ["match"]);
+    assert_eq!(result.plan.remote.repo_id, None);
+    source.complete();
+    Ok(())
+}
+
 fn ids(list: &Listing) -> Vec<&str> {
     list.data
         .iter()
@@ -2776,6 +2815,159 @@ fn title_search_second_page_keeps_matches_from_a_newer_refresh() -> Result<()> {
     assert!(!offline.total_exact);
     assert!(online.total_exact);
     assert_eq!(plan.next_sync, Some(NextSync::Pages));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_keeps_rows_seen_while_a_complete_scan_was_in_flight() -> Result<()> {
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!(
+            "overlapping-search-{}-{unique}",
+            std::process::id()
+        ))
+        .join("cache.db");
+    let mut store = Store::open(&path)?;
+    let mut prefix_writer = Store::open(&path)?;
+    let one = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, Some("second"), 3, vec![titled("a", "Other")]),
+        page(1, None, None, 2, vec![titled("a", "Other")]),
+        Reply::BeforeListing(Box::new(move || {
+            // Page two of the older prefix observes a match after the full
+            // scan's first data request has already reached the server.
+            let source = Fixture::new([page(
+                1,
+                Some("second"),
+                Some("third"),
+                3,
+                vec![titled("b", "New card")],
+            )]);
+            let prefix = Engine::new(&mut prefix_writer, &source, EngineConfig::default()).list(
+                "stellar",
+                &Filter::default(),
+                ListingOptions { page: 2, ..one },
+            )?;
+            assert_eq!(ids(&prefix), ["b"]);
+            source.complete();
+            Ok(())
+        })),
+        page(100, None, Some("finish"), 2, vec![titled("a", "Other")]),
+        page(100, Some("finish"), None, 2, vec![titled("c", "Other")]),
+        page(100, Some("third"), None, 3, vec![titled("c", "Other")]),
+    ]);
+    Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &Filter::default(),
+        one,
+    )?;
+    let paused = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 2,
+            ..EngineConfig::default()
+        },
+    )
+    .list("stellar", &Filter::default(), whole_set())?;
+    assert!(paused.partial);
+    drop(store);
+
+    let mut store = Store::open(&path)?;
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let full = engine.list("stellar", &Filter::default(), whole_set())?;
+    assert!(!full.partial);
+    let search = Filter {
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    let offline = engine.list(
+        "stellar",
+        &search,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..one
+        },
+    )?;
+    assert_eq!(ids(&offline), ["b"]);
+    assert!(!offline.total_exact);
+    assert_eq!(
+        engine.explain("stellar", &search, one)?.next_sync,
+        Some(NextSync::Pages)
+    );
+    let online = engine.list("stellar", &search, one)?;
+    assert_eq!(ids(&online), ["b"]);
+    assert!(online.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn offline_title_search_keeps_a_match_from_a_compatible_prefix() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![titled("a", "Other")]),
+        page(100, None, Some("finish"), 2, vec![titled("a", "Other")]),
+        page(1, None, Some("more"), 3, vec![titled("b", "New card")]),
+        page(100, Some("finish"), None, 2, vec![titled("c", "Other")]),
+    ]);
+    let broad = Filter {
+        state: None,
+        ..Filter::default()
+    };
+    let paused = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 3,
+            ..EngineConfig::default()
+        },
+    )
+    .list("stellar", &broad, whole_set())?;
+    assert!(paused.partial);
+    let one = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.list("stellar", &broad, one)?;
+    let narrow = Filter {
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..one
+    };
+    let first = engine.list("stellar", &narrow, offline)?;
+    assert_eq!(ids(&first), ["b"]);
+    assert!(!first.total_exact);
+    let full = engine.list("stellar", &broad, whole_set())?;
+    assert!(!full.partial);
+    let second = engine.list("stellar", &narrow, offline)?;
+    assert_eq!(ids(&second), ["b"]);
+    assert!(!second.total_exact);
+    // The online planner also recognizes this direct unassigned superset.
+    let unassigned = Filter {
+        state: None,
+        assigned: Some(false),
+        ..narrow
+    };
+    let result = engine.list("stellar", &unassigned, offline)?;
+    assert_eq!(ids(&result), ["b"]);
+    assert!(!result.total_exact);
+    let plan = engine.explain("stellar", &unassigned, offline)?;
+    assert_eq!(plan.cached, Some(true));
+    assert_eq!(plan.next_sync, Some(NextSync::Cached));
     source.complete();
     Ok(())
 }
