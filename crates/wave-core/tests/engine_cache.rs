@@ -122,8 +122,6 @@ impl WaveSource for Fixture {
                 page,
             } => {
                 assert_eq!(query.search.as_deref(), search);
-                // A search keeps Wave's relevance order: no sort key is sent.
-                assert_eq!(query.sort.is_some(), search.is_none());
                 assert_eq!(query.page, page_number);
                 assert_eq!(query.limit, limit);
                 Ok(page)
@@ -1722,21 +1720,9 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
         ..RepoOptions::default()
     };
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    // Without a sort key a search keeps Wave's relevance order, de-duplicated
-    // across its upstream pages, and pages through it locally.
-    let relevant = engine.repos("stellar", &options)?;
-    assert_eq!(repo_names(&relevant), ["featured/repo", "mid/repo"]);
-    assert_eq!(relevant.total, 4);
-    let next = engine.repos(
-        "stellar",
-        &RepoOptions {
-            page: 2,
-            ..options.clone()
-        },
-    )?;
-    assert_eq!(repo_names(&next), [REPO, "tied/repo"]);
-
-    // An explicit key sorts every match instead.
+    // Every name matches the search equally well, so the issue count decides.
+    let matched = engine.repos("stellar", &options)?;
+    assert_eq!(repo_names(&matched), [REPO, "mid/repo"]);
     let options = RepoOptions {
         sort: Some(RepoOrder::Issues),
         ..options
@@ -1815,6 +1801,78 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
     };
     let listing = engine.list("stellar", &filter, ListingOptions::default())?;
     assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn search_without_a_sort_key_lists_the_closest_name_matches_first() -> Result<()> {
+    let mut store = Store::memory()?;
+    // Wave's search is a loose filter in its own order: featured fuzzy
+    // matches with many issues come before the repositories named alike.
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            Some("micopay"),
+            1,
+            5,
+            true,
+            vec![
+                repo_record("Emmy123222/Stellar-MicroPay", "emmy-id", 37, 0),
+                repo_record("Flamki/stellarmind", "flamki-id", 24, 0),
+                repo_record("Micopay/micopay-protocol", "protocol-id", 5, 0),
+            ],
+        ),
+        catalogue_page(
+            Some("micopay"),
+            2,
+            5,
+            false,
+            vec![
+                repo_record("Micopay/micopay-cafe", "cafe-id", 3, 0),
+                repo_record("Micopay/micopay", "micopay-id", 1, 0),
+            ],
+        ),
+    ]);
+    let options = RepoOptions {
+        search: Some("micopay".into()),
+        limit: 2,
+        ..RepoOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let page = |engine: &mut Engine<'_, Fixture>, page: u32, sort: Option<RepoOrder>| {
+        let listing = engine.repos(
+            "stellar",
+            &RepoOptions {
+                page,
+                sort,
+                ..options.clone()
+            },
+        )?;
+        assert_eq!(listing.total, 5);
+        Ok::<_, anyhow::Error>(
+            repo_names(&listing)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    // The bare name equal to the search, then names starting with it, then
+    // Wave's loose matches, each by issue count, paged locally.
+    assert_eq!(
+        page(&mut engine, 1, None)?,
+        ["Micopay/micopay", "Micopay/micopay-protocol"]
+    );
+    assert_eq!(
+        page(&mut engine, 2, None)?,
+        ["Micopay/micopay-cafe", "Emmy123222/Stellar-MicroPay"]
+    );
+    assert_eq!(page(&mut engine, 3, None)?, ["Flamki/stellarmind"]);
+    // An explicit key sorts every match instead.
+    assert_eq!(
+        page(&mut engine, 1, Some(RepoOrder::Issues))?,
+        ["Emmy123222/Stellar-MicroPay", "Flamki/stellarmind"]
+    );
     source.complete();
     Ok(())
 }

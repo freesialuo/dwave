@@ -192,8 +192,8 @@ pub struct RepoOptions {
     pub search: Option<String>,
     /// Primary languages; Wave matches any of them.
     pub languages: Vec<String>,
-    /// `None` keeps Wave's relevance order for a search and sorts by
-    /// [`RepoOrder::Issues`] otherwise.
+    /// `None` ranks a search's matches by how closely their names match it
+    /// and sorts by [`RepoOrder::Issues`] otherwise.
     pub sort: Option<RepoOrder>,
     pub limit: u32,
     /// One-based page of the sorted catalogue.
@@ -209,7 +209,7 @@ impl RepoOptions {
             .filter(|search| !search.is_empty())
     }
 
-    /// The local sort key; `None` keeps the catalogue in Wave's order.
+    /// The local sort key; `None` ranks a search by name match.
     fn order(&self) -> Option<RepoOrder> {
         self.sort
             .or_else(|| self.search().is_none().then_some(RepoOrder::Issues))
@@ -319,8 +319,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     }
 
     /// One page of a program's repositories, sorted over the whole matching
-    /// catalogue, or in Wave's relevance order for a search without a sort
-    /// key. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
+    /// catalogue; a search without a sort key lists the closest name matches
+    /// first. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
     /// available-issue scope; only an availability sort key may sync that
     /// scope, so every other listing costs the catalogue requests alone.
     pub fn repos(&mut self, program_slug: &str, options: &RepoOptions) -> Result<RepoListing> {
@@ -444,9 +444,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         }
         Availability::annotate(rollup.as_ref(), &mut data);
-        // A search without a sort key keeps Wave's best matches first.
-        if let Some(order) = order {
-            repos::sort(&mut data, order);
+        // Wave's search is a loose filter in its own sort order, so a search
+        // without a sort key ranks its matches by name here.
+        match (order, options.search()) {
+            (Some(order), _) => repos::sort(&mut data, order),
+            (None, Some(search)) => repos::sort_by_name_match(&mut data, search),
+            (None, None) => {}
         }
         let total = data.len() as u64;
         let offset = usize::try_from(u64::from(options.page - 1) * u64::from(options.limit))
@@ -481,15 +484,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .collect();
         languages.sort_unstable();
         languages.dedup();
-        let search = options.search().map(str::to_owned);
         let mut query = RepoQuery {
+            search: options.search().map(str::to_owned),
+            languages,
             // The key only fixes the fetch order: the busiest repositories
             // come first, should the budget run out before the last page.
-            // Wave applies it to a search too, so a search omits it to keep
-            // Wave's relevance order.
-            sort: search.is_none().then_some(RepoSort::Issues),
-            search,
-            languages,
+            sort: Some(RepoSort::Issues),
             limit: PAGE_LIMIT,
             page: 1,
         };

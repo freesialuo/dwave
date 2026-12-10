@@ -205,7 +205,8 @@ pub enum GroupByArg {
 #[derive(Args)]
 pub struct ReposArgs {
     /// Fuzzy-match repository names and descriptions (for example, owner/repo).
-    /// Without --sort, results keep Wave's relevance order, best matches first.
+    /// Without --sort, exact and closest name matches are listed first, ranked
+    /// locally over every match.
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
 
@@ -218,8 +219,7 @@ pub struct ReposArgs {
     /// assignee and no PR), or weighted (their points times the multiplier).
     /// available and weighted first sync that issue scope, like `dwave sync
     /// --unassigned --no-pr`; the other keys only read it from the cache.
-    /// Defaults to issues, except with --search, which keeps Wave's relevance
-    /// order unless --sort is given.
+    /// Defaults to issues; with --search the default is best name match first.
     #[arg(long, value_enum)]
     pub sort: Option<RepoSortArg>,
 

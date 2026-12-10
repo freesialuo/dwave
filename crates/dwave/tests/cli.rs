@@ -709,8 +709,8 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
                     "repo": { "id": id, "gitHubRepoFullName": name, "languages": languages },
                 })
             };
-            // A search keeps Wave's relevance order, so no sort key is sent.
-            assert_eq!(query.sort, None);
+            // A search is fetched in Wave's issue-count order like any listing.
+            assert!(query.sort.is_some());
             Ok(Page {
                 data: vec![
                     record(
@@ -970,8 +970,6 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
             query: &RepoQuery,
         ) -> anyhow::Result<Page<Value>> {
             assert_eq!(program_id, "stellar-id");
-            // A search keeps Wave's relevance order: no sort key is sent.
-            assert_eq!(query.sort.is_some(), query.search.is_none());
             // This Wave serves two repositories per page.
             let first = (query.page as usize - 1) * 2;
             let data: Vec<_> = WAVE_ORDER
@@ -998,7 +996,7 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         };
         engine.repos("stellar", &options).unwrap();
         let search = RepoOptions {
-            search: Some("repo".into()),
+            search: Some("REPO-3".into()),
             ..options
         };
         engine.repos("stellar", &search).unwrap();
@@ -1020,7 +1018,7 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         let mut args = vec![
             "repos",
             "--search",
-            "repo",
+            "REPO-3",
             "--limit",
             "2",
             "--page",
@@ -1031,11 +1029,11 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         args.extend(sort.map(|sort| ["--sort", sort]).into_iter().flatten());
         names(&envelope(&fixture.run(&args), 0))
     };
-    // Without --sort a search pages through Wave's own order, across its
-    // upstream pages.
-    assert_eq!(searched("1", None), ["org/repo-3", "org/repo-1"]);
-    assert_eq!(searched("2", None), ["org/repo-4", "org/repo-2"]);
-    assert_eq!(searched("3", None), ["org/repo-0"]);
+    // Without --sort the closest name match leads, though Wave sent it later
+    // and with fewer issues; the loose matches follow by issue count.
+    assert_eq!(searched("1", None), ["org/repo-3", "org/repo-0"]);
+    assert_eq!(searched("2", None), ["org/repo-1", "org/repo-2"]);
+    assert_eq!(searched("3", None), ["org/repo-4"]);
     // An explicit key sorts every match.
     assert_eq!(searched("1", Some("issues")), ["org/repo-0", "org/repo-1"]);
     assert_eq!(searched("3", Some("issues")), ["org/repo-4"]);
