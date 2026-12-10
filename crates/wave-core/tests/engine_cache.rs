@@ -1834,6 +1834,139 @@ fn repo_catalogue_ends_when_wave_keeps_reporting_another_page() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn fresh_and_expired_runs_restart_an_unfinished_repo_catalogue() -> Result<()> {
+    let mut store = Store::memory()?;
+    let first_page = || {
+        catalogue_page(
+            None,
+            1,
+            3,
+            true,
+            vec![
+                repo_record("low/repo", "low-id", 1, 0),
+                repo_record("mid/repo", "mid-id", 4, 0),
+            ],
+        )
+    };
+    let source = Fixture::new([
+        Reply::Program,
+        first_page(),
+        // --fresh never continues older pages, and refreshes the program too.
+        Reply::Program,
+        first_page(),
+        // Neither does a run that finds those pages older than the TTL.
+        first_page(),
+        catalogue_page(None, 2, 3, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        // A --fresh run with enough budget replaces the cached catalogue.
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+    ]);
+    let budget = |max_requests| EngineConfig {
+        max_requests,
+        ..EngineConfig::default()
+    };
+    let fresh = RepoOptions {
+        freshness: Freshness::Fresh,
+        ..RepoOptions::default()
+    };
+    let rerun = |listing: &RepoListing, how: &str| {
+        let warning = format!(
+            "request budget reached after listing 2 of 3 repositories; sorting and paging cover only those 2; {how} to continue, or raise --max-requests"
+        );
+        assert!(listing.partial);
+        assert!(
+            listing.warnings.contains(&warning),
+            "{:?}",
+            listing.warnings
+        );
+    };
+    let cold =
+        Engine::new(&mut store, &source, budget(2)).repos("stellar", &RepoOptions::default())?;
+    rerun(&cold, "rerun");
+    let refetched = Engine::new(&mut store, &source, budget(2)).repos("stellar", &fresh)?;
+    rerun(&refetched, "rerun without --fresh");
+    let expired = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..budget(1)
+    };
+    let restarted =
+        Engine::new(&mut store, &source, expired).repos("stellar", &RepoOptions::default())?;
+    rerun(&restarted, "rerun");
+
+    let resumed =
+        Engine::new(&mut store, &source, budget(1)).repos("stellar", &RepoOptions::default())?;
+    assert!(!resumed.partial);
+    assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "low/repo"]);
+    let replaced = Engine::new(&mut store, &source, budget(2)).repos("stellar", &fresh)?;
+    assert!(!replaced.partial);
+    assert_eq!(repo_names(&replaced), [REPO]);
+    assert_eq!(replaced.total, 1);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_catalogue_keeps_its_pages_when_wave_fails_mid_fetch() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            None,
+            1,
+            2,
+            true,
+            vec![repo_record("mid/repo", "mid-id", 4, 0)],
+        ),
+        Reply::RepoError,
+        catalogue_page(None, 2, 2, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let error = engine
+        .repos("stellar", &RepoOptions::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("HTTP 500"), "{error:#}");
+    // The failed page is the only one the rerun requests.
+    let resumed = engine.repos("stellar", &RepoOptions::default())?;
+    assert!(!resumed.partial);
+    assert_eq!(repo_names(&resumed), [REPO, "mid/repo"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_catalogue_shorter_than_waves_count_is_partial() -> Result<()> {
+    let mut store = Store::memory()?;
+    let both = || {
+        vec![
+            repo_record(REPO, REPO_UUID, 9, 0),
+            repo_record("mid/repo", "mid-id", 4, 0),
+        ]
+    };
+    // Wave counts three repositories, but its pages only ever show two.
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 3, true, both()),
+        catalogue_page(None, 2, 3, true, both()),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    // The cached catalogue stays short, so it says so on every run.
+    for _ in 0..2 {
+        let listing = engine.repos("stellar", &RepoOptions::default())?;
+        assert_eq!(repo_names(&listing), [REPO, "mid/repo"]);
+        assert!(listing.partial);
+        assert!(
+            listing.warnings.contains(
+                &"Wave counts 3 matching repositories but listed 2; its pages may have shifted during the fetch, so rerun with --fresh to list them again".to_owned()
+            ),
+            "{:?}",
+            listing.warnings
+        );
+    }
+    source.complete();
+    Ok(())
+}
+
 fn available_issue(id: &str, repo: &str, repo_id: Option<&str>, points: u32) -> Value {
     let mut value = issue(id, points, false, RECENT);
     value["repo"] = json!({ "gitHubRepoFullName": repo, "id": repo_id });
@@ -1868,6 +2001,10 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
         ),
         // Only an availability sort key syncs the scope: a probe and its pages.
         page(1, None, None, 5, vec![issues[0].clone()]),
+        page(100, None, None, 5, issues.clone()),
+        // A ranked --fresh run refreshes each of the three exactly once.
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        Reply::Program,
         page(100, None, None, 5, issues),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
@@ -1913,6 +2050,17 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
     assert_eq!(counts(&plain, 0), (1, 100, 400));
     assert_eq!(counts(&plain, 2), (3, 150, 600));
     assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+
+    let fresh = engine.repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Fresh,
+            ..ranked_by(RepoOrder::Weighted)
+        },
+    )?;
+    assert_eq!(repo_names(&fresh), [REPO]);
+    assert_eq!(counts(&fresh, 0), (1, 100, 400));
+    assert!(!fresh.partial && fresh.warnings.is_empty());
     source.complete();
     Ok(())
 }

@@ -328,7 +328,12 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
             // column widens to the longest one instead.
-            let width = name_width(rows.iter().map(|row| &row["repo"]), 40);
+            let width = rows
+                .iter()
+                .map(|row| cell(&row["repo"]).chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(40);
             heading(
                 out,
                 color,

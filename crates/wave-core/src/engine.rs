@@ -308,7 +308,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             (1..=PAGE_LIMIT).contains(&options.limit) && options.page > 0,
             "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
         );
-        let program = self.program(program_slug, options.freshness)?;
+        let ranked = options.sort.needs_availability();
+        // A ranked --fresh run refreshes the program once, in `list` below.
+        let program_freshness = match options.freshness {
+            Freshness::Fresh if ranked => Freshness::Default,
+            freshness => freshness,
+        };
+        let program = self.program(program_slug, program_freshness)?;
         let program_id = program.data["id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -323,13 +329,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if let Some(total) = catalogue.data.total.filter(|_| !catalogue.partial) {
             let listed = data.len() as u64;
             if listed < total {
+                partial = true;
                 warnings.push(format!(
                     "Wave counts {total} matching repositories but listed {listed}; its pages may have shifted during the fetch, so rerun with --fresh to list them again"
                 ));
             }
         }
 
-        let ranked = options.sort.needs_availability();
         let scope = ListingOptions {
             freshness: if ranked {
                 options.freshness
@@ -341,7 +347,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let available = self
             .list(program_slug, &available_filter(), scope)
-            .context("could not sync the available issues that rank the repositories")?;
+            .with_context(|| {
+                if ranked {
+                    "could not sync the available issues that rank the repositories"
+                } else {
+                    "could not read the cached available issues"
+                }
+            })?;
         let slug = program_slug.trim().to_ascii_lowercase();
         let sync = format!("dwave sync --unassigned --no-pr --program {slug}");
         // An unfinished scope undercounts, so only a complete one is joined.
@@ -349,8 +361,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .as_of
             .filter(|_| !available.partial)
             .map(|as_of| Availability::new(&group_by_repo(&available.data), as_of));
+        // A ranked online run has just synced the scope or found it fresh.
+        let read_only = !ranked || options.freshness == Freshness::Offline;
         match &rollup {
-            Some(_) if is_stale(available.as_of, self.config.listing_ttl, Utc::now()) => {
+            Some(_)
+                if read_only && is_stale(available.as_of, self.config.listing_ttl, Utc::now()) =>
+            {
                 let as_of = available.as_of.map_or_else(String::new, |as_of| {
                     as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
                 });
@@ -440,6 +456,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let now = Utc::now();
         let ttl = self.config.listing_ttl;
         let mut budget = false;
+        // Whether a rerun continues the unfinished fetch instead of restarting.
+        let mut resumable = false;
         let as_of = cached.as_ref().map(|value| value.fetched_at);
         if options.freshness.allows_fetch(as_of, ttl, now) {
             // Pages fetched within one TTL belong to the same listing, so a
@@ -493,6 +511,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     data: catalogue,
                     fetched_at: started_at,
                 });
+                resumable = true;
             }
             finished?;
             budget = true;
@@ -505,20 +524,32 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .data
                     .total
                     .map_or_else(String::new, |total| format!(" of {total}"));
-                let warning = if budget {
-                    format!(
-                        "request budget reached after listing {listed}{of_total} repositories; sorting and paging cover only those {listed}; rerun to continue, or raise --max-requests"
-                    )
+                let mut warnings = Vec::new();
+                if resumable {
+                    // --fresh always starts over, so only a plain rerun resumes.
+                    let rerun = if options.freshness == Freshness::Fresh {
+                        "rerun without --fresh"
+                    } else {
+                        "rerun"
+                    };
+                    warnings.push(format!(
+                        "request budget reached after listing {listed}{of_total} repositories; sorting and paging cover only those {listed}; {rerun} to continue, or raise --max-requests"
+                    ));
                 } else {
-                    format!(
+                    if budget {
+                        warnings.push(
+                            "request budget reached before refreshing repository listing".into(),
+                        );
+                    }
+                    warnings.push(format!(
                         "only {listed}{of_total} repositories of an unfinished listing are cached; sorting and paging cover only those {listed}"
-                    )
-                };
+                    ));
+                }
                 return Ok(Refresh {
                     data: progress.data,
                     as_of: Some(progress.fetched_at),
                     partial: true,
-                    warnings: vec![warning],
+                    warnings,
                 });
             }
         }
