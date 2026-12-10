@@ -2043,6 +2043,75 @@ fn repo_catalogue_follows_pages_of_duplicates_to_later_repositories() -> Result<
 }
 
 #[test]
+fn repo_catalogue_follows_duplicates_while_wave_counts_more() -> Result<()> {
+    let mut store = Store::memory()?;
+    let both = || {
+        vec![
+            repo_record(REPO, REPO_UUID, 9, 0),
+            repo_record("mid/repo", "mid-id", 4, 0),
+        ]
+    };
+    // Wave counts three; its second page repeats the first two.
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 3, true, both()),
+        catalogue_page(None, 2, 3, true, both()),
+        catalogue_page(
+            None,
+            3,
+            3,
+            false,
+            vec![repo_record("late/repo", "late-id", 1, 0)],
+        ),
+    ]);
+    let listing = Engine::new(&mut store, &source, EngineConfig::default())
+        .repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&listing), [REPO, "mid/repo", "late/repo"]);
+    assert!(
+        !listing.partial && listing.total_exact,
+        "{:?}",
+        listing.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_refresh_that_stalls_on_empty_pages_is_reported() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        // A --fresh refresh: empty pages that keep advertising another.
+        Reply::Program,
+        uncounted_page(1, true, Vec::new()),
+        uncounted_page(2, true, Vec::new()),
+        uncounted_page(3, true, Vec::new()),
+    ]);
+    Engine::new(&mut store, &source, EngineConfig::default())
+        .repos("stellar", &RepoOptions::default())?;
+    let refreshed = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Fresh,
+            ..RepoOptions::default()
+        },
+    )?;
+    // The previous catalogue stands in, and the stall is disclosed.
+    assert_eq!(repo_names(&refreshed), [REPO]);
+    assert!(refreshed.partial);
+    assert!(
+        refreshed.warnings.iter().any(|warning| warning.contains(
+            "Wave listed 3 pages in a row without a new repository but reports more after listing 0 repositories"
+        )),
+        "{:?}",
+        refreshed.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repo_catalogue_stops_as_unfinished_when_wave_keeps_reporting_another_page() -> Result<()> {
     let mut store = Store::memory()?;
     let both = || {
@@ -2186,7 +2255,7 @@ fn repo_catalogue_keeps_its_pages_when_wave_fails_mid_fetch() -> Result<()> {
 }
 
 #[test]
-fn repo_catalogue_shorter_than_waves_count_is_partial() -> Result<()> {
+fn repo_catalogue_shorter_than_waves_count_is_never_complete() -> Result<()> {
     let mut store = Store::memory()?;
     let both = || {
         vec![
@@ -2199,21 +2268,41 @@ fn repo_catalogue_shorter_than_waves_count_is_partial() -> Result<()> {
         Reply::Program,
         catalogue_page(None, 1, 3, true, both()),
         catalogue_page(None, 2, 3, true, both()),
+        catalogue_page(None, 3, 3, true, both()),
+        catalogue_page(None, 4, 3, true, both()),
+        // The rerun continues; Wave's last page leaves the listing short.
+        catalogue_page(None, 5, 3, false, Vec::new()),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    // The cached catalogue stays short, so it says so on every run.
-    for _ in 0..2 {
-        let listing = engine.repos("stellar", &RepoOptions::default())?;
-        assert_eq!(repo_names(&listing), [REPO, "mid/repo"]);
-        assert!(listing.partial);
-        assert!(
-            listing.warnings.contains(
-                &"Wave counts 3 matching repositories but listed 2; its pages may have shifted during the fetch, so rerun with --fresh to list them again".to_owned()
-            ),
-            "{:?}",
-            listing.warnings
-        );
-    }
+    let stalled = engine.repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&stalled), [REPO, "mid/repo"]);
+    assert!(stalled.partial && !stalled.total_exact);
+    assert!(
+        stalled.warnings.contains(
+            &"Wave listed 3 pages in a row without a new repository but reports more after listing 2 repositories; sorting and paging cover only those 2; rerun to continue".to_owned()
+        ),
+        "{:?}",
+        stalled.warnings
+    );
+    let short = engine.repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&short), [REPO, "mid/repo"]);
+    assert!(short.partial && !short.total_exact);
+    assert!(
+        short.warnings.contains(
+            &"Wave counts 3 matching repositories but listed 2; sorting and paging cover only those 2; its pages may have shifted during the fetch, so rerun with --fresh to list them again".to_owned()
+        ),
+        "{:?}",
+        short.warnings
+    );
+    // Nothing was stored as complete: offline it is still unfinished.
+    let offline = engine.repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        },
+    )?;
+    assert!(offline.partial && !offline.total_exact);
     source.complete();
     Ok(())
 }

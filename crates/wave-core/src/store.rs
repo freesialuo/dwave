@@ -383,7 +383,40 @@ impl Store {
         )
     }
 
-    pub(crate) fn save_repo_listing<T: Serialize + ?Sized>(
+    /// Allocate the next refresh generation of one repository catalogue:
+    /// above every generation its `counter`, complete, and progress rows
+    /// hold, so a refresh that starts later always orders after one that
+    /// started earlier, whatever the clock says.
+    pub(crate) fn next_repo_generation(
+        &mut self,
+        counter: &str,
+        rows: [&str; 2],
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: i64 = tx.query_row(
+            "SELECT coalesce(max(CASE WHEN key = ?1 THEN CAST(raw_json AS INTEGER)
+                                 ELSE json_extract(raw_json, '$.generation') END), 0)
+             FROM repo_listings WHERE key IN (?1, ?2, ?3)",
+            params![counter, rows[0], rows[1]],
+            |row| row.get(0),
+        )?;
+        let next = current.max(0) + 1;
+        tx.execute(
+            "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at",
+            params![counter, next.to_string(), now.timestamp_millis()],
+        )?;
+        tx.commit()?;
+        Ok(next as u64)
+    }
+
+    /// Save a catalogue or its progress unless the stored row is ahead: of
+    /// a later generation, or of the same generation with more pages.
+    /// Rows from earlier builds have no generation and count as 0.
+    pub(crate) fn save_repo_catalogue<T: Serialize + ?Sized>(
         &self,
         key: &str,
         data: &T,
@@ -392,17 +425,25 @@ impl Store {
         self.save_metadata(
             "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
-             WHERE repo_listings.fetched_at <= excluded.fetched_at",
-            key, data, now,
+             WHERE coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
+                       < coalesce(json_extract(excluded.raw_json, '$.generation'), 0)
+                OR (coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
+                        = coalesce(json_extract(excluded.raw_json, '$.generation'), 0)
+                    AND coalesce(json_extract(repo_listings.raw_json, '$.pages'), 0)
+                        <= coalesce(json_extract(excluded.raw_json, '$.pages'), 0))",
+            key,
+            data,
+            now,
         )
     }
 
-    /// Delete a listing saved at or before `saved_at`: a newer one, such as
-    /// the progress of a fetch that started later, stays.
-    pub(crate) fn delete_repo_listing(&self, key: &str, saved_at: DateTime<Utc>) -> Result<()> {
+    /// Delete the progress of refresh `generation` or an earlier one; a
+    /// later refresh's progress stays.
+    pub(crate) fn delete_repo_progress(&self, key: &str, generation: u64) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM repo_listings WHERE key = ?1 AND fetched_at <= ?2",
-            params![key, saved_at.timestamp_millis()],
+            "DELETE FROM repo_listings
+             WHERE key = ?1 AND coalesce(json_extract(raw_json, '$.generation'), 0) <= ?2",
+            params![key, generation as i64],
         )?;
         Ok(())
     }
@@ -960,27 +1001,68 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A database in a fresh directory under the system temp dir, removed
+    /// when dropped, so a test binary also runs from a read-only location.
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new(name: &str) -> Result<Self> {
+            let dir = std::env::temp_dir().join(format!(
+                "dwave-{name}-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("cache.db")
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn a_finished_fetch_keeps_the_progress_of_a_later_one() -> Result<()> {
-        let path = std::env::current_exe()?
-            .with_file_name(format!("repo-progress-{}.db", rand::random::<u64>()));
-        let older = Store::open(&path)?;
-        let newer = Store::open(&path)?;
-        let started = Utc::now() - chrono::TimeDelta::seconds(10);
-        let later = started + chrono::TimeDelta::seconds(5);
-        older.save_repo_listing("progress", &json!(["older"]), started)?;
-        // A later fetch saves its own progress while the older one runs.
-        newer.save_repo_listing("progress", &json!(["newer"]), later)?;
-        // The older fetch finishes and clears only what it saved.
-        older.delete_repo_listing("progress", started)?;
-        let kept: Option<Cached<Value>> = older.cached_repo_listing("progress")?;
-        assert_eq!(kept.map(|kept| kept.data), Some(json!(["newer"])));
-        // Older progress cannot replace it either.
-        older.save_repo_listing("progress", &json!(["older"]), started)?;
-        let kept: Option<Cached<Value>> = newer.cached_repo_listing("progress")?;
-        assert_eq!(kept.map(|kept| kept.data), Some(json!(["newer"])));
-        newer.delete_repo_listing("progress", later)?;
-        assert!(newer.cached_repo_listing::<Value>("progress")?.is_none());
+    fn catalogue_progress_orders_by_generation_and_pages_not_by_clock() -> Result<()> {
+        let db = TempDb::new("repo-progress")?;
+        let first = Store::open(db.path())?;
+        let second = Store::open(db.path())?;
+        // Every write lands in the same millisecond.
+        let now = Utc::now();
+        let progress =
+            |generation: u64, pages: u32| json!({ "generation": generation, "pages": pages });
+        let stored = |store: &Store| -> Result<Option<Value>> {
+            Ok(store
+                .cached_repo_listing::<Value>("progress")?
+                .map(|cached| cached.data))
+        };
+        // Two runs resume the same checkpoint; the slower one, with fewer
+        // pages, cannot take back the faster one's progress.
+        first.save_repo_catalogue("progress", &progress(3, 4), now)?;
+        second.save_repo_catalogue("progress", &progress(3, 2), now)?;
+        assert_eq!(stored(&first)?, Some(progress(3, 4)));
+        // An earlier refresh neither replaces nor deletes a later one.
+        second.save_repo_catalogue("progress", &progress(2, 9), now)?;
+        second.delete_repo_progress("progress", 2)?;
+        assert_eq!(stored(&first)?, Some(progress(3, 4)));
+        // A later refresh replaces it even with fewer pages.
+        second.save_repo_catalogue("progress", &progress(4, 1), now)?;
+        assert_eq!(stored(&first)?, Some(progress(4, 1)));
+        first.delete_repo_progress("progress", 4)?;
+        assert_eq!(stored(&second)?, None);
+        // Rows from earlier builds have no generation: any refresh
+        // supersedes them.
+        first.save_repo_catalogue("progress", &json!({ "pages": 7 }), now)?;
+        second.save_repo_catalogue("progress", &progress(1, 1), now)?;
+        assert_eq!(stored(&first)?, Some(progress(1, 1)));
+        first.save_repo_catalogue("progress", &json!({ "pages": 7 }), now)?;
+        assert_eq!(stored(&first)?, Some(progress(1, 1)));
+        drop((first, second));
         Ok(())
     }
 
