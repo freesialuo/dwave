@@ -275,7 +275,7 @@ impl<'a> App<'a> {
             freshness: self.freshness,
             search: args.search.clone(),
             languages: args.languages.clone(),
-            sort: args.sort.into(),
+            sort: args.sort.map(Into::into),
             limit: args.limit,
             page: args.page,
         };

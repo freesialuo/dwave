@@ -1670,7 +1670,7 @@ fn repo_names(listing: &RepoListing) -> Vec<&str> {
 
 fn ranked_by(sort: RepoOrder) -> RepoOptions {
     RepoOptions {
-        sort,
+        sort: Some(sort),
         ..RepoOptions::default()
     }
 }
@@ -1720,6 +1720,13 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
         ..RepoOptions::default()
     };
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    // Every name matches the search equally well, so the issue count decides.
+    let matched = engine.repos("stellar", &options)?;
+    assert_eq!(repo_names(&matched), [REPO, "mid/repo"]);
+    let options = RepoOptions {
+        sort: Some(RepoOrder::Issues),
+        ..options
+    };
     let first = engine.repos("stellar", &options)?;
     assert_eq!(repo_names(&first), [REPO, "mid/repo"]);
     assert_eq!(first.total, 4);
@@ -1756,7 +1763,7 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
-            sort: RepoOrder::Stars,
+            sort: Some(RepoOrder::Stars),
             limit: 100,
             ..options.clone()
         },
@@ -1794,6 +1801,78 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
     };
     let listing = engine.list("stellar", &filter, ListingOptions::default())?;
     assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn search_without_a_sort_key_lists_the_closest_name_matches_first() -> Result<()> {
+    let mut store = Store::memory()?;
+    // Wave's search is a loose filter in its own order: featured fuzzy
+    // matches with many issues come before the repositories named alike.
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            Some("micopay"),
+            1,
+            5,
+            true,
+            vec![
+                repo_record("Emmy123222/Stellar-MicroPay", "emmy-id", 37, 0),
+                repo_record("Flamki/stellarmind", "flamki-id", 24, 0),
+                repo_record("Micopay/micopay-protocol", "protocol-id", 5, 0),
+            ],
+        ),
+        catalogue_page(
+            Some("micopay"),
+            2,
+            5,
+            false,
+            vec![
+                repo_record("Micopay/micopay-cafe", "cafe-id", 3, 0),
+                repo_record("Micopay/micopay", "micopay-id", 1, 0),
+            ],
+        ),
+    ]);
+    let options = RepoOptions {
+        search: Some("micopay".into()),
+        limit: 2,
+        ..RepoOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let page = |engine: &mut Engine<'_, Fixture>, page: u32, sort: Option<RepoOrder>| {
+        let listing = engine.repos(
+            "stellar",
+            &RepoOptions {
+                page,
+                sort,
+                ..options.clone()
+            },
+        )?;
+        assert_eq!(listing.total, 5);
+        Ok::<_, anyhow::Error>(
+            repo_names(&listing)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    // The bare name equal to the search, then names starting with it, then
+    // Wave's loose matches, each by issue count, paged locally.
+    assert_eq!(
+        page(&mut engine, 1, None)?,
+        ["Micopay/micopay", "Micopay/micopay-protocol"]
+    );
+    assert_eq!(
+        page(&mut engine, 2, None)?,
+        ["Micopay/micopay-cafe", "Emmy123222/Stellar-MicroPay"]
+    );
+    assert_eq!(page(&mut engine, 3, None)?, ["Flamki/stellarmind"]);
+    // An explicit key sorts every match instead.
+    assert_eq!(
+        page(&mut engine, 1, Some(RepoOrder::Issues))?,
+        ["Emmy123222/Stellar-MicroPay", "Flamki/stellarmind"]
+    );
     source.complete();
     Ok(())
 }
@@ -2097,8 +2176,8 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
         page(1, None, None, 5, vec![issues[0].clone()]),
         page(100, None, None, 5, issues.clone()),
         // A ranked --fresh run refreshes each of the three exactly once.
-        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
         Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
         page(100, None, None, 5, issues),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
@@ -2160,6 +2239,50 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
 }
 
 #[test]
+fn ranked_repos_fetch_the_program_once_when_it_is_missing_or_stale() -> Result<()> {
+    let mut store = Store::memory()?;
+    let issues = vec![available_issue("a", REPO, Some(REPO_UUID), 100)];
+    let source = Fixture::new([
+        // A cold --fresh run: the program, the catalogue, then the probe and
+        // page of the available-issue scope, each once.
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        page(1, None, None, 1, issues.clone()),
+        page(100, None, None, 1, issues),
+        // A stale program record is refreshed once; the rest is fresh.
+        Reply::Program,
+    ]);
+    let ranked = ranked_by(RepoOrder::Available);
+    let cold = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Fresh,
+            ..ranked.clone()
+        },
+    )?;
+    assert_eq!(cold.data[0][AVAILABLE_FIELD]["issues"], 1);
+    assert!(
+        !cold.partial && cold.warnings.is_empty(),
+        "{:?}",
+        cold.warnings
+    );
+
+    let stale_program = EngineConfig {
+        program_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let stale = Engine::new(&mut store, &source, stale_program).repos("stellar", &ranked)?;
+    assert_eq!(stale.data[0][AVAILABLE_FIELD]["issues"], 1);
+    assert!(
+        !stale.partial && stale.warnings.is_empty(),
+        "{:?}",
+        stale.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([
@@ -2189,16 +2312,45 @@ fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()
     );
     assert!(message.contains("--max-requests"), "{message}");
 
-    // The catalogue stayed cached, and the probe taught the hint its cost.
+    // The catalogue stayed cached, and the probe taught the hint its cost:
+    // the sync reuses that recent probe, so only its 9 pages remain.
+    let hint = |cost: &str| {
+        format!(
+            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} ({cost})"
+        )
+    };
     let plain = Engine::new(&mut store, &source, tight.clone())
         .repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&plain), [REPO]);
-    assert_eq!(
-        plain.warnings,
-        [format!(
-            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 10 requests)"
-        )]
+    assert_eq!(plain.warnings, [hint("about 9 requests")]);
+    let filter = available_filter();
+    let sync = ListingOptions {
+        sync: true,
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let explained =
+        Engine::new(&mut store, &source, tight.clone()).explain("stellar", &filter, sync)?;
+    assert_eq!(explained.next_run.and_then(|run| run.requests), Some(9));
+    // Past the listing TTL the probe is sent again, and the hint counts it.
+    let expired = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..tight.clone()
+    };
+    let stale = Engine::new(&mut store, &source, expired.clone()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        },
+    )?;
+    assert!(
+        stale.warnings.contains(&hint("about 10 requests")),
+        "{:?}",
+        stale.warnings
     );
+    let explained = Engine::new(&mut store, &source, expired).explain("stellar", &filter, sync)?;
+    assert_eq!(explained.next_run.and_then(|run| run.requests), Some(10));
     // Offline cannot sync: the order falls back to Wave's count, as partial.
     let offline = Engine::new(&mut store, &source, tight).repos(
         "stellar",
@@ -2269,7 +2421,8 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
     )?;
     assert!(unfinished.partial);
 
-    // The first page alone would undercount, so nothing is joined yet.
+    // The first page alone would undercount, so nothing is joined yet. The
+    // sync resumes from its cursor: the one page left, no probe.
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     let plain = engine.repos("stellar", &RepoOptions::default())?;
     assert!(plain.data[0][AVAILABLE_FIELD].is_null());
@@ -2277,7 +2430,7 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
     assert_eq!(
         plain.warnings,
         [format!(
-            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 2 requests)"
+            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 1 request)"
         )]
     );
     let ranked = engine.repos("stellar", &ranked_by(RepoOrder::Available))?;
