@@ -709,29 +709,42 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     );
     assert_eq!(repeat["data"], json!([]));
 
-    // A new issue is reported once, so one GitHub cannot check is still
-    // listed, without a verdict, instead of being lost.
-    let unchecked = envelope(&fixture.run(&new_and_free), 10);
-    assert_eq!(unchecked["data"][0]["title"], "Second issue");
-    assert_eq!(unchecked["data"][0]["github"], Value::Null);
-    assert_eq!(unchecked["meta"]["partial"], true);
-    assert_eq!(
-        unchecked["meta"]["warnings"],
-        json!([
-            "GitHub verified 0 of 1 new issues; the 1 it could not check are still listed, see the other warnings",
-            "Wave issue has no GitHub repository or issue number",
-        ])
+    // A new issue GitHub cannot check is not reported as new, and not
+    // lost either: it waits in the queue, and every run tries it again.
+    for _ in 0..2 {
+        let unchecked = envelope(&fixture.run(&new_and_free), 1);
+        assert_eq!(unchecked["data"], json!([]));
+        assert_eq!(unchecked["meta"]["partial"], true);
+        assert_eq!(
+            unchecked["meta"]["warnings"],
+            json!([
+                "GitHub verified 0 of 1 new issues; the 1 it could not check are not listed and wait for the next run, see the other warnings",
+                "Wave issue has no GitHub repository or issue number",
+            ])
+        );
+        assert_eq!(
+            unchecked["meta"]["github_check"],
+            json!({
+                "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
+                "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
+                "removed": 0, "unverified": 1, "unchecked": 0,
+            })
+        );
+        assert_eq!(unchecked["page"]["total"], 0);
+        assert_eq!(unchecked["page"]["total_exact"], false);
+    }
+    // The same queue without the availability filter's check still has it.
+    let annotated = envelope(
+        &fixture.run(&[
+            "issues",
+            "--unassigned",
+            "--new-since-last",
+            "--offline",
+            "--json",
+        ]),
+        10,
     );
-    assert_eq!(
-        unchecked["meta"]["github_check"],
-        json!({
-            "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
-            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
-            "removed": 0, "unverified": 1, "unchecked": 0,
-        })
-    );
-    assert_eq!(unchecked["page"]["total"], 1);
-    assert_eq!(unchecked["page"]["total_exact"], false);
+    assert_eq!(annotated["data"][0]["title"], "Second issue");
     assert_eq!(envelope(&fixture.run(&new_and_free), 0)["data"], json!([]));
 
     let reference = "org/project#77";
@@ -1047,33 +1060,38 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     seed_github(&fixture, "org/project", 5, &unsettled("org/project"));
 
     // Without --github the queue is a page of four and a page of two. With
-    // it the first page loses two rows, and what is left would fit on one
-    // page; the second is still there, and the page says so.
+    // it the first page keeps one row: two are taken, and the one GitHub
+    // could not settle is neither listed nor counted. The second page is
+    // still there, and the page says so.
+    const DOUBT: &str = "GitHub does not say without a token whether open PR else/where#7 closes org/project#5; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to find out";
+    const WAITING: &str =
+        "it could not check are not listed and wait for the next run, see the other warnings";
     let first = envelope(&new("1", json), 10);
-    assert_eq!(ids(&first), ["issue-4", "issue-5"]);
+    assert_eq!(ids(&first), ["issue-4"]);
+    assert_eq!(first["data"][0]["github"]["available"], true);
     assert_eq!(
         first["page"],
         json!({
-            "page": 1, "limit": 4, "total": 4, "total_exact": false,
+            "page": 1, "limit": 4, "total": 3, "total_exact": false,
             "pages": 2, "next_page": 2,
         })
     );
-    assert_eq!(first["meta"]["github_check"]["scope"], "new");
-    assert_eq!(first["meta"]["github_check"]["removed"], 2);
-    // The one GitHub could not settle stays listed, without a verdict.
+    assert_eq!(
+        first["meta"]["github_check"],
+        json!({
+            "filtered": true, "scope": "new", "issues": 4, "verified": 3, "taken": 2,
+            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 2, "referencing_pr": 0 },
+            "removed": 2, "unverified": 1, "unchecked": 0,
+        })
+    );
     assert_eq!(first["meta"]["partial"], true);
-    assert_eq!(first["meta"]["github_check"]["unverified"], 1);
-    let by_id = |id: &str| {
-        first["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|issue| issue["id"] == id)
-            .unwrap()
-    };
-    assert_eq!(by_id("issue-4")["github"]["available"], true);
-    assert_eq!(by_id("issue-5")["github"]["available"], Value::Null);
-    assert_eq!(by_id("issue-5")["github"]["taken_by"], Value::Null);
+    assert_eq!(
+        first["meta"]["warnings"],
+        json!([
+            DOUBT,
+            format!("GitHub verified 3 of 4 new issues; the 1 {WAITING}")
+        ])
+    );
 
     let second = envelope(&new("2", json), 10);
     assert_eq!(ids(&second), ["issue-6", "issue-7"]);
@@ -1081,30 +1099,71 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     assert_eq!(second["page"]["pages"], 2);
     assert_eq!(second["page"]["total_exact"], false);
     assert_eq!(second["meta"]["partial"], false);
-    // Every new issue was reported once.
+
+    // The issue GitHub could not check was not delivered: every later run
+    // tries it again. While GitHub confirms nothing, nothing is reported as
+    // new, so the run does not exit with the "new issues" code.
+    for _ in 0..2 {
+        let retried = envelope(&new("1", json), 1);
+        assert_eq!(retried["data"], json!([]));
+        assert_eq!(retried["meta"]["partial"], true);
+        assert_eq!(retried["meta"]["github_check"]["issues"], 1);
+        assert_eq!(retried["meta"]["github_check"]["verified"], 0);
+        assert_eq!(retried["meta"]["github_check"]["unverified"], 1);
+        assert_eq!(
+            retried["meta"]["warnings"],
+            json!([
+                DOUBT,
+                format!("GitHub verified 0 of 1 new issues; the 1 {WAITING}")
+            ])
+        );
+        assert_eq!(retried["page"]["total"], 0);
+        assert_eq!(retried["page"]["next_page"], Value::Null);
+    }
+    // Once GitHub can tell, it is delivered, once.
+    seed_github(&fixture, "org/project", 5, &free);
+    let delivered = envelope(&new("1", json), 10);
+    assert_eq!(ids(&delivered), ["issue-5"]);
+    assert_eq!(delivered["data"][0]["github"]["available"], true);
+    assert_eq!(delivered["meta"]["partial"], false);
+    assert_eq!(delivered["page"]["total"], 1);
     assert_eq!(envelope(&new("1", json), 0)["data"], json!([]));
 
-    // The footer of a page GitHub thinned out points onwards too.
+    // The footer of a page GitHub thinned out points onwards too, and the
+    // row that waits is not shown.
     sync(1);
     assert_eq!(envelope(&new("1", json), 0)["data"], json!([]));
     sync(7);
+    seed_github(&fixture, "org/project", 5, &unsettled("org/project"));
     let human = new("1", &[]);
     assert_status(&human, 10);
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(
-        stdout.contains("\nPage 1 · 2 of 4 issue(s) confirmed so far · next: --page 2\n"),
+        stdout.contains("\nPage 1 · 1 of 3 issue(s) confirmed so far · next: --page 2\n"),
         "{stdout}"
     );
     assert!(
         stdout.contains(
-            "\nGitHub: 3 of 4 new issue(s) checked · 2 taken and left out (2 open PR) · 1 could not be checked\n"
+            "\nGitHub: 3 of 4 new issue(s) checked · 2 taken and left out (2 open PR) · 1 could not be checked and wait for the next run\n"
         ),
         "{stdout}"
     );
     assert!(
-        stdout.contains(" Issue 5 [GitHub: unknown: open PR else/where#7 may close this issue]\n"),
+        stdout.contains(" Issue 4 [GitHub: available]\n"),
         "{stdout}"
     );
+    assert!(!stdout.contains("Issue 5"), "{stdout}");
+    assert_eq!(ids(&envelope(&new("2", json), 10)), ["issue-6", "issue-7"]);
+
+    // A waiting issue that turns out to be taken is consumed and dropped.
+    seed_github(&fixture, "org/project", 5, &taken);
+    let dropped = envelope(&new("1", json), 0);
+    assert_eq!(dropped["data"], json!([]));
+    assert_eq!(dropped["meta"]["partial"], false);
+    assert_eq!(dropped["meta"]["github_check"]["removed"], 1);
+    let done = envelope(&new("1", json), 0);
+    assert_eq!(done["data"], json!([]));
+    assert_eq!(done["meta"].get("github_check"), None);
 }
 
 #[test]

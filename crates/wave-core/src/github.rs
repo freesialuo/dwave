@@ -34,7 +34,7 @@ const CLOSING_PRS: u32 = 25;
 /// connection returns. An issue with more is marked
 /// [`GhIssueStatus::truncated`], and is only trusted when what was read
 /// already shows it as taken.
-const TIMELINE_EVENTS: u32 = 100;
+pub const TIMELINE_EVENTS: u32 = 100;
 
 const BUDGET_WARNING: &str =
     "request budget reached before GitHub checked every issue; rerun to continue (checked issues stay cached), or raise --max-requests";
@@ -73,11 +73,18 @@ impl GhPr {
     }
 
     /// `(owner/repo, number)` of a `https://github.com/owner/repo/pull/N` URL.
+    /// The path is read segment by segment: a repository may itself be
+    /// named `pull`.
     pub fn reference(&self) -> Option<(&str, u64)> {
         let path = self.url.strip_prefix("https://github.com/")?;
-        let (repo, number) = path.split_once("/pull/")?;
-        let number = number.split(['/', '?', '#']).next()?.parse().ok()?;
-        (repo.split('/').count() == 2).then_some((repo, number))
+        let path = path.split(['?', '#']).next()?;
+        let mut segments = path.split('/');
+        let (owner, name) = (segments.next()?, segments.next()?);
+        if owner.is_empty() || name.is_empty() || segments.next()? != "pull" {
+            return None;
+        }
+        let number = segments.next()?.parse().ok()?;
+        Some((&path[..owner.len() + 1 + name.len()], number))
     }
 
     /// `#12`, or `owner/repo#12` for a pull request outside `repo`.
@@ -118,11 +125,16 @@ pub struct GhIssueStatus {
     /// `open` or `closed`.
     pub state: String,
     pub assignees: Vec<String>,
-    /// Every pull request that cross-references the issue or is linked to
-    /// it, whatever its state or repository.
+    /// The list 0.3.1 kept, still written the same way so that its
+    /// snapshots compare with new ones: every pull request that
+    /// cross-references the issue or is linked to it, whatever its state or
+    /// repository, without those that were unlinked since. A pull request
+    /// that still mentions the issue after it was unlinked is missing here
+    /// and present in [`Self::prs`], which is what availability is read from.
     pub linked_prs: Vec<String>,
-    /// [`Self::linked_prs`] with states. `None` in records written before
-    /// pull-request states were tracked.
+    /// The pull requests that mention the issue, are linked to it, or close
+    /// it, with their states. `None` in records written before pull-request
+    /// states were tracked.
     #[serde(default)]
     pub prs: Option<Vec<GhPr>>,
     /// Nobody is working on the issue as far as GitHub shows: it is open,
@@ -160,14 +172,17 @@ impl GhIssueStatus {
         assignees: impl IntoIterator<Item = String>,
         prs: impl IntoIterator<Item = GhPr>,
     ) -> Self {
-        Self::derive(repo, state, assignees, prs, false)
+        Self::derive(repo, state, assignees, prs, None, false)
     }
 
+    /// `listed` is [`Self::linked_prs`] when it is not simply every pull
+    /// request in `prs`.
     fn derive(
         repo: &str,
         state: &str,
         assignees: impl IntoIterator<Item = String>,
         prs: impl IntoIterator<Item = GhPr>,
+        listed: Option<Vec<String>>,
         truncated: bool,
     ) -> Self {
         let state = state.to_ascii_lowercase();
@@ -216,7 +231,7 @@ impl GhIssueStatus {
         Self {
             state,
             assignees: assignees.into_iter().collect(),
-            linked_prs: prs.iter().map(|pr| pr.url.clone()).collect(),
+            linked_prs: listed.unwrap_or_else(|| prs.iter().map(|pr| pr.url.clone()).collect()),
             prs: Some(prs),
             available,
             taken_by,
@@ -227,7 +242,14 @@ impl GhIssueStatus {
     /// Applies the current availability rule to a stored record.
     fn rederived(self, repo: &str) -> Self {
         match self.prs {
-            Some(prs) => Self::derive(repo, &self.state, self.assignees, prs, self.truncated),
+            Some(prs) => Self::derive(
+                repo,
+                &self.state,
+                self.assignees,
+                prs,
+                Some(self.linked_prs),
+                self.truncated,
+            ),
             None => self,
         }
     }
@@ -304,50 +326,146 @@ impl GhIssueStatus {
         })
     }
 
-    /// Whether two observations differ in what both of them reliably
-    /// record, so that a difference is a change on GitHub.
+    /// Whether this observation and a later one, `other`, differ in what
+    /// both of them reliably record, so that a difference is a change on
+    /// GitHub.
     ///
-    /// A record written before pull-request states were tracked is compared
-    /// by state and assignees alone: its list of pull requests was read
-    /// another way. So is the list of a [`Self::truncated`] record, which
-    /// holds only the most recent links and shifts as new ones arrive: what
-    /// counts there is whether the issue is still available, and which open
-    /// pull requests close it, because GitHub reports those apart from the
-    /// timeline.
+    /// State and assignees always count. So does [`Self::linked_prs`], the
+    /// one list every version writes the same way; records that both carry
+    /// [`Self::prs`] are also compared pull request by pull request.
+    ///
+    /// The lists of a [`Self::truncated`] record hold only the most recent
+    /// links and shift as new ones arrive, so they are not compared: what
+    /// counts there is the verdict, the pull requests both records hold,
+    /// and which open pull requests close the issue, because GitHub
+    /// reports those apart from the timeline. A verdict that became
+    /// unknown is no change (the pull request behind it may only have left
+    /// the window), while an unknown one that became "taken" is: something
+    /// new takes the issue.
     pub fn differs_from(&self, other: &Self) -> bool {
         if self.state != other.state || self.assignees != other.assignees {
             return true;
         }
-        let (Some(left), Some(right)) = (&self.prs, &other.prs) else {
-            return false;
-        };
-        if self.truncated || other.truncated {
-            // An open pull request that closes the issue on one side, and
-            // is not open on the other or does not close it there. A side
-            // read without a token does not say whether it closes.
-            let closes_only_in = |from: &[GhPr], to: &[GhPr]| {
-                from.iter()
-                    .filter(|pr| pr.claims && pr.closes == Some(true))
-                    .any(|pr| {
-                        !to.iter().any(|other| {
-                            other.url == pr.url
-                                && other.state == pr.state
-                                && other.closes != Some(false)
-                        })
-                    })
-            };
-            return self.available != other.available
-                || closes_only_in(left, right)
-                || closes_only_in(right, left);
-        }
-        // `linked_prs` holds the same URLs in the same order as `prs`.
-        let pr_differs = |(left, right): (&GhPr, &GhPr)| {
+        // What differs about one pull request that both records hold.
+        let pr_differs = |left: &GhPr, right: &GhPr| {
             left.state != right.state
                 || left.draft != right.draft
                 // The REST fallback cannot tell whether a mention closes.
                 || matches!((left.closes, right.closes), (Some(left), Some(right)) if left != right)
         };
-        self.linked_prs != other.linked_prs || left.iter().zip(right).any(pr_differs)
+        if self.truncated || other.truncated {
+            let (Some(left), Some(right)) = (&self.prs, &other.prs) else {
+                return false;
+            };
+            let known_to = |prs: &'_ [GhPr], pr: &GhPr| -> Option<GhPr> {
+                prs.iter().find(|other| other.url == pr.url).cloned()
+            };
+            // A pull request both windows hold changed.
+            let common_changed = left
+                .iter()
+                .any(|pr| known_to(right, pr).is_some_and(|other| pr_differs(pr, &other)));
+            // An open pull request closes the issue on one side and is
+            // missing on the other: GitHub lists those apart from the
+            // timeline, so it is not the window that moved.
+            let closes_only_in = |from: &[GhPr], to: &[GhPr]| {
+                from.iter()
+                    .filter(|pr| pr.claims && pr.closes == Some(true))
+                    .any(|pr| known_to(to, pr).is_none())
+            };
+            // Known to known, or unknown to taken. Not the way back, nor an
+            // unknown that a fuller read settled as available.
+            let verdict_changed = match (self.available, other.available) {
+                (Some(before), Some(after)) => before != after,
+                (None, Some(taken)) => !taken,
+                (_, None) => false,
+            };
+            return verdict_changed
+                || common_changed
+                || closes_only_in(left, right)
+                || closes_only_in(right, left);
+        }
+        if self.linked_prs != other.linked_prs {
+            return true;
+        }
+        // A record written before pull-request states were tracked has
+        // nothing more to compare.
+        let (Some(left), Some(right)) = (&self.prs, &other.prs) else {
+            return false;
+        };
+        // Both lists are in URL order.
+        left.len() != right.len()
+            || left
+                .iter()
+                .zip(right)
+                .any(|(left, right)| left.url != right.url || pr_differs(left, right))
+    }
+}
+
+/// The pull requests of an issue, gathered from its link events in the
+/// order they happened.
+#[derive(Default)]
+struct PrLinks {
+    /// Pull requests that mention the issue. A mention stays when the pull
+    /// request is linked by hand and unlinked again.
+    mentions: BTreeMap<String, GhPr>,
+    /// Pull requests that close the issue: linked by hand and not unlinked
+    /// since, or listed by GitHub as closing it.
+    closing: BTreeMap<String, GhPr>,
+    /// [`GhIssueStatus::linked_prs`]: 0.3.1 added a pull request for a
+    /// mention or a link and dropped it for an unlink, whatever came before.
+    listed: BTreeSet<String>,
+}
+
+impl PrLinks {
+    /// A cross-reference; `pr.closes` is what GitHub said of it, if anything.
+    fn mention(&mut self, pr: GhPr) {
+        self.listed.insert(pr.url.clone());
+        let closes = self
+            .mentions
+            .get(&pr.url)
+            .and_then(|known| known.closes)
+            .max(pr.closes);
+        self.mentions.insert(pr.url.clone(), GhPr { closes, ..pr });
+    }
+
+    fn link(&mut self, pr: GhPr) {
+        self.listed.insert(pr.url.clone());
+        self.closing.insert(
+            pr.url.clone(),
+            GhPr {
+                closes: Some(true),
+                ..pr
+            },
+        );
+    }
+
+    /// Removes the manual link, and only that.
+    fn unlink(&mut self, url: &str) {
+        self.listed.remove(url);
+        self.closing.remove(url);
+    }
+
+    /// The pull requests and the 0.3.1 list.
+    fn finish(self) -> (Vec<GhPr>, Vec<String>) {
+        let mut prs = self.mentions;
+        for (url, pr) in self.closing {
+            match prs.get_mut(&url) {
+                Some(known) => {
+                    known.closes = Some(true);
+                    if pr.state != "unknown" {
+                        known.state = pr.state;
+                        known.draft = pr.draft;
+                    }
+                }
+                None => {
+                    prs.insert(url, pr);
+                }
+            }
+        }
+        (
+            prs.into_values().collect(),
+            self.listed.into_iter().collect(),
+        )
     }
 }
 
@@ -357,6 +475,11 @@ pub struct GitHubResult {
     pub as_of: Option<DateTime<Utc>>,
     pub warnings: Vec<String>,
     pub partial: bool,
+    /// The check itself succeeded and what it read leaves the verdict
+    /// open, which is the only reason the result is partial: the facts in
+    /// `status` are GitHub's as of `as_of`.
+    #[serde(skip)]
+    pub unsettled: bool,
 }
 
 impl GitHubResult {
@@ -387,6 +510,15 @@ impl GitHubResult {
     /// GitHub's answer is known: a status that is cached or was just fetched.
     pub fn verified(&self) -> bool {
         !self.partial && self.status.is_some()
+    }
+
+    /// What GitHub reported when the check read it in full: the status of
+    /// a verified result, or the facts of one whose verdict they leave
+    /// open. `None` when the check failed, whatever older facts it kept.
+    pub fn observed(&self) -> Option<&GhIssueStatus> {
+        self.status
+            .as_ref()
+            .filter(|_| !self.partial || self.unsettled)
     }
 }
 
@@ -581,33 +713,53 @@ impl GitHubClient {
                     if batch.budget_exhausted || self.halted.get().is_some() {
                         break;
                     }
-                    let result = self.issue_status(store, repo, *number, freshness, now)?;
-                    // Nothing more can be asked once the budget is spent.
-                    batch.budget_exhausted = result.partial
-                        && self.gateway.remaining() == 0
-                        && self.halted.get().is_none();
+                    let mut result = self.issue_status(store, repo, *number, freshness, now)?;
+                    // Nothing more can be asked once the budget is spent. A
+                    // read that completed and left the verdict open did
+                    // not fail for want of requests.
+                    let failed = result.partial && !result.unsettled;
+                    batch.budget_exhausted =
+                        failed && self.gateway.remaining() == 0 && self.halted.get().is_none();
                     if let (Some(status), false) = (&result.status, result.partial) {
                         let as_of = result.as_of.unwrap_or(now);
                         write_status(store, key, &CachedStatus::found(status.clone(), as_of))?;
+                    }
+                    // The check stopped at this issue: a status cached
+                    // within the TTL stands in for the read that failed,
+                    // never for one that succeeded.
+                    let stopped = batch.budget_exhausted || self.halted.get().is_some();
+                    if let Some(cached) = self
+                        .cached_within_ttl(store, key, now)?
+                        .filter(|_| stopped && failed)
+                    {
+                        result = cached.result(repo, *number);
                     }
                     *slot = Some(result);
                 }
             }
         }
-        for ((_, _, _, indexes), result) in queue.into_iter().zip(fetched) {
-            // An issue the check did not reach shares the reason it stopped.
-            let result = result.unwrap_or_else(|| {
-                GitHubResult::failed(match self.halted.get() {
-                    Some(reason) if !batch.budget_exhausted => reason.clone(),
-                    _ => BUDGET_WARNING.into(),
-                })
-            });
+        for ((key, repo, number, indexes), result) in queue.into_iter().zip(fetched) {
+            let result = match result {
+                Some(result) => result,
+                // The check stopped before it had an answer for this issue.
+                // A status cached within the TTL still is one, even when a
+                // fresh one was asked for; otherwise the issue shares the
+                // reason the check stopped.
+                None => match self.cached_within_ttl(store, &key, now)? {
+                    Some(cached) => cached.result(&repo, number),
+                    None => GitHubResult::failed(match self.halted.get() {
+                        Some(reason) if !batch.budget_exhausted => reason.clone(),
+                        _ => BUDGET_WARNING.into(),
+                    }),
+                },
+            };
             for index in indexes {
                 results[index] = Some(GitHubResult {
                     status: result.status.clone(),
                     as_of: result.as_of,
                     warnings: result.warnings.clone(),
                     partial: result.partial,
+                    unsettled: result.unsettled,
                 });
             }
         }
@@ -616,6 +768,18 @@ impl GitHubClient {
             .map(|result| result.unwrap_or_default().without_unverified_verdict())
             .collect();
         Ok(batch)
+    }
+
+    /// The cached status under `key`, while the TTL still vouches for it.
+    fn cached_within_ttl(
+        &self,
+        store: &Store,
+        key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<CachedStatus>> {
+        Ok(read_status(store, key)?.filter(|cached| {
+            !Freshness::Default.allows_fetch(Some(cached.fetched_at), self.ttl, now)
+        }))
     }
 
     /// What [`Self::statuses`] would have to fetch. Makes no request.
@@ -675,15 +839,15 @@ impl GitHubClient {
         };
         let response = match self.gateway.github_graphql::<Value>(&request) {
             Ok(response) => response,
+            // When the check stops, the caller answers for the issues
+            // that are left, this batch included.
             Err(error) if error.downcast_ref::<BudgetExhausted>().is_some() => {
                 batch.budget_exhausted = true;
-                fail_all(slots, BUDGET_WARNING.into());
                 return Ok(());
             }
             // The next batch would fail the same way.
             Err(error) => {
-                let reason = self.halted.get_or_init(|| halt_reason(&error));
-                fail_all(slots, reason.clone());
+                self.halted.get_or_init(|| halt_reason(&error));
                 return Ok(());
             }
         };
@@ -705,10 +869,9 @@ impl GitHubClient {
                 .map_or_else(String::new, |time| {
                     format!(" until {}", time.to_rfc3339_opts(SecondsFormat::Secs, true))
                 });
-            let reason = self.halted.get_or_init(|| {
+            self.halted.get_or_init(|| {
                 format!("GitHub's rate limit is used up{reset}; the check stopped")
             });
-            fail_all(slots, reason.clone());
             return Ok(());
         }
         // An error names what it broke by its path of aliases. One without
@@ -895,7 +1058,11 @@ impl GitHubSource for GitHubClient {
             return Ok(result);
         };
         result.as_of = Some(issue.fetched_at);
-        let Some(state) = issue.body.get("state").and_then(Value::as_str) else {
+        // The endpoint answers for a pull request too, which is no issue:
+        // the number then names nothing anybody could pick up.
+        let is_issue = issue.body.get("pull_request").is_none_or(Value::is_null);
+        let state = issue.body.get("state").and_then(Value::as_str);
+        let Some(state) = state.filter(|_| is_issue) else {
             result.partial = true;
             result.warn(format!("GitHub issue {repo}#{number} is unavailable"));
             return Ok(result);
@@ -912,7 +1079,7 @@ impl GitHubSource for GitHubClient {
 
         let mut next = Some(format!("{issue_url}/timeline?per_page=100"));
         let mut visited = BTreeSet::new();
-        let mut linked_prs = BTreeMap::new();
+        let mut links = PrLinks::default();
         while let Some(url) = next.take() {
             if !safe_api_url(&url) || !visited.insert(url.clone()) {
                 result.partial = true;
@@ -931,14 +1098,16 @@ impl GitHubSource for GitHubClient {
                 return Ok(result);
             };
             for event in events {
-                apply_pr_event(event, &mut linked_prs);
+                apply_pr_event(event, &mut links);
             }
             next = page.next;
         }
-        let status = GhIssueStatus::new(repo, state, assignees, linked_prs.into_values());
+        let (prs, listed) = links.finish();
+        let status = GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), false);
         // REST does not say whether a cross-reference closes the issue, so
         // an open pull request elsewhere leaves the answer open.
         if let Some(doubt) = status.doubt(repo, number) {
+            result.unsettled = !result.partial;
             result.partial = true;
             result.warn(doubt);
         }
@@ -1070,48 +1239,45 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
     for user in node["assignees"]["nodes"].as_array()? {
         assignees.push(user["login"].as_str()?.to_owned());
     }
-    // `Some(None)` is something other than a pull request, such as an issue.
-    let pull_request = |node: &Value, closes: bool| -> Option<Option<GhPr>> {
-        let fields = node.as_object()?;
-        if fields
-            .get("__typename")
-            .is_some_and(|kind| kind != "PullRequest")
-        {
-            return Some(None);
-        }
-        Some(Some(GhPr::new(
+    let pull_request = |node: &Value, closes: bool| -> Option<GhPr> {
+        Some(GhPr::new(
             node["url"].as_str()?,
             node["state"].as_str().unwrap_or("unknown"),
             node["isDraft"].as_bool().unwrap_or(false),
             Some(closes),
-        )))
+        ))
+    };
+    // What an event refers to: `Some(None)` is something other than a pull
+    // request, such as an issue.
+    let referenced = |node: &Value, closes: bool| -> Option<Option<GhPr>> {
+        match node.as_object()?.get("__typename")?.as_str()? {
+            "PullRequest" => pull_request(node, closes).map(Some),
+            _ => Some(None),
+        }
     };
     // In timeline order, so a later unlink undoes an earlier link, as it
     // does on the REST path.
-    let mut prs: BTreeMap<String, GhPr> = BTreeMap::new();
+    let mut links = PrLinks::default();
     let timeline = &node["timelineItems"];
-    let truncated = timeline["pageInfo"]["hasPreviousPage"] == true;
+    // Without it nothing says that these are all the events.
+    let truncated = timeline["pageInfo"]["hasPreviousPage"].as_bool()?;
     for event in timeline["nodes"].as_array()? {
-        match event.as_object()?.get("__typename").and_then(Value::as_str) {
-            Some("CrossReferencedEvent") => {
-                let closes = event["willCloseTarget"].as_bool().unwrap_or(false);
-                if let Some(pr) = pull_request(&event["source"], closes)? {
-                    let closes = prs
-                        .get(&pr.url)
-                        .and_then(|known| known.closes)
-                        .max(pr.closes);
-                    prs.insert(pr.url.clone(), GhPr { closes, ..pr });
+        match event.as_object()?.get("__typename")?.as_str()? {
+            "CrossReferencedEvent" => {
+                // Without it nothing says that the mention does not close.
+                let closes = event["willCloseTarget"].as_bool()?;
+                if let Some(pr) = referenced(&event["source"], closes)? {
+                    links.mention(pr);
                 }
             }
-            Some("ConnectedEvent") => {
-                if let Some(pr) = pull_request(&event["subject"], true)? {
-                    prs.insert(pr.url.clone(), pr);
+            "ConnectedEvent" => {
+                if let Some(pr) = referenced(&event["subject"], true)? {
+                    links.link(pr);
                 }
             }
-            Some("DisconnectedEvent") => {
-                let subject = &event["subject"];
-                if subject.as_object()?.get("__typename") == Some(&json!("PullRequest")) {
-                    prs.remove(subject["url"].as_str()?);
+            "DisconnectedEvent" => {
+                if let Some(pr) = referenced(&event["subject"], false)? {
+                    links.unlink(&pr.url);
                 }
             }
             _ => {}
@@ -1119,15 +1285,15 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
     }
     // The pull requests that close the issue as of now.
     for node in node["closedByPullRequestsReferences"]["nodes"].as_array()? {
-        if let Some(pr) = pull_request(node, true)? {
-            prs.insert(pr.url.clone(), pr);
-        }
+        links.link(pull_request(node, true)?);
     }
+    let (prs, listed) = links.finish();
     Some(GhIssueStatus::derive(
         repo,
         state,
         assignees,
-        prs.into_values(),
+        prs,
+        Some(listed),
         truncated,
     ))
 }
@@ -1221,7 +1387,7 @@ fn next_link(header: &str) -> Option<&str> {
     })
 }
 
-fn apply_pr_event(event: &Value, prs: &mut BTreeMap<String, GhPr>) {
+fn apply_pr_event(event: &Value, links: &mut PrLinks) {
     let source = &event["source"]["issue"];
     let target = &event["subject"];
     let pull_request = [source, target].into_iter().find_map(|issue| {
@@ -1243,18 +1409,9 @@ fn apply_pr_event(event: &Value, prs: &mut BTreeMap<String, GhPr>) {
     };
     match event["event"].as_str() {
         // REST does not say whether a cross-reference closes the issue.
-        Some("cross-referenced") => {
-            let closes = prs.get(url).and_then(|known| known.closes);
-            prs.insert(url.into(), GhPr::new(url, state, draft, closes));
-        }
-        Some("connected") => {
-            prs.insert(url.into(), GhPr::new(url, state, draft, Some(true)));
-        }
-        // As in 0.3.1, unlinking removes the pull request; a later
-        // cross-reference lists it again.
-        Some("disconnected") => {
-            prs.remove(url);
-        }
+        Some("cross-referenced") => links.mention(GhPr::new(url, state, draft, None)),
+        Some("connected") => links.link(GhPr::new(url, state, draft, Some(true))),
+        Some("disconnected") => links.unlink(url),
         _ => {}
     }
 }
@@ -1369,6 +1526,7 @@ impl CachedStatus {
             }
             Some(status) => {
                 if let Some(doubt) = status.doubt(repo, number) {
+                    result.unsettled = true;
                     result.partial = true;
                     result.warn(doubt);
                 }
@@ -1630,7 +1788,7 @@ mod tests {
             "state": state,
             "assignees": {"nodes": assignees.iter().map(|login| json!({"login": login})).collect::<Vec<_>>()},
             "closedByPullRequestsReferences": {"nodes": closing},
-            "timelineItems": {"nodes": timeline},
+            "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": timeline},
         })
     }
 
@@ -1811,8 +1969,8 @@ mod tests {
                             json!({"state": "closed", "pull_request": {"merged_at": null}})
                         ),
                         source("else/where", 7, json!({"state": "open"})),
-                        // Unlinking removes a pull request as it did in
-                        // 0.3.1, whether or not it also mentioned the issue.
+                        // Unlinking removes the manual link only: a pull
+                        // request that also mentions the issue still does.
                         source("o/r", 33, json!({"state": "open"})),
                         linked("connected", 33),
                         linked("disconnected", 33),
@@ -1851,8 +2009,10 @@ mod tests {
                 ("#30".to_owned(), "open", true, None, true),
                 ("#31".to_owned(), "merged", false, None, false),
                 ("#32".to_owned(), "closed", false, None, false),
+                ("#33".to_owned(), "open", false, None, true),
             ]
         );
+        // The list 0.3.1 kept drops a pull request whenever it is unlinked.
         assert_eq!(
             status.linked_prs,
             [
@@ -2594,8 +2754,8 @@ mod tests {
                     event("ConnectedEvent", "subject", 2, "MERGED"),
                     mention.clone(),
                     event("DisconnectedEvent", "subject", 5, "OPEN"),
-                    // Mentioned, linked, unlinked: gone, as in 0.3.1, which
-                    // removed a pull request whenever it was unlinked.
+                    // Mentioned, linked, unlinked: the mention is still
+                    // there, though 0.3.1's list dropped the pull request.
                     mention_of(8),
                     event("ConnectedEvent", "subject", 8, "OPEN"),
                     event("DisconnectedEvent", "subject", 8, "OPEN"),
@@ -2628,9 +2788,15 @@ mod tests {
                 ("#3".to_owned(), "open", Some(false), true),
                 // GitHub's current closing references win over the timeline.
                 ("#5".to_owned(), "open", Some(true), true),
+                ("#8".to_owned(), "open", Some(false), true),
                 ("#9".to_owned(), "open", Some(false), true),
             ]
         );
+        let listed: Vec<_> = [2, 3, 5, 9]
+            .iter()
+            .map(|number| format!("https://github.com/o/r/pull/{number}"))
+            .collect();
+        assert_eq!(status.linked_prs, listed);
         assert_eq!(status.taken_by, Some(TakenBy::ClosingPr));
         assert_eq!(status.claiming_pr().unwrap().label(None), "o/r#5");
         assert!(parse_issue("o/r", &json!({"state": "OPEN"})).is_none());
@@ -2962,9 +3128,9 @@ mod tests {
             ["al".into()],
             pull("open")
         )));
-        // An old record's list of pull requests was read another way, so
-        // only its state and assignees are compared.
-        assert!(!old.differs_from(&GhIssueStatus::new("o/r", "open", [], [])));
+        // The list of pull requests is written as 0.3.1 wrote it, so a
+        // pull request that is gone from it is a change.
+        assert!(old.differs_from(&GhIssueStatus::new("o/r", "open", [], [])));
         // Without a token a mention's effect is unknown; learning it with a
         // token later is not a change, but a different answer is.
         let seen =
@@ -3034,6 +3200,35 @@ mod tests {
         }
         assert!(mentioned(Some(false)).differs_from(&busy(Some(true))));
         assert!(busy(Some(true)).differs_from(&busy(Some(false))));
+        // A mention that left the window leaves the verdict unknown, which
+        // is no change; one that is still there and was merged is.
+        let slid = GhIssueStatus {
+            truncated: true,
+            available: None,
+            ..GhIssueStatus::new("o/r", "open", [], [])
+        };
+        assert!(!busy(Some(false)).differs_from(&slid));
+        // The other way round an open pull request entered the window:
+        // new activity, which takes an issue whose verdict was open.
+        assert!(slid.differs_from(&busy(Some(false))));
+        // Learning that such an issue is free is no change on GitHub.
+        assert!(!slid.differs_from(&free) && !free.differs_from(&slid));
+        let merged = GhIssueStatus {
+            truncated: true,
+            available: None,
+            ..GhIssueStatus::new(
+                "o/r",
+                "open",
+                [],
+                [GhPr::new(
+                    "https://github.com/o/r/pull/5",
+                    "merged",
+                    false,
+                    Some(false),
+                )],
+            )
+        };
+        assert!(busy(Some(false)).differs_from(&merged) && merged.differs_from(&busy(Some(false))));
         // Two complete records are compared in full.
         let whole = |numbers: &[u64]| {
             let prs = numbers.iter().map(|number| {
@@ -3073,6 +3268,481 @@ mod tests {
             ["GitHub issue o/r#5 is unavailable"]
         );
         assert_eq!(github.requests(), 0);
+        Ok(())
+    }
+
+    /// What the REST path makes of o/r#17, given its issue record and its
+    /// one page of timeline events.
+    fn rest_result(issue: Value, timeline: Value) -> Result<GitHubResult> {
+        let store = Store::memory()?;
+        let github = scripted(
+            20,
+            None,
+            [
+                exchange(ISSUE, 200, None, None, None, issue),
+                exchange(TIMELINE, 200, None, None, None, timeline),
+            ],
+        )?;
+        let batch = github.statuses(&store, &[("o/r", 17)], Freshness::Default, time())?;
+        Ok(batch.results.into_iter().next().unwrap())
+    }
+
+    /// A REST timeline event about pull request `url`.
+    fn rest_event(kind: &str, url: &str, state: &str) -> Value {
+        let pull = json!({"state": state, "pull_request": {"html_url": url, "merged_at": null}});
+        if kind == "cross-referenced" {
+            json!({"event": kind, "source": {"issue": pull}})
+        } else {
+            json!({"event": kind, "subject": pull})
+        }
+    }
+
+    /// `linked_prs` as 0.3.1 computed it from a REST timeline.
+    fn list_of_0_3_1(events: &Value) -> Vec<String> {
+        let mut prs = BTreeSet::new();
+        for event in events.as_array().unwrap() {
+            let source = &event["source"]["issue"];
+            let target = &event["subject"];
+            let url = [source, target].into_iter().find_map(|issue| {
+                let pr = issue.get("pull_request")?.as_object()?;
+                pr.get("html_url")
+                    .and_then(Value::as_str)
+                    .or_else(|| issue["html_url"].as_str())
+            });
+            let Some(url) = url else { continue };
+            match event["event"].as_str() {
+                Some("cross-referenced" | "connected") => {
+                    prs.insert(url.to_owned());
+                }
+                Some("disconnected") => {
+                    prs.remove(url);
+                }
+                _ => {}
+            }
+        }
+        prs.into_iter().collect()
+    }
+
+    /// The GraphQL timeline node of a REST fixture event.
+    fn graphql_event(event: &Value) -> Value {
+        let pull = [&event["source"]["issue"], &event["subject"]]
+            .into_iter()
+            .find(|pull| pull.is_object())
+            .unwrap();
+        let pull = json!({
+            "__typename": "PullRequest",
+            "url": pull["pull_request"]["html_url"],
+            "state": pull["state"].as_str().unwrap().to_uppercase(),
+            "isDraft": false,
+        });
+        match event["event"].as_str().unwrap() {
+            "cross-referenced" => json!({
+                "__typename": "CrossReferencedEvent", "willCloseTarget": false, "source": pull,
+            }),
+            "connected" => json!({"__typename": "ConnectedEvent", "subject": pull}),
+            _ => json!({"__typename": "DisconnectedEvent", "subject": pull}),
+        }
+    }
+
+    #[test]
+    fn a_mention_outlives_a_manual_link_that_is_added_and_removed() -> Result<()> {
+        let own = "https://github.com/o/r/pull/8";
+        let outside = "https://github.com/else/where/pull/7";
+        let open = json!({"state": "open", "assignees": []});
+        let linked_and_unlinked = |url: &str| {
+            json!([
+                rest_event("cross-referenced", url, "open"),
+                rest_event("connected", url, "open"),
+                rest_event("disconnected", url, "open"),
+            ])
+        };
+
+        // An open pull request of the repository mentions the issue. Linking
+        // it by hand and unlinking it again leaves the mention, so it still
+        // takes the issue, on both paths.
+        let events = linked_and_unlinked(own);
+        let rest = rest_result(open.clone(), events.clone())?;
+        let nodes: Vec<_> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(graphql_event)
+            .collect();
+        let graphql = parse_issue("o/r", &node("OPEN", &[], json!([]), json!(nodes))).unwrap();
+        assert!(rest.verified(), "{:?}", rest.warnings);
+        for (status, closes) in [
+            (rest.status.as_ref().unwrap(), None),
+            (&graphql, Some(false)),
+        ] {
+            assert_eq!(status.taken_by, Some(TakenBy::ReferencingPr), "{closes:?}");
+            assert_eq!(status.available, Some(false));
+            let prs = status.prs.as_ref().unwrap();
+            assert_eq!(prs.len(), 1);
+            assert_eq!(
+                (
+                    prs[0].url.as_str(),
+                    prs[0].state.as_str(),
+                    prs[0].closes,
+                    prs[0].claims
+                ),
+                (own, "open", closes, true)
+            );
+            // The legacy list is what 0.3.1 wrote for this timeline.
+            assert_eq!(status.linked_prs, list_of_0_3_1(&events));
+            assert!(status.linked_prs.is_empty());
+        }
+
+        // Outside the repository the mention may still close the issue,
+        // which REST does not tell: unknown, not available.
+        let rest = rest_result(open.clone(), linked_and_unlinked(outside))?;
+        assert!(!rest.verified());
+        let status = rest.status.as_ref().unwrap();
+        assert_eq!((status.available, status.taken_by), (None, None));
+        assert_eq!(status.prs.as_ref().unwrap()[0].closes, None);
+
+        // While it is linked, it closes the issue.
+        let linked = json!([
+            rest_event("cross-referenced", outside, "open"),
+            rest_event("connected", outside, "open"),
+        ]);
+        let rest = rest_result(open.clone(), linked.clone())?;
+        let status = rest.status.as_ref().unwrap();
+        assert_eq!(status.taken_by, Some(TakenBy::ClosingPr));
+        assert_eq!(status.linked_prs, list_of_0_3_1(&linked));
+
+        // A pull request that was only ever linked by hand is gone once it
+        // is unlinked.
+        let only_linked = json!([
+            rest_event("connected", own, "open"),
+            rest_event("disconnected", own, "open"),
+        ]);
+        let rest = rest_result(open, only_linked)?;
+        assert!(rest.verified());
+        assert_eq!(rest.status, Some(GhIssueStatus::new("o/r", "open", [], [])));
+        Ok(())
+    }
+
+    #[test]
+    fn an_upgrade_reads_the_same_timeline_as_unchanged() -> Result<()> {
+        let pull = |number: u64| format!("https://github.com/o/r/pull/{number}");
+        let outside = "https://github.com/else/where/pull/7";
+        // Mentions, links and unlinks in every order 0.3.1 told apart.
+        let events = json!([
+            rest_event("cross-referenced", &pull(1), "merged"),
+            rest_event("connected", &pull(2), "closed"),
+            rest_event("cross-referenced", &pull(3), "closed"),
+            rest_event("connected", &pull(3), "closed"),
+            rest_event("disconnected", &pull(3), "closed"),
+            rest_event("connected", &pull(4), "closed"),
+            rest_event("disconnected", &pull(4), "closed"),
+            rest_event("disconnected", &pull(5), "closed"),
+            rest_event("cross-referenced", &pull(5), "closed"),
+            rest_event("cross-referenced", outside, "closed"),
+        ]);
+        let legacy = list_of_0_3_1(&events);
+        assert_eq!(legacy, [outside.to_owned(), pull(1), pull(2), pull(5)]);
+        let old: GhIssueStatus = serde_json::from_value(
+            json!({"state": "open", "assignees": ["al"], "linked_prs": legacy}),
+        )?;
+
+        let issue = json!({"state": "open", "assignees": [{"login": "al"}]});
+        let rest = rest_result(issue, events.clone())?.status.unwrap();
+        let nodes: Vec<_> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(graphql_event)
+            .collect();
+        let graphql = parse_issue("o/r", &node("OPEN", &["al"], json!([]), json!(nodes))).unwrap();
+        for new in [&rest, &graphql] {
+            assert_eq!(new.linked_prs, old.linked_prs);
+            assert!(!old.differs_from(new) && !new.differs_from(&old));
+            // The pull request that still mentions the issue is not lost.
+            let urls: Vec<_> = new.prs.iter().flatten().map(|pr| pr.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                [outside.to_owned(), pull(1), pull(2), pull(3), pull(5)]
+            );
+        }
+        assert!(!rest.differs_from(&graphql) && !graphql.differs_from(&rest));
+
+        // Two snapshots 0.3.1 wrote still differ by their lists, as its
+        // history reported them, and so does one against a new record.
+        let listed = |urls: &[String]| -> Result<GhIssueStatus> {
+            Ok(serde_json::from_value(
+                json!({"state": "open", "assignees": ["al"], "linked_prs": urls}),
+            )?)
+        };
+        let before = listed(&[pull(1)])?;
+        let after = listed(&[pull(1), pull(2)])?;
+        assert!(before.differs_from(&after) && after.differs_from(&before));
+        assert!(!before.differs_from(&listed(&[pull(1)])?));
+        assert!(before.differs_from(&rest) && rest.differs_from(&before));
+        Ok(())
+    }
+
+    #[test]
+    fn pull_request_urls_are_read_by_path_segment() {
+        let pr = |url: &str| GhPr::new(url, "open", false, Some(false));
+        for (url, reference) in [
+            (
+                "https://github.com/acme/widgets/pull/7",
+                ("acme/widgets", 7),
+            ),
+            // Repositories named like a part of the path.
+            ("https://github.com/acme/pull/pull/7", ("acme/pull", 7)),
+            ("https://github.com/pull/pull/pull/7", ("pull/pull", 7)),
+            ("https://github.com/acme/issues/pull/7", ("acme/issues", 7)),
+            (
+                "https://github.com/acme/widgets/pull/7/files",
+                ("acme/widgets", 7),
+            ),
+            (
+                "https://github.com/acme/widgets/pull/7#issuecomment-1",
+                ("acme/widgets", 7),
+            ),
+            (
+                "https://github.com/acme/widgets/pull/7?diff=split",
+                ("acme/widgets", 7),
+            ),
+        ] {
+            assert_eq!(pr(url).reference(), Some(reference), "{url}");
+        }
+        for url in [
+            "https://github.com/acme/pull/7",
+            "https://github.com/acme/widgets/issues/7",
+            "https://github.com/acme/widgets/pull/x",
+            "https://github.com/acme/widgets/pull/",
+            "https://github.com/acme/widgets/pull",
+            "https://github.com//widgets/pull/7",
+            "https://github.com/acme//pull/7",
+            "https://github.com/a/b/c/pull/7",
+            "https://example.com/acme/widgets/pull/7",
+            "https://github.com/acme/widgets/pull/7x",
+        ] {
+            assert_eq!(pr(url).reference(), None, "{url}");
+        }
+
+        // An open pull request of a repository named `pull` takes its issue.
+        let url = "https://github.com/acme/pull/pull/7";
+        let status = GhIssueStatus::new("Acme/Pull", "open", [], [pr(url)]);
+        assert_eq!(status.taken_by, Some(TakenBy::ReferencingPr));
+        assert_eq!(status.available, Some(false));
+        assert_eq!(
+            status.verdict(Some("acme/pull")).as_deref(),
+            Some("taken: open PR #7 mentions this issue")
+        );
+        assert_eq!(pr(url).label(Some("acme/other")), "acme/pull#7");
+        assert_eq!(pr(url).label(None), "acme/pull#7");
+
+        // Issue references take the last `/issues/` of the path.
+        use crate::engine::IssueReference;
+        for (reference, repo) in [
+            ("https://github.com/acme/issues/issues/5", "acme/issues"),
+            ("https://github.com/issues/issues/issues/5", "issues/issues"),
+            ("https://github.com/acme/pull/issues/5", "acme/pull"),
+            ("acme/issues#5", "acme/issues"),
+        ] {
+            assert_eq!(
+                IssueReference::parse(reference).unwrap(),
+                IssueReference::GitHub(repo.into(), 5),
+                "{reference}"
+            );
+        }
+        for reference in [
+            "https://github.com/acme/issues/5",
+            "https://github.com/acme/pull/pull/5",
+            "https://github.com/a/b/c/issues/5",
+        ] {
+            assert!(IssueReference::parse(reference).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn rest_fallback_does_not_take_a_pull_request_for_an_issue() -> Result<()> {
+        // GitHub's issue endpoint answers for pull requests too. A stale
+        // reference to one is not an issue anybody can pick up.
+        let store = Store::memory()?;
+        let pull = json!({
+            "state": "open", "assignees": [],
+            "pull_request": {"html_url": "https://github.com/o/r/pull/17", "merged_at": null},
+        });
+        let github = scripted(20, None, [exchange(ISSUE, 200, None, None, None, pull)])?;
+        for requests in [1, 1] {
+            let batch = github.statuses(&store, &[("o/r", 17)], Freshness::Default, time())?;
+            let result = &batch.results[0];
+            assert_eq!(github.requests(), requests);
+            assert!(!result.verified() && result.partial);
+            assert_eq!(result.status, None);
+            assert_eq!(
+                result.warnings.last().map(String::as_str),
+                Some("GitHub issue o/r#17 is unavailable")
+            );
+        }
+
+        // The GraphQL path says the same of a number that is a pull request.
+        let store = Store::memory()?;
+        let github = client([graphql(json!({
+            "data": {"r0": {"nameWithOwner": "o/r", "i17": null}},
+            "errors": [{
+                "type": "NOT_FOUND", "path": ["r0", "i17"],
+                "message": "Could not resolve to an Issue with the number of 17.",
+            }],
+        }))])?;
+        let result = github.enrich(&store, "o/r", 17, Freshness::Default, time())?;
+        assert!(!result.verified());
+        assert_eq!(result.status, None);
+        assert_eq!(result.warnings, ["GitHub issue o/r#17 is unavailable"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_graphql_answer_missing_a_queried_field_is_not_verified() {
+        let mention = json!({
+            "__typename": "CrossReferencedEvent", "willCloseTarget": false,
+            "source": {
+                "__typename": "PullRequest", "url": "https://github.com/else/where/pull/7",
+                "state": "OPEN", "isDraft": false,
+            },
+        });
+        let complete = node("OPEN", &[], json!([]), json!([mention]));
+        assert_eq!(parse_issue("o/r", &complete).unwrap().available, Some(true));
+        assert_eq!(
+            parse_issue("o/r", &untouched()).unwrap().available,
+            Some(true)
+        );
+
+        let without = |pointer: &str, field: &str| {
+            let mut node = complete.clone();
+            let removed = node
+                .pointer_mut(pointer)
+                .and_then(Value::as_object_mut)
+                .and_then(|fields| fields.remove(field));
+            assert!(removed.is_some(), "{pointer} {field}");
+            node
+        };
+        for (pointer, field) in [
+            // Whether older events exist.
+            ("/timelineItems", "pageInfo"),
+            ("/timelineItems/pageInfo", "hasPreviousPage"),
+            // Whether the outside pull request closes the issue.
+            ("/timelineItems/nodes/0", "willCloseTarget"),
+            // What kind of event or source this is.
+            ("/timelineItems/nodes/0", "__typename"),
+            ("/timelineItems/nodes/0/source", "__typename"),
+            ("/timelineItems/nodes/0", "source"),
+            ("/timelineItems/nodes/0/source", "url"),
+            ("", "assignees"),
+            ("", "closedByPullRequestsReferences"),
+            ("", "state"),
+        ] {
+            assert_eq!(
+                parse_issue("o/r", &without(pointer, field)),
+                None,
+                "{pointer} {field}"
+            );
+        }
+        // A pull request whose state is missing may be open: unknown.
+        let stateless = parse_issue("o/r", &without("/timelineItems/nodes/0/source", "state"));
+        assert_eq!(stateless.unwrap().available, None);
+        // A null where a boolean was asked for is no answer either.
+        let mut nulled = complete.clone();
+        nulled["timelineItems"]["pageInfo"]["hasPreviousPage"] = Value::Null;
+        assert_eq!(parse_issue("o/r", &nulled), None);
+        let mut nulled = complete;
+        nulled["timelineItems"]["nodes"][0]["willCloseTarget"] = Value::Null;
+        assert_eq!(parse_issue("o/r", &nulled), None);
+    }
+
+    #[test]
+    fn a_stopped_check_still_answers_from_fresh_cache_entries() -> Result<()> {
+        let issues: Vec<_> = (1..=250).map(|number| ("o/r", number)).collect();
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        let cached = |store: &Store| -> Result<()> {
+            for number in [7, 120, 250] {
+                cache_status(store, "o/r", number, Some(&free), time())?;
+            }
+            Ok(())
+        };
+        let verified = |batch: &StatusBatch| -> Vec<usize> {
+            let verified = batch.results.iter().enumerate();
+            verified
+                .filter(|(_, result)| result.verified())
+                .map(|(index, _)| index + 1)
+                .collect()
+        };
+
+        // The budget is spent: every cached answer still counts, wherever
+        // it sits, and whether or not a fresh one was asked for.
+        for (token, freshness) in [
+            (Some("fixture-token"), Freshness::Default),
+            (Some("fixture-token"), Freshness::Fresh),
+            (None, Freshness::Default),
+            (None, Freshness::Fresh),
+        ] {
+            let store = Store::memory()?;
+            cached(&store)?;
+            let github = scripted(0, token, [])?;
+            let batch = github.statuses(&store, &issues, freshness, time())?;
+            assert_eq!(github.requests(), 0);
+            assert!(batch.budget_exhausted);
+            assert_eq!(verified(&batch), [7, 120, 250], "{token:?} {freshness:?}");
+            assert_eq!(batch.results[119].status.as_ref(), Some(&free));
+            assert_eq!(batch.results[119].as_of, Some(time()));
+            assert_eq!(batch.results[0].warnings.last().unwrap(), BUDGET_WARNING);
+        }
+
+        // GitHub rejects the token: the same holds, in this call and in
+        // the ones after it.
+        let store = Store::memory()?;
+        cached(&store)?;
+        let rejected = exchange(GRAPHQL, 401, None, None, None, json!({}));
+        let github = scripted(20, Some("fixture-token"), [rejected])?;
+        let batch = github.statuses(&store, &issues[..100], Freshness::Fresh, time())?;
+        assert_eq!(verified(&batch), [7]);
+        assert!(batch.results[0].warnings[0].starts_with("GitHub rejected the token (HTTP 401)"));
+        let batch = github.statuses(&store, &issues[100..], Freshness::Fresh, time())?;
+        assert_eq!(verified(&batch), [20, 150]);
+        assert_eq!(github.requests(), 1);
+
+        // A fresh read that succeeds with the last request of the budget is
+        // not a stopped check: what it found replaces the cached answer,
+        // even when that is less than the cache claimed to know.
+        let store = Store::memory()?;
+        cache_status(&store, "o/r", 17, Some(&free), time())?;
+        let mention = rest_event(
+            "cross-referenced",
+            "https://github.com/else/where/pull/7",
+            "open",
+        );
+        let github = scripted(
+            2,
+            None,
+            [
+                exchange(
+                    ISSUE,
+                    200,
+                    None,
+                    None,
+                    None,
+                    json!({"state": "open", "assignees": []}),
+                ),
+                exchange(TIMELINE, 200, None, None, None, json!([mention])),
+            ],
+        )?;
+        let later = time() + TimeDelta::minutes(1);
+        let batch = github.statuses(&store, &[("o/r", 17)], Freshness::Fresh, later)?;
+        let result = &batch.results[0];
+        assert_eq!(github.requests(), 2);
+        assert!(!result.verified() && result.unsettled && !batch.budget_exhausted);
+        assert_eq!(result.status.as_ref().unwrap().available, None);
+        assert_eq!(result.status.as_ref().unwrap().linked_prs.len(), 1);
+        assert_eq!(result.as_of, Some(later));
+        assert!(result
+            .warnings
+            .last()
+            .unwrap()
+            .starts_with("GitHub does not say without a token"));
         Ok(())
     }
 }

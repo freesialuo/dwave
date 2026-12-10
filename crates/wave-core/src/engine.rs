@@ -1562,6 +1562,24 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         })
     }
 
+    /// Returns new issues that the last [`Self::list`] of `filter` with
+    /// `new_since_last` handed out to its queue, for a caller that could
+    /// not use them yet: the next report lists them again, as long as they
+    /// still match.
+    pub fn requeue_new(&mut self, program_slug: &str, filter: &Filter, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let slug = program_slug.trim().to_ascii_lowercase();
+        let program = self
+            .store
+            .cached_program(&slug)?
+            .with_context(|| format!("Wave program {slug} is not cached"))?;
+        // The name `list` gives the discovery of this filter.
+        let name = serde_json::to_string(&(record_id(&program.data)?, filter.normalized()))?;
+        self.store.requeue_discovered(&name, ids)
+    }
+
     fn listing_repo_id(&self, program_id: &str, filter: &Filter) -> Result<Option<String>> {
         let mut names = filter.repos.iter().map(|name| name.to_ascii_lowercase());
         let first = names.next();
