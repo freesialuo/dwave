@@ -66,9 +66,16 @@ pub struct GitHubCheck {
     pub taken_by: TakenCounts,
     /// Taken issues left out of the result; 0 unless `filtered`.
     pub removed: u64,
-    /// Issues whose GitHub status could not be read, or that the request
-    /// budget did not reach. Left out in the `matching` scope, so that every
-    /// issue it lists is confirmed available; listed in the others.
+    /// Issues GitHub definitively has no record of: deleted, really a pull
+    /// request, in a repository that is gone or out of reach, or without a
+    /// usable GitHub reference on Wave. Left out when `filtered`, and never
+    /// a reason to call the result partial: asking again changes nothing.
+    pub missing: u64,
+    /// Issues whose GitHub status could not be read this time, or that the
+    /// request budget did not reach. Left out when `filtered`, so that
+    /// every issue listed is confirmed available; a new one waits for the
+    /// next run. Each issue handed to the check is exactly one of
+    /// `verified`, `missing`, `unverified`, and `unchecked`.
     pub unverified: u64,
     /// Matching issues that were not checked because the requested page was
     /// already full; they belong to later pages.
@@ -461,8 +468,12 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if let Some(github) = data.get("github") {
-                for line in github_lines(github, repo_name(data)) {
-                    writeln!(out, "{line}")?;
+                if data["github_missing"] == true {
+                    writeln!(out, "GitHub: not found (see warnings)")?;
+                } else {
+                    for line in github_lines(github, repo_name(data)) {
+                        writeln!(out, "{line}")?;
+                    }
                 }
                 writeln!(out, "GitHub as of: {}", cell(&data["github_as_of"]))?;
             }
@@ -988,7 +999,8 @@ fn issue_ref(issue: &Value) -> String {
 }
 
 /// The verdict on an issue row: `[GitHub: available]`, `[GitHub: taken:
-/// open PR #12]`, or `[GitHub unavailable]` when the check failed.
+/// open PR #12]`, `[GitHub: not found]` when GitHub has no such issue, or
+/// `[GitHub unavailable]` when the check failed.
 fn github_label(issue: &Value) -> String {
     let Some(github) = issue.get("github") else {
         return String::new();
@@ -999,6 +1011,7 @@ fn github_label(issue: &Value) -> String {
         .and_then(|status| status.verdict(repo_name(issue)))
     {
         Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        None if issue["github_missing"] == true => " [GitHub: not found]".into(),
         None if github.is_null() => " [GitHub unavailable]".into(),
         // A record without a verdict, as stored before 0.3.2.
         None => format!(
@@ -1159,6 +1172,13 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
         ));
     } else {
         parts.push("none taken".into());
+    }
+    if check.missing > 0 {
+        parts.push(format!(
+            "{} not found on GitHub{}",
+            check.missing,
+            if check.filtered { " and left out" } else { "" }
+        ));
     }
     if check.unverified > 0 {
         parts.push(format!(
@@ -1570,6 +1590,11 @@ mod tests {
             github_part(&rendered(&failed)),
             ["GitHub: unavailable (see warnings)", "GitHub as of: -"]
         );
+        failed.data["github_missing"] = json!(true);
+        assert_eq!(
+            github_part(&rendered(&failed)),
+            ["GitHub: not found (see warnings)", "GitHub as of: -"]
+        );
         // A record from before 0.3.2 has no verdict to print.
         let old = rendered(&issue(json!({
             "state": "open", "assignees": ["al"],
@@ -1604,6 +1629,10 @@ mod tests {
         let label = |github: Option<Value>| github_label(&row(github));
         assert_eq!(label(None), "");
         assert_eq!(label(Some(Value::Null)), " [GitHub unavailable]");
+        // GitHub's answer that there is no such issue is not a failure.
+        let mut gone = row(Some(Value::Null));
+        gone["github_missing"] = json!(true);
+        assert_eq!(github_label(&gone), " [GitHub: not found]");
         assert_eq!(
             label(Some(github("open", &[], vec![]))),
             " [GitHub: available]"
@@ -1663,7 +1692,7 @@ mod tests {
         report.meta.github_check = Some(GitHubCheck {
             filtered: true,
             scope: CheckScope::Matching,
-            issues: 9,
+            issues: 10,
             verified: 7,
             taken: 6,
             taken_by: TakenCounts {
@@ -1673,6 +1702,7 @@ mod tests {
                 referencing_pr: 1,
             },
             removed: 6,
+            missing: 1,
             unverified: 1,
             unchecked: 1,
         });
@@ -1682,7 +1712,7 @@ mod tests {
         assert_eq!(lines[2], "Page 1 of 1 · 1 of 1 issue(s)");
         assert_eq!(
             lines[3],
-            "GitHub: 7 of 9 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
+            "GitHub: 7 of 10 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 not found on GitHub and left out · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
         );
 
         // Annotating keeps every row, and a rollup carries the same summary.

@@ -483,6 +483,8 @@ fn issue_show_keeps_wave_data_when_github_identity_is_invalid() {
     assert_eq!(issue["data"]["id"], ISSUE_ID);
     assert_eq!(issue["meta"]["partial"], true);
     assert!(issue["data"]["github"].is_null());
+    // Nothing GitHub could be asked about, rather than a check that failed.
+    assert_eq!(issue["data"]["github_missing"], true);
     assert!(issue["meta"]["warnings"][0]
         .as_str()
         .unwrap()
@@ -825,43 +827,43 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     );
     assert_eq!(repeat["data"], json!([]));
 
-    // A new issue GitHub cannot check is not reported as new, and not
-    // lost either: it waits in the queue, and every run tries it again.
-    for _ in 0..2 {
-        let unchecked = envelope(&fixture.run(&new_and_free), 1);
-        assert_eq!(unchecked["data"], json!([]));
-        assert_eq!(unchecked["meta"]["partial"], true);
-        assert_eq!(
-            unchecked["meta"]["warnings"],
-            json!([
-                "GitHub verified 0 of 1 new issues; the 1 it could not check are not listed and wait for the next run, see the other warnings",
-                "Wave issue has no GitHub repository or issue number",
-            ])
-        );
-        assert_eq!(
-            unchecked["meta"]["github_check"],
-            json!({
-                "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
-                "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
-                "removed": 0, "unverified": 1, "unchecked": 0,
-            })
-        );
-        assert_eq!(unchecked["page"]["total"], 0);
-        assert_eq!(unchecked["page"]["total_exact"], false);
-    }
-    // The same queue without the availability filter's check still has it.
-    let annotated = envelope(
-        &fixture.run(&[
+    // A new issue whose Wave record names no GitHub issue can never be
+    // confirmed: it is counted, left out, and not asked about again.
+    let unlinked = envelope(&fixture.run(&new_and_free), 0);
+    assert_eq!(unlinked["data"], json!([]));
+    assert_eq!(unlinked["meta"]["partial"], false);
+    assert_eq!(
+        unlinked["meta"]["warnings"],
+        json!([
+            "1 new issue(s) not found on GitHub and left out, see the other warnings",
+            "Wave issue has no GitHub repository or issue number",
+        ])
+    );
+    assert_eq!(
+        unlinked["meta"]["github_check"],
+        json!({
+            "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
+            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
+            "removed": 0, "missing": 1, "unverified": 0, "unchecked": 0,
+        })
+    );
+    assert_eq!(unlinked["page"]["total"], 0);
+    assert_eq!(unlinked["page"].get("total_exact"), None);
+    // It is gone from the queue, with or without the check.
+    for args in [
+        &new_and_free[..],
+        &[
             "issues",
             "--unassigned",
             "--new-since-last",
             "--offline",
             "--json",
-        ]),
-        10,
-    );
-    assert_eq!(annotated["data"][0]["title"], "Second issue");
-    assert_eq!(envelope(&fixture.run(&new_and_free), 0)["data"], json!([]));
+        ],
+    ] {
+        let repeat = envelope(&fixture.run(args), 0);
+        assert_eq!(repeat["data"], json!([]));
+        assert_eq!(repeat["meta"].get("github_check"), None);
+    }
 
     let reference = "org/project#77";
     envelope(
@@ -998,7 +1000,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
             "filtered": filtered, "scope": if filtered { "matching" } else { "listed" },
             "issues": 1, "verified": 1, "taken": 1,
             "taken_by": { "closed": 0, "assignee": 1, "closing_pr": 0, "referencing_pr": 0 },
-            "removed": u64::from(filtered), "unverified": 0, "unchecked": 0,
+            "removed": u64::from(filtered), "missing": 0, "unverified": 0, "unchecked": 0,
         })
     };
     for filter in [
@@ -1044,7 +1046,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
             "filtered": filtered, "scope": if filtered { "matching" } else { "listed" },
             "issues": 1, "verified": 0, "taken": 0,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
-            "removed": 0, "unverified": 1, "unchecked": 0,
+            "removed": 0, "missing": 0, "unverified": 1, "unchecked": 0,
         })
     };
     let verified = envelope(
@@ -1084,68 +1086,71 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
     );
 }
 
+/// `count` open, unassigned issues without a PR: org/project#1 is the
+/// most recently updated, #2 the next, and so on.
+struct OpenIssues {
+    count: u64,
+}
+impl wave_core::source::WaveSource for OpenIssues {
+    fn program(&self, slug: &str) -> anyhow::Result<wave_core::source::Program> {
+        Ok(json!({ "id": "stellar-id", "slug": slug }))
+    }
+
+    fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<wave_core::source::Wave>> {
+        anyhow::bail!("fixture has no waves endpoint")
+    }
+
+    fn issues_page(
+        &self,
+        _: &wave_core::source::RemoteQuery,
+        _: Option<&str>,
+    ) -> anyhow::Result<wave_core::source::Page<wave_core::source::Issue>> {
+        let data = (1..=self.count)
+            .map(|number| {
+                json!({
+                    "id": format!("issue-{number}"), "state": "open",
+                    "title": format!("Issue {number}"), "waveProgramId": "stellar-id",
+                    "updatedAt": format!("2026-02-{:02}T00:00:00Z", 28 - number),
+                    "prLink": null, "assignedApplicant": null,
+                    "gitHubIssueNumber": number,
+                    "repo": {"gitHubRepoFullName": "org/project"},
+                })
+            })
+            .collect();
+        Ok(wave_core::source::Page {
+            data,
+            total: Some(self.count),
+            next_cursor: None,
+        })
+    }
+
+    fn issue(&self, _: &str) -> anyhow::Result<Option<wave_core::source::Issue>> {
+        anyhow::bail!("fixture has no single-issue endpoint")
+    }
+}
+
+/// Syncs the program's scope as it stands with `count` open issues.
+fn sync_open_issues(fixture: &Fixture, count: u64) {
+    use wave_core::engine::{Engine, EngineConfig, ListingOptions};
+    let mut store = fixture.store();
+    Engine::new(&mut store, &OpenIssues { count }, EngineConfig::default())
+        .list(
+            "stellar",
+            &wave_core::filter::Filter::default(),
+            ListingOptions {
+                full: true,
+                ..ListingOptions::default()
+            },
+        )
+        .unwrap();
+}
+
 #[test]
 fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
-    use wave_core::{
-        engine::{Engine, EngineConfig, ListingOptions},
-        filter::Filter,
-        github::GhIssueStatus,
-        source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
-    };
-
-    /// `count` open, unassigned issues without a PR: org/project#1 is the
-    /// most recently updated, #2 the next, and so on.
-    struct Source {
-        count: u64,
-    }
-    impl WaveSource for Source {
-        fn program(&self, slug: &str) -> anyhow::Result<Program> {
-            Ok(json!({ "id": "stellar-id", "slug": slug }))
-        }
-
-        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
-            anyhow::bail!("fixture has no waves endpoint")
-        }
-
-        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
-            let data = (1..=self.count)
-                .map(|number| {
-                    json!({
-                        "id": format!("issue-{number}"), "state": "open",
-                        "title": format!("Issue {number}"), "waveProgramId": "stellar-id",
-                        "updatedAt": format!("2026-02-{:02}T00:00:00Z", 28 - number),
-                        "prLink": null, "assignedApplicant": null,
-                        "gitHubIssueNumber": number,
-                        "repo": {"gitHubRepoFullName": "org/project"},
-                    })
-                })
-                .collect();
-            Ok(Page {
-                data,
-                total: Some(self.count),
-                next_cursor: None,
-            })
-        }
-
-        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
-            anyhow::bail!("fixture has no single-issue endpoint")
-        }
-    }
+    use wave_core::github::GhIssueStatus;
 
     let fixture = Fixture::new("new-github-pages");
-    let sync = |count| {
-        let mut store = fixture.store();
-        Engine::new(&mut store, &Source { count }, EngineConfig::default())
-            .list(
-                "stellar",
-                &Filter::default(),
-                ListingOptions {
-                    full: true,
-                    ..ListingOptions::default()
-                },
-            )
-            .unwrap();
-    };
+    let sync = |count| sync_open_issues(&fixture, count);
     let new = |page: &'static str, format: &[&'static str]| {
         let mut args = vec![
             "issues",
@@ -1197,7 +1202,7 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
         json!({
             "filtered": true, "scope": "new", "issues": 4, "verified": 3, "taken": 2,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 2, "referencing_pr": 0 },
-            "removed": 2, "unverified": 1, "unchecked": 0,
+            "removed": 2, "missing": 0, "unverified": 1, "unchecked": 0,
         })
     );
     assert_eq!(first["meta"]["partial"], true);
@@ -1280,6 +1285,181 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     let done = envelope(&new("1", json), 0);
     assert_eq!(done["data"], json!([]));
     assert_eq!(done["meta"].get("github_check"), None);
+}
+
+#[test]
+fn issues_github_has_no_record_of_are_left_out_for_good() {
+    use wave_core::github::{cache_status, GhIssueStatus};
+
+    let fixture = Fixture::new("github-missing");
+    let free = GhIssueStatus::new("org/project", "open", [], []);
+    // GitHub's answer that there is no such issue, as a check caches it.
+    let gone = |number| {
+        cache_status(&fixture.store(), "org/project", number, None, Utc::now()).unwrap();
+    };
+    let new = || {
+        fixture.run(&[
+            "issues",
+            "--unassigned",
+            "--new-since-last",
+            "--github",
+            "--offline",
+            "--json",
+        ])
+    };
+    let counts = |output: &Value| {
+        let check = &output["meta"]["github_check"];
+        let count = |field: &str| check[field].as_u64().unwrap();
+        // Every issue handed to the check has exactly one outcome.
+        assert_eq!(
+            count("issues"),
+            count("verified") + count("missing") + count("unverified") + count("unchecked"),
+            "{check}"
+        );
+        (
+            count("issues"),
+            count("verified"),
+            count("missing"),
+            count("unverified"),
+        )
+    };
+    const GONE: &str = "GitHub issue org/project#2 is unavailable";
+    const DOUBT: &str = "GitHub does not say without a token whether open PR else/where#7 closes org/project#3; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to find out";
+
+    sync_open_issues(&fixture, 1);
+    assert_eq!(envelope(&new(), 0)["data"], json!([]));
+
+    // Three new issues: GitHub has no #2, cannot settle #3, and confirms #4.
+    sync_open_issues(&fixture, 4);
+    seed_github(&fixture, "org/project", 1, &free);
+    gone(2);
+    seed_github(&fixture, "org/project", 3, &unsettled("org/project"));
+    seed_github(&fixture, "org/project", 4, &free);
+    let first = envelope(&new(), 10);
+    assert_eq!(ids(&first), ["issue-4"]);
+    assert_eq!(counts(&first), (3, 1, 1, 1));
+    assert_eq!(first["meta"]["github_check"]["removed"], 0);
+    // Only the one that may yet be confirmed makes the result partial.
+    assert_eq!(first["meta"]["partial"], true);
+    assert_eq!(
+        first["meta"]["warnings"],
+        json!([
+            "1 new issue(s) not found on GitHub and left out, see the other warnings",
+            DOUBT,
+            GONE,
+            "GitHub verified 1 of 2 new issues; the 1 it could not check are not listed and wait for the next run, see the other warnings",
+        ])
+    );
+    assert_eq!(first["page"]["total"], 1);
+
+    // The next run asks about the waiting issue again, and no longer
+    // about the one GitHub does not have.
+    let second = envelope(&new(), 1);
+    assert_eq!(second["data"], json!([]));
+    assert_eq!(counts(&second), (1, 0, 0, 1));
+    assert_eq!(second["meta"]["partial"], true);
+    assert_eq!(second["meta"]["warnings"][0], DOUBT);
+
+    // Once GitHub says it has no such issue either, the run is complete:
+    // nothing new, nothing waiting, no failure.
+    gone(3);
+    let third = envelope(&new(), 0);
+    assert_eq!(third["data"], json!([]));
+    assert_eq!(third["meta"]["partial"], false);
+    assert_eq!(counts(&third), (1, 0, 1, 0));
+    assert_eq!(
+        third["meta"]["warnings"],
+        json!([
+            "1 new issue(s) not found on GitHub and left out, see the other warnings",
+            "GitHub issue org/project#3 is unavailable",
+        ])
+    );
+    assert_eq!(third["page"]["total"], 0);
+    assert_eq!(third["page"].get("total_exact"), None);
+    let fourth = envelope(&new(), 0);
+    assert_eq!(fourth["data"], json!([]));
+    assert_eq!(fourth["meta"].get("github_check"), None);
+
+    // A listing of free issues leaves the two out and is complete.
+    let listing = envelope(
+        &fixture.run(&["issues", "--unassigned", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(ids(&listing), ["issue-1", "issue-4"]);
+    assert_eq!(listing["meta"]["partial"], false);
+    assert_eq!(counts(&listing), (4, 2, 2, 0));
+    assert_eq!(
+        listing["meta"]["github_check"],
+        json!({
+            "filtered": true, "scope": "matching", "issues": 4, "verified": 2, "taken": 0,
+            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
+            "removed": 0, "missing": 2, "unverified": 0, "unchecked": 0,
+        })
+    );
+    assert_eq!(
+        listing["page"],
+        json!({ "page": 1, "limit": 20, "total": 2, "pages": 1, "next_page": null })
+    );
+    let human = fixture.run(&["issues", "--unassigned", "--github", "--offline"]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.ends_with(
+            "\nPage 1 of 1 · 2 of 2 issue(s)\n\
+             GitHub: 2 of 4 matching issue(s) checked · none taken · 2 not found on GitHub and left out\n"
+        ),
+        "{stdout}"
+    );
+    let rollup = envelope(
+        &fixture.run(&[
+            "issues",
+            "--unassigned",
+            "--group-by",
+            "repo",
+            "--github",
+            "--offline",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(rollup["data"][0]["issues"], 2);
+    assert_eq!(rollup["meta"]["partial"], false);
+
+    // Where GitHub only annotates, the row stays and says so.
+    let annotated = envelope(
+        &fixture.run(&["issues", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(annotated["meta"]["partial"], false);
+    assert_eq!(counts(&annotated), (4, 2, 2, 0));
+    let rows = annotated["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let missing = matches!(row["id"].as_str(), Some("issue-2" | "issue-3"));
+        assert_eq!(row["github"].is_null(), missing, "{row}");
+        assert_eq!(
+            row.get("github_missing"),
+            missing.then_some(&json!(true)),
+            "{row}"
+        );
+    }
+    let human = fixture.run(&["issues", "--github", "--offline"]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains(" Issue 2 [GitHub: not found]\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(" Issue 1 [GitHub: available]\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.ends_with(
+            "GitHub: 2 of 4 listed issue(s) checked · none taken · 2 not found on GitHub\n"
+        ),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -2238,7 +2418,7 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
     let check = json!({
         "filtered": true, "scope": "matching", "issues": 9, "verified": 9, "taken": 4,
         "taken_by": { "closed": 1, "assignee": 1, "closing_pr": 1, "referencing_pr": 1 },
-        "removed": 4, "unverified": 0, "unchecked": 0,
+        "removed": 4, "missing": 0, "unverified": 0, "unchecked": 0,
     });
 
     // Wave lists nine issues as available; GitHub shows four of them taken.

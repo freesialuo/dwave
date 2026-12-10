@@ -480,6 +480,12 @@ pub struct GitHubResult {
     /// `status` are GitHub's as of `as_of`.
     #[serde(skip)]
     pub unsettled: bool,
+    /// A definitive answer that there is nothing to check: GitHub has no
+    /// such issue (it was deleted, the number is a pull request, the
+    /// repository is gone or out of reach), or the Wave record names none.
+    /// Unlike a check that failed, asking again would say the same.
+    #[serde(skip)]
+    pub missing: bool,
 }
 
 impl GitHubResult {
@@ -494,6 +500,14 @@ impl GitHubResult {
             partial: true,
             warnings: vec![warning],
             ..Self::default()
+        }
+    }
+
+    /// There is no such issue to check, for the reason in `warning`.
+    fn absent(warning: String) -> Self {
+        Self {
+            missing: true,
+            ..Self::failed(warning)
         }
     }
 
@@ -649,8 +663,9 @@ impl GitHubClient {
         let mut queue: Vec<(String, String, u64, Vec<usize>)> = Vec::new();
         let mut queued: BTreeMap<String, usize> = BTreeMap::new();
         for (index, issue) in issues.iter().enumerate() {
+            // Without a usable reference there is nothing to ask GitHub.
             let Some((repo, number)) = issue else {
-                results[index] = Some(GitHubResult::failed(
+                results[index] = Some(GitHubResult::absent(
                     "Wave issue has no GitHub repository or issue number".into(),
                 ));
                 continue;
@@ -658,7 +673,7 @@ impl GitHubClient {
             let key = match status_key(repo, *number) {
                 Ok(key) => key,
                 Err(error) => {
-                    results[index] = Some(GitHubResult::failed(format!(
+                    results[index] = Some(GitHubResult::absent(format!(
                         "GitHub enrichment failed: {error:#}"
                     )));
                     continue;
@@ -715,14 +730,18 @@ impl GitHubClient {
                     }
                     let mut result = self.issue_status(store, repo, *number, freshness, now)?;
                     // Nothing more can be asked once the budget is spent. A
-                    // read that completed and left the verdict open did
-                    // not fail for want of requests.
-                    let failed = result.partial && !result.unsettled;
+                    // read that completed, and left the verdict open or
+                    // found no such issue, did not fail for want of requests.
+                    let failed = result.partial && !result.unsettled && !result.missing;
                     batch.budget_exhausted =
                         failed && self.gateway.remaining() == 0 && self.halted.get().is_none();
+                    let as_of = result.as_of.unwrap_or(now);
                     if let (Some(status), false) = (&result.status, result.partial) {
-                        let as_of = result.as_of.unwrap_or(now);
                         write_status(store, key, &CachedStatus::found(status.clone(), as_of))?;
+                    } else if result.missing {
+                        // No older status may outlive GitHub's answer that
+                        // the issue is gone.
+                        write_status(store, key, &CachedStatus::missing(as_of))?;
                     }
                     // The check stopped at this issue: a status cached
                     // within the TTL stands in for the read that failed,
@@ -760,6 +779,7 @@ impl GitHubClient {
                     warnings: result.warnings.clone(),
                     partial: result.partial,
                     unsettled: result.unsettled,
+                    missing: result.missing,
                 });
             }
         }
@@ -902,9 +922,15 @@ impl GitHubClient {
             let node = &repository[issue_alias.as_str()];
             let error = error_at([repo_alias, issue_alias]);
             let missing = || format!("GitHub issue {repo}#{number} is unavailable");
+            // GitHub names the repository or the issue itself as not found.
+            // Deeper down, the same error is about a part of the answer.
+            let not_found = |error: &Value| {
+                error["type"] == "NOT_FOUND"
+                    && error["path"].as_array().is_some_and(|at| at.len() <= 2)
+            };
             *slot = Some(match (node.is_null(), error) {
                 // A deleted, transferred, or private repository or issue.
-                (true, Some(error)) if error["type"] == "NOT_FOUND" => {
+                (true, Some(error)) if not_found(error) => {
                     let cached = CachedStatus::missing(now);
                     write_status(store, key, &cached)?;
                     cached.result(repo, *number)
@@ -979,6 +1005,22 @@ impl GitHubClient {
         request.etag = cached.as_ref().and_then(|page| page.etag.clone());
         let response = match self.gateway.get_json::<Value>(request) {
             Ok(response) => response,
+            // GitHub answers 410 for an issue that was deleted: as final an
+            // answer as a 404, and kept like one.
+            Err(error)
+                if error
+                    .downcast_ref::<HttpStatus>()
+                    .is_some_and(|error| error.status == 410) =>
+            {
+                let page = CachedPage {
+                    body: Value::Null,
+                    etag: None,
+                    fetched_at: now,
+                    next: None,
+                };
+                write_cache(store, url, &page)?;
+                return Ok(Some(page));
+            }
             Err(error) => {
                 result.partial = true;
                 result.warn(if error.downcast_ref::<BudgetExhausted>().is_some() {
@@ -1063,6 +1105,9 @@ impl GitHubSource for GitHubClient {
         let is_issue = issue.body.get("pull_request").is_none_or(Value::is_null);
         let state = issue.body.get("state").and_then(Value::as_str);
         let Some(state) = state.filter(|_| is_issue) else {
+            // GitHub's own answer, unless this is an old copy of it that
+            // could not be refreshed.
+            result.missing = !result.partial;
             result.partial = true;
             result.warn(format!("GitHub issue {repo}#{number} is unavailable"));
             return Ok(result);
@@ -1521,6 +1566,7 @@ impl CachedStatus {
         };
         match &result.status {
             None => {
+                result.missing = true;
                 result.partial = true;
                 result.warn(format!("GitHub issue {repo}#{number} is unavailable"));
             }
@@ -3743,6 +3789,143 @@ mod tests {
             .last()
             .unwrap()
             .starts_with("GitHub does not say without a token"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_definitive_no_is_told_apart_from_a_check_that_failed() -> Result<()> {
+        const GONE: &str = "GitHub issue o/r#17 is unavailable";
+        let not_found = |path: Value| json!({"type": "NOT_FOUND", "path": path, "message": "Could not resolve"});
+
+        // GraphQL: `NOT_FOUND` at the issue's alias, or at its repository's,
+        // is GitHub saying that there is no such issue. Any other error, and
+        // a null without one, is a check that failed.
+        let store = Store::memory()?;
+        let github = scripted(
+            20,
+            Some("fixture-token"),
+            [graphql(json!({
+                "data": {
+                    "r0": {
+                        "nameWithOwner": "o/r", "i17": null, "i18": null, "i19": null,
+                        "i20": untouched(), "i21": null,
+                    },
+                    "r1": null,
+                },
+                "errors": [
+                    not_found(json!(["r0", "i17"])),
+                    {"type": "FORBIDDEN", "path": ["r0", "i18"], "message": "Resource not accessible"},
+                    // Below the issue, it is a part of the answer that
+                    // was not found, whatever that did to the rest.
+                    not_found(json!(["r0", "i21", "timelineItems", "nodes", 0, "source"])),
+                    not_found(json!(["r1"])),
+                ],
+            }))],
+        )?;
+        let issues = [
+            ("o/r", 17),
+            ("o/r", 18),
+            ("o/r", 19),
+            ("o/r", 20),
+            ("o/r", 21),
+            ("gone/repo", 1),
+        ];
+        let batch = github.statuses(&store, &issues, Freshness::Default, time())?;
+        let missing: Vec<_> = batch.results.iter().map(|result| result.missing).collect();
+        assert_eq!(missing, [true, false, false, false, false, true]);
+        assert!(batch
+            .results
+            .iter()
+            .take(3)
+            .all(|result| !result.verified()));
+        assert_eq!(batch.results[0].warnings, [GONE]);
+        assert_eq!(batch.results[0].status, None);
+        // The answer is cached, the failures are asked again.
+        let again = github.statuses(&store, &[issues[0], issues[5]], Freshness::Default, time())?;
+        assert!(again.results.iter().all(|result| result.missing));
+        assert_eq!(github.requests(), 1);
+
+        // A Wave record without a usable reference cannot be checked at all.
+        let unusable = [
+            None,
+            Some(("bad repo".to_owned(), 1)),
+            Some(("o/r".to_owned(), 0)),
+        ];
+        let batch = github
+            .client
+            .statuses(&store, &unusable, Freshness::Default, time())?;
+        assert!(batch
+            .results
+            .iter()
+            .all(|result| result.missing && !result.verified()));
+        assert_eq!(github.requests(), 1);
+
+        // REST: no such issue (404), a deleted one (410), or a pull request.
+        let pull = json!({"state": "open", "pull_request": {"html_url": "https://github.com/o/r/pull/17"}});
+        for (status, body) in [(404, json!({})), (410, json!({})), (200, pull)] {
+            let store = Store::memory()?;
+            let github = scripted(20, None, [exchange(ISSUE, status, None, None, None, body)])?;
+            for _ in 0..2 {
+                let result = github
+                    .client
+                    .enrich(&store, "o/r", 17, Freshness::Default, time())?;
+                assert!(result.missing && !result.verified(), "{status}");
+                assert_eq!(result.status, None);
+                assert_eq!(result.warnings.last().map(String::as_str), Some(GONE));
+                assert_eq!(github.requests(), 1, "{status}");
+            }
+        }
+        // An answer that took the last request of the budget is one all the
+        // same: no older cached status stands in for it.
+        let store = Store::memory()?;
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        cache_status(&store, "o/r", 17, Some(&free), time())?;
+        let github = scripted(1, None, [exchange(ISSUE, 404, None, None, None, json!({}))])?;
+        let later = time() + TimeDelta::minutes(1);
+        let batch = github.statuses(&store, &[("o/r", 17)], Freshness::Fresh, later)?;
+        assert!(batch.results[0].missing && !batch.budget_exhausted);
+        assert_eq!(batch.results[0].status, None);
+        // It replaces that status for the runs that follow, too.
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let batch = github.statuses(&store, &[("o/r", 17)], freshness, later)?;
+            assert!(batch.results[0].missing, "{freshness:?}");
+            assert_eq!(batch.results[0].status, None);
+        }
+        assert_eq!(github.requests(), 1);
+
+        // A refusal or a failed request is not an answer about the issue.
+        for refused in [
+            exchange(ISSUE, 403, None, None, None, json!({})),
+            exchange(ISSUE, 200, None, None, None, Value::Null).unreachable(),
+        ] {
+            let store = Store::memory()?;
+            let github = scripted(20, None, [refused])?;
+            let result = github
+                .client
+                .enrich(&store, "o/r", 17, Freshness::Default, time())?;
+            assert!(!result.missing && !result.verified());
+        }
+        // Nor is an old "no such issue" whose refresh failed.
+        let store = Store::memory()?;
+        let github = scripted(
+            20,
+            None,
+            [
+                exchange(ISSUE, 404, None, None, None, json!({})),
+                exchange(ISSUE, 200, None, None, None, Value::Null).unreachable(),
+            ],
+        )?;
+        assert!(
+            github
+                .client
+                .enrich(&store, "o/r", 17, Freshness::Default, time())?
+                .missing
+        );
+        let later = time() + TimeDelta::hours(2);
+        let stale = github
+            .client
+            .enrich(&store, "o/r", 17, Freshness::Default, later)?;
+        assert!(!stale.missing && !stale.verified());
         Ok(())
     }
 }
