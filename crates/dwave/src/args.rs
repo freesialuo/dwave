@@ -155,14 +155,21 @@ pub struct IssuesArgs {
 
     /// Count matches per group over the whole matching set (synced like
     /// `dwave sync`), one row per group, ordered by issue count, weighted
-    /// points, then name unless --sort is given.
-    #[arg(long, value_enum, value_name = "KEY", conflicts_with_all = ["new_since_last", "github"])]
+    /// points, then name unless --sort is given. With --github, which then
+    /// needs --no-pr or --unassigned, counts only issues GitHub shows as
+    /// available.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "KEY",
+        conflicts_with = "new_since_last"
+    )]
     pub group_by: Option<GroupByArg>,
 
     /// Return every matching issue (synced like `dwave sync`); pair with --ndjson.
     #[arg(
         long,
-        conflicts_with_all = ["limit", "page", "group_by", "new_since_last", "github"]
+        conflicts_with_all = ["limit", "page", "group_by", "new_since_last"]
     )]
     pub all: bool,
 
@@ -170,7 +177,19 @@ pub struct IssuesArgs {
     #[arg(long)]
     pub new_since_last: bool,
 
-    /// Cross-check each displayed issue with GitHub.
+    /// Check issues against GitHub: one request per 100 issues with a token
+    /// (GITHUB_TOKEN, GH_TOKEN, or `gh auth login`), cached for github_ttl.
+    ///
+    /// With a filter that asks for open issues nobody has taken (--no-pr,
+    /// --unassigned, or a preset with either, without --has-pr, --assigned,
+    /// or another --state), GitHub decides: the whole matching set is read
+    /// (synced like `dwave sync`) and only issues GitHub shows as open,
+    /// unassigned, and without an open pull request are listed. An open pull
+    /// request counts when it closes the issue or is in the same repository
+    /// and mentions it. Issues GitHub could not check are left out and the
+    /// result is partial; with --new-since-last they stay listed. Other
+    /// filters keep every row and add its GitHub status. Without a token
+    /// each issue costs 2 or more requests.
     #[arg(long)]
     pub github: bool,
 
@@ -183,6 +202,7 @@ pub struct IssuesArgs {
     /// A scoped sync of unknown size is measured with one probe request, plus
     /// the program record and --repo lookup when those are not cached. The
     /// next run reuses them. With --offline, --explain makes no requests.
+    /// With --github it also states the GitHub requests, without making any.
     #[arg(long)]
     pub explain: bool,
 }
@@ -279,7 +299,8 @@ pub enum IssueCommand {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,
 
-        /// Cross-check the issue with GitHub.
+        /// Show the issue's GitHub state, assignees, and linked pull
+        /// requests, and whether it is still available.
         #[arg(long)]
         github: bool,
     },
@@ -307,7 +328,7 @@ pub enum WatchCommand {
     List,
     /// Refresh and compare watched issues. Exit 10 when changes are found.
     Check {
-        /// Cross-check watched issues with GitHub.
+        /// Cross-check watched issues with GitHub, 100 issues per request.
         #[arg(long)]
         github: bool,
     },
