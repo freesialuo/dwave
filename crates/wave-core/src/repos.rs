@@ -1,0 +1,287 @@
+//! Ordering and availability for program-repository records. Wave's
+//! repository listing pins some repositories ahead of its `sortBy` key, and
+//! its `issueCount` includes issues that are already taken, so `dwave repos`
+//! sorts the whole catalogue locally and joins the cached per-repository
+//! rollup of available issues.
+
+use crate::filter::{repo_name, Filter};
+use crate::rollup::RepoGroup;
+use crate::source::RepoSort;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
+/// The one field `dwave repos` adds to each Wave program-repository record:
+/// `{issues, points, weighted_points, as_of}` for the repository's available
+/// issues, or `null` while no complete available-issue scope is cached.
+pub const AVAILABLE_FIELD: &str = "dwave_available";
+
+/// Sort keys for the repository catalogue, all descending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoOrder {
+    /// Wave's `issueCount`: every open issue, taken or not.
+    #[default]
+    Issues,
+    Stars,
+    Forks,
+    /// Number of available issues.
+    Available,
+    /// Weighted points of the available issues.
+    Weighted,
+}
+
+impl RepoOrder {
+    /// Whether the order ranks by the available-issue rollup.
+    pub fn needs_availability(self) -> bool {
+        matches!(self, Self::Available | Self::Weighted)
+    }
+}
+
+/// Issues a contributor can still take: open, unassigned, and without a PR.
+/// This is the built-in `unassigned` preset, which a config can hide or
+/// replace; availability always means this filter.
+pub fn available_filter() -> Filter {
+    Filter {
+        assigned: Some(false),
+        has_pr: Some(false),
+        ..Filter::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    issues: u64,
+    points: u64,
+    weighted_points: u64,
+}
+
+impl Counts {
+    fn add(&mut self, other: Self) {
+        self.issues = self.issues.saturating_add(other.issues);
+        self.points = self.points.saturating_add(other.points);
+        self.weighted_points = self.weighted_points.saturating_add(other.weighted_points);
+    }
+}
+
+/// A complete available-issue rollup, indexed for joining onto repository
+/// records by `repo.id`, or by case-insensitive name when either side has no
+/// UUID.
+pub(crate) struct Availability {
+    by_id: HashMap<String, Counts>,
+    /// Groups whose issues carried no repository UUID.
+    without_id: HashMap<String, Counts>,
+    by_name: HashMap<String, Counts>,
+    as_of: DateTime<Utc>,
+}
+
+impl Availability {
+    pub(crate) fn new(groups: &[RepoGroup], as_of: DateTime<Utc>) -> Self {
+        let mut index = Self {
+            by_id: HashMap::new(),
+            without_id: HashMap::new(),
+            by_name: HashMap::new(),
+            as_of,
+        };
+        for group in groups {
+            let counts = Counts {
+                issues: group.issues,
+                points: group.points,
+                weighted_points: group.weighted_points,
+            };
+            let name = group.repo.to_ascii_lowercase();
+            match &group.repo_id {
+                // A renamed repository keeps its UUID across two name groups.
+                Some(id) => index.by_id.entry(id.clone()).or_default().add(counts),
+                None => index
+                    .without_id
+                    .entry(name.clone())
+                    .or_default()
+                    .add(counts),
+            }
+            index.by_name.entry(name).or_default().add(counts);
+        }
+        index
+    }
+
+    /// A repository without a matching group has no available issues.
+    fn counts(&self, record: &Value) -> Counts {
+        let name = repo_name(record).map(|name| name.trim().to_ascii_lowercase());
+        let named = |index: &HashMap<String, Counts>| {
+            name.as_ref()
+                .and_then(|name| index.get(name))
+                .copied()
+                .unwrap_or_default()
+        };
+        match record["repo"]["id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let mut counts = self.by_id.get(id).copied().unwrap_or_default();
+                counts.add(named(&self.without_id));
+                counts
+            }
+            None => named(&self.by_name),
+        }
+    }
+
+    /// Sets [`AVAILABLE_FIELD`] on every record; `null` without a rollup.
+    pub(crate) fn annotate(rollup: Option<&Self>, records: &mut [Value]) {
+        for record in records {
+            let value = rollup.map_or(Value::Null, |rollup| {
+                let counts = rollup.counts(record);
+                json!({
+                    "issues": counts.issues,
+                    "points": counts.points,
+                    "weighted_points": counts.weighted_points,
+                    "as_of": rollup.as_of,
+                })
+            });
+            if let Some(fields) = record.as_object_mut() {
+                fields.insert(AVAILABLE_FIELD.into(), value);
+            }
+        }
+    }
+}
+
+/// Orders annotated records by `order`, descending, with unknown values last.
+/// Ties fall back to Wave's issue count, then the name, so the order is the
+/// same on every run and page boundaries never overlap.
+pub(crate) fn sort(records: &mut [Value], order: RepoOrder) {
+    records.sort_by_cached_key(|record| {
+        let available = |field: &str| record[AVAILABLE_FIELD][field].as_u64();
+        let issues = RepoSort::Issues.value(record);
+        let (primary, secondary) = match order {
+            RepoOrder::Issues => (issues, None),
+            RepoOrder::Stars => (RepoSort::Stars.value(record), None),
+            RepoOrder::Forks => (RepoSort::Forks.value(record), None),
+            RepoOrder::Available => (available("issues"), available("weighted_points")),
+            RepoOrder::Weighted => (available("weighted_points"), available("issues")),
+        };
+        let name = repo_name(record).unwrap_or_default();
+        (
+            Reverse(primary),
+            Reverse(secondary),
+            Reverse(issues),
+            name.to_lowercase(),
+            name.to_owned(),
+            record["id"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn record(name: &str, id: Option<&str>, issues: u64, stars: u64) -> Value {
+        json!({
+            "id": format!("program-repo-{name}"),
+            "issueCount": issues,
+            "repo": { "id": id, "gitHubRepoFullName": name, "stargazersCount": stars },
+        })
+    }
+
+    fn group(name: &str, id: Option<&str>, issues: u64, weighted: u64) -> RepoGroup {
+        RepoGroup {
+            repo: name.into(),
+            repo_id: id.map(str::to_owned),
+            issues,
+            points: weighted / 2,
+            weighted_points: weighted,
+        }
+    }
+
+    fn names(records: &[Value]) -> Vec<&str> {
+        records
+            .iter()
+            .map(|record| repo_name(record).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn availability_is_the_builtin_unassigned_preset() {
+        let preset = Config::default().preset("unassigned").unwrap();
+        assert_eq!(preset.filter, available_filter());
+    }
+
+    #[test]
+    fn joins_by_repository_id_and_falls_back_to_the_name() {
+        let as_of = Utc::now();
+        let rollup = Availability::new(
+            &[
+                group("old/name", Some("renamed-id"), 2, 400),
+                group("new/name", Some("renamed-id"), 1, 100),
+                group("No/Uuid", None, 3, 60),
+                group("same/name", Some("other-id"), 9, 900),
+            ],
+            as_of,
+        );
+        let mut records = vec![
+            record("new/name", Some("renamed-id"), 50, 0),
+            record("no/uuid", Some("late-id"), 40, 0),
+            // The same name under another UUID is a different repository.
+            record("same/name", Some("recreated-id"), 30, 0),
+            record("SAME/NAME", None, 20, 0),
+            record("untouched/repo", Some("idle-id"), 10, 0),
+        ];
+        Availability::annotate(Some(&rollup), &mut records);
+        let available = |index: usize| &records[index][AVAILABLE_FIELD];
+        assert_eq!(
+            available(0),
+            &json!({ "issues": 3, "points": 250, "weighted_points": 500, "as_of": as_of })
+        );
+        assert_eq!(available(1)["issues"], 3);
+        assert_eq!(available(2)["issues"], 0);
+        assert_eq!(available(3)["weighted_points"], 900);
+        assert_eq!(
+            available(4),
+            &json!({ "issues": 0, "points": 0, "weighted_points": 0, "as_of": as_of })
+        );
+
+        Availability::annotate(None, &mut records);
+        assert!(records
+            .iter()
+            .all(|record| record[AVAILABLE_FIELD].is_null()));
+    }
+
+    #[test]
+    fn sorts_descending_with_deterministic_ties_and_unknown_values_last() {
+        let mut records = vec![
+            record("b/tie", Some("b"), 5, 1),
+            record("z/most", Some("z"), 9, 0),
+            record("A/tie", Some("a"), 5, 7),
+            record("no/count", Some("n"), 0, 3),
+        ];
+        records[3]
+            .as_object_mut()
+            .unwrap()
+            .remove("issueCount")
+            .unwrap();
+        sort(&mut records, RepoOrder::Issues);
+        assert_eq!(names(&records), ["z/most", "A/tie", "b/tie", "no/count"]);
+        sort(&mut records, RepoOrder::Stars);
+        assert_eq!(names(&records), ["A/tie", "no/count", "b/tie", "z/most"]);
+        // No fork counts at all: Wave's issue count, then the name, decide.
+        sort(&mut records, RepoOrder::Forks);
+        assert_eq!(names(&records), ["z/most", "A/tie", "b/tie", "no/count"]);
+
+        let rollup = Availability::new(
+            &[
+                group("b/tie", Some("b"), 4, 100),
+                group("A/tie", Some("a"), 4, 300),
+                group("no/count", Some("n"), 1, 800),
+            ],
+            Utc::now(),
+        );
+        Availability::annotate(Some(&rollup), &mut records);
+        sort(&mut records, RepoOrder::Available);
+        assert_eq!(names(&records), ["A/tie", "b/tie", "no/count", "z/most"]);
+        sort(&mut records, RepoOrder::Weighted);
+        assert_eq!(names(&records), ["no/count", "A/tie", "b/tie", "z/most"]);
+
+        // Without a rollup an availability order keeps the issue-count order.
+        Availability::annotate(None, &mut records);
+        sort(&mut records, RepoOrder::Available);
+        assert_eq!(names(&records), ["z/most", "A/tie", "b/tie", "no/count"]);
+    }
+}

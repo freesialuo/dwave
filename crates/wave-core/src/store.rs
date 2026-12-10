@@ -112,7 +112,7 @@ CREATE TABLE watch_observations (
     fetched_at INTEGER NOT NULL
 );";
 
-// Cached `dwave repos` pages, keyed by program and normalized query.
+// Cached `dwave repos` catalogues, keyed by program, search, and languages.
 const REPO_LISTINGS: &str = "
 CREATE TABLE repo_listings (
     key TEXT PRIMARY KEY NOT NULL,
@@ -395,6 +395,12 @@ impl Store {
              WHERE repo_listings.fetched_at <= excluded.fetched_at",
             key, data, now,
         )
+    }
+
+    pub(crate) fn delete_repo_listing(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM repo_listings WHERE key = ?1", [key])?;
+        Ok(())
     }
 
     /// Learn repository UUIDs from program-repository records.

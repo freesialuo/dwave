@@ -14,6 +14,7 @@ pub mod filter;
 pub mod gateway;
 pub mod github;
 pub mod models;
+pub mod repos;
 pub mod rollup;
 pub mod source;
 pub mod store;

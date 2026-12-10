@@ -4,7 +4,7 @@ use wave_core::{
     config::{parse_duration, validate_filter},
     engine::Freshness,
     filter::{Bounds, Filter, Sort},
-    source::RepoSort,
+    repos::RepoOrder,
 };
 
 #[derive(Parser)]
@@ -79,6 +79,7 @@ pub enum Command {
         current: bool,
     },
     /// Find repositories in the selected program to pass to `issues --repo`.
+    #[command(after_help = REPOS_COLUMNS)]
     Repos(ReposArgs),
     /// Refresh the cache for a query scope.
     Sync(SyncArgs),
@@ -100,6 +101,20 @@ pub enum Command {
     #[command(subcommand)]
     Config(ConfigCommand),
 }
+
+const REPOS_COLUMNS: &str = "\
+Columns:
+  ALL OPEN      Wave's own count of the repository's open issues, including
+                assigned ones and ones that already have a PR
+  AVAILABLE     Open issues with no assignee and no PR, counted from the cached
+                issue scope (`dwave sync --unassigned --no-pr`); `-` until it
+                is synced
+  WEIGHTED PTS  Points of those available issues times the repository multiplier
+  POINTS LEFT   The repository's remaining points budget
+  MULT          The repository's points multiplier
+
+JSON keeps each Wave record and adds `dwave_available` ({issues, points,
+weighted_points, as_of}, or null while that scope is not synced).";
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
@@ -197,12 +212,15 @@ pub struct ReposArgs {
     #[arg(long = "language", value_name = "LANG")]
     pub languages: Vec<String>,
 
-    /// Sort by open issues, stars, or forks, descending. With --search, this
-    /// orders Wave's best matches rather than the whole program.
+    /// Sort every matching repository, descending, before paging: issues
+    /// (Wave's open-issue count), stars, forks, available (open issues with no
+    /// assignee and no PR), or weighted (their points times the multiplier).
+    /// available and weighted first sync that issue scope, like `dwave sync
+    /// --unassigned --no-pr`; the other keys only read it from the cache.
     #[arg(long, value_enum, default_value = "issues")]
     pub sort: RepoSortArg,
 
-    /// Number of repositories to show, up to 100.
+    /// Number of repositories per page, up to 100.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub limit: u32,
 
@@ -216,14 +234,18 @@ pub enum RepoSortArg {
     Issues,
     Stars,
     Forks,
+    Available,
+    Weighted,
 }
 
-impl From<RepoSortArg> for RepoSort {
+impl From<RepoSortArg> for RepoOrder {
     fn from(sort: RepoSortArg) -> Self {
         match sort {
             RepoSortArg::Issues => Self::Issues,
             RepoSortArg::Stars => Self::Stars,
             RepoSortArg::Forks => Self::Forks,
+            RepoSortArg::Available => Self::Available,
+            RepoSortArg::Weighted => Self::Weighted,
         }
     }
 }
