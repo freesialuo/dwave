@@ -78,10 +78,66 @@ pub enum NextSync {
     Pages,
     /// An unfinished scope sync continues from its cursor.
     Resume,
-    /// A probe and every page of the scope.
+    /// Every page of the scope, after a probe unless a recent one is stored.
     Full,
     /// Recently updated pages only.
     Incremental,
+}
+
+/// Where the size of a scope's full sync is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateBasis {
+    /// This scope's size probe, stored within the listing TTL and not yet
+    /// used: the next full sync will not send another.
+    Probe,
+    /// The probe of this scope's last full sync, or one that has expired.
+    Scope,
+    /// The total a page listing of the same remote query recorded.
+    Listing,
+    /// The total of a broader cached scope: the real size is at most this.
+    UpperBound,
+}
+
+/// How firm a request forecast is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound {
+    Exact,
+    About,
+    AtMost,
+    AtLeast,
+    Unknown,
+}
+
+/// The requests the next run of the explained command is expected to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NextRun {
+    /// Every Wave request of the run; `None` when the size is unknown.
+    pub requests: Option<u64>,
+    /// How `requests` relates to the real count.
+    pub bound: Bound,
+    /// Fetching a missing or stale program record.
+    pub program: u64,
+    /// Resolving a single `--repo` to its Wave UUID; rarely more than one.
+    pub repo_lookup: u64,
+    /// The `limit=1` size probe before a full sync, unless a recent one is stored.
+    pub probe: u64,
+    /// Listing pages; `None` when the size is unknown.
+    pub pages: Option<u64>,
+}
+
+/// What an explain itself fetched to measure a scope of unknown size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Measured {
+    /// Requests spent, as counted in the run's request metrics.
+    pub requests: u64,
+    /// The program record was not cached.
+    pub program: bool,
+    /// Repository-search requests that resolved `--repo` to its UUID.
+    pub repo_lookup: u64,
+    /// The `limit=1` size probe was sent.
+    pub probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +146,9 @@ pub struct Plan {
     pub remote: RemoteQuery,
     /// Filters the remote query cannot express; applied to cached rows.
     pub local: LocalFilter,
+    /// The page requests of a full sync of this scope, or of an uncached
+    /// passthrough listing. It is a size, not the cost of the next run: see
+    /// `next_run`.
     pub estimated_requests: Option<u64>,
     /// The listing returns every match instead of one page.
     pub all: bool,
@@ -106,9 +165,25 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_sync: Option<NextSync>,
     /// Explain only, for a full sync: the requests left for listing pages
-    /// after any program refresh, `--repo` lookup, and the probe.
+    /// after any program refresh, `--repo` lookup, and a probe still to send.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_budget: Option<u64>,
+    /// Explain only: where a scoped sync's `estimated_requests` comes from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_basis: Option<EstimateBasis>,
+    /// Explain only: the issue total behind a scoped sync's estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_issues: Option<u64>,
+    /// Explain only: what this explain fetched to measure the scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Measured>,
+    /// Explain only: the requests the next run would make.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<NextRun>,
+    /// Explain only: a `--max-requests` that lets the next run finish its
+    /// sync, when the current budget does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_max_requests: Option<u64>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -181,6 +256,11 @@ impl Filter {
             fresh: None,
             next_sync: None,
             page_budget: None,
+            estimate_basis: None,
+            estimated_issues: None,
+            measured: None,
+            next_run: None,
+            suggested_max_requests: None,
         }
     }
 

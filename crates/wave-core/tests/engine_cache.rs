@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Duration;
 use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions};
-use wave_core::filter::{Bounds, Filter, Mode, NextSync, Sort};
+use wave_core::filter::{Bound, Bounds, EstimateBasis, Filter, Measured, Mode, NextSync, Sort};
 use wave_core::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource};
 use wave_core::store::Store;
 
@@ -751,12 +751,87 @@ fn bounded_first_scope_probe_reports_cost_without_broad_scan() -> Result<()> {
         .queries()
         .iter()
         .all(|query| query.assigned_applicant == Some(false)));
+    // The probe that run paid for is stored: explain repeats the same hint
+    // without a request, and the rerun will not probe again.
+    let plan = engine.explain("stellar", &filter, options)?;
+    assert_eq!(plan.estimated_requests, Some(90));
+    assert_eq!(plan.estimated_issues, Some(9_000));
+    assert_eq!(plan.estimate_basis, Some(EstimateBasis::Probe));
+    assert_eq!(plan.suggested_max_requests, Some(100));
+    let next = plan.next_run.expect("explain forecasts the next run");
     assert_eq!(
-        engine
-            .explain("stellar", &filter, options)?
-            .estimated_requests,
-        Some(90)
+        (next.probe, next.pages, next.requests),
+        (0, Some(90), Some(90))
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn rerun_after_the_budget_error_does_not_probe_again() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 250, vec![issue("a", 1, false, RECENT)]),
+        page(
+            100,
+            None,
+            Some("p2"),
+            250,
+            vec![issue("a", 1, false, RECENT)],
+        ),
+        page(
+            100,
+            Some("p2"),
+            Some("p3"),
+            250,
+            vec![issue("b", 1, false, RECENT)],
+        ),
+        page(
+            100,
+            Some("p3"),
+            None,
+            250,
+            vec![issue("c", 1, false, RECENT)],
+        ),
+    ]);
+    let filter = unassigned();
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let error = Engine::new(&mut store, &source, tight.clone())
+        .list("stellar", &filter, whole_set())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("3 page requests after the probe, with 0 remaining"),
+        "{error}"
+    );
+    assert!(error.contains("--max-requests 10 "), "{error}");
+
+    // Still too small: the stored probe answers without a request, and the
+    // hint keeps room for one probe in case the rerun comes after it expires.
+    let error = Engine::new(&mut store, &source, tight)
+        .list("stellar", &filter, whole_set())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("3 page requests, with 2 remaining"),
+        "{error}"
+    );
+    assert!(error.contains("--max-requests 10 "), "{error}");
+    assert_eq!(source.queries().len(), 1);
+
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert!(!listing.partial);
+    assert_eq!(ids(&listing), ["a", "b", "c"]);
+    let limits: Vec<_> = source.queries().iter().map(|query| query.limit).collect();
+    assert_eq!(limits, [1, 100, 100, 100]);
     source.complete();
     Ok(())
 }
@@ -1523,6 +1598,23 @@ fn offline_explain_and_multi_repo_filters_do_not_resolve_remotely() -> Result<()
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     let explain = engine.explain("stellar", &single, ListingOptions::default())?;
     assert_eq!(explain.remote.repo_id, None);
+    // Offline, `--explain` measures nothing: no program, lookup, or probe.
+    let (offline, warnings) = engine.explain_measured(
+        "stellar",
+        &single,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..whole_set()
+        },
+    )?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(offline.measured, None);
+    assert_eq!(offline.estimated_requests, None);
+    assert_eq!(offline.estimate_basis, None);
+    assert_eq!(offline.next_sync, Some(NextSync::Cached));
+    let next = offline.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    assert!(source.queries().is_empty());
 
     // Different repositories keep the program-wide scope with a local OR filter.
     let several = Filter {
@@ -1828,6 +1920,11 @@ fn whole_set_after_a_scope_sync_is_served_from_the_cache() -> Result<()> {
         (Some(false), Some(false), Some(NextSync::Full))
     );
     assert_eq!(cold.estimated_requests, None);
+    // Nothing is cached, so the size and the next run's cost are unknown,
+    // but not what precedes the pages.
+    let next = cold.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (None, Bound::Unknown));
+    assert_eq!((next.program, next.probe, next.pages), (1, 1, None));
     let synced = engine.list("stellar", &unassigned(), sync)?;
     assert_eq!(synced.total, 3);
 
@@ -1841,11 +1938,16 @@ fn whole_set_after_a_scope_sync_is_served_from_the_cache() -> Result<()> {
     assert_eq!(explained.mode, Mode::ScopedSync);
     assert!(explained.all);
     assert_eq!(explained.max_requests, 50);
+    // The estimate is the size of a full sync; a fresh cache costs nothing.
     assert_eq!(explained.estimated_requests, Some(1));
+    assert_eq!(explained.estimate_basis, Some(EstimateBasis::Scope));
     assert_eq!(
         (explained.cached, explained.fresh, explained.next_sync),
         (Some(true), Some(true), Some(NextSync::Cached))
     );
+    let next = explained.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    assert_eq!(explained.suggested_max_requests, None);
     let listing = engine.list("stellar", &unassigned(), options)?;
     assert!(!listing.partial);
     assert_eq!(ids(&listing), ["b", "c", "a"]);
@@ -1960,6 +2062,13 @@ fn budget_limited_whole_set_is_partial_and_says_how_much_is_cached() -> Result<(
         (explained.cached, explained.fresh, explained.next_sync),
         (Some(true), Some(false), Some(NextSync::Resume))
     );
+    // 2 of ~100 issues are stored: one more page, and no probe.
+    let next = explained.next_run.expect("explain forecasts the next run");
+    assert_eq!(
+        (next.probe, next.pages, next.requests),
+        (0, Some(1), Some(1))
+    );
+    assert_eq!(next.bound, Bound::About);
     let resumed = engine.list("stellar", &filter, whole_set())?;
     assert!(!resumed.partial);
     assert!(resumed.warnings.is_empty(), "{:?}", resumed.warnings);
@@ -2008,8 +2117,10 @@ fn explain_budget_hint_sets_aside_a_stale_program_refresh_and_the_probe() -> Res
         .unwrap_err()
         .to_string();
     assert!(error.contains("49 page requests"), "{error}");
+    assert!(error.contains("--max-requests 60 "), "{error}");
 
-    // With the program cached, only the probe precedes the pages: 49 fit.
+    // That run stored its probe and the program is cached, so a prompt rerun
+    // has the whole budget for the 49 pages.
     let warm = Engine::new(&mut store, &source, EngineConfig::default()).explain(
         "stellar",
         &filter,
@@ -2017,13 +2128,33 @@ fn explain_budget_hint_sets_aside_a_stale_program_refresh_and_the_probe() -> Res
     )?;
     assert_eq!(warm.next_sync, Some(NextSync::Full));
     assert_eq!(warm.estimated_requests, Some(49));
-    assert_eq!(warm.page_budget, Some(49));
+    assert_eq!(warm.estimate_basis, Some(EstimateBasis::Probe));
+    assert_eq!(warm.page_budget, Some(50));
+    assert_eq!(warm.suggested_max_requests, None);
+    let next = warm.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.probe, next.requests), (0, Some(49)));
+
+    // Once the stored probe has expired, a probe precedes the pages again.
+    let expired = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let reprobe = Engine::new(&mut store, &source, expired.clone()).explain(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert_eq!(reprobe.estimate_basis, Some(EstimateBasis::Scope));
+    assert_eq!(reprobe.page_budget, Some(49));
+    assert_eq!(reprobe.suggested_max_requests, None);
+    let next = reprobe.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.probe, next.requests), (1, Some(50)));
 
     // A stale program costs one more request, so the same 49 pages no longer
     // fit, and explain agrees with the engine's own error.
     let stale_program = EngineConfig {
         program_ttl: Duration::ZERO,
-        ..EngineConfig::default()
+        ..expired
     };
     let stale = Engine::new(&mut store, &source, stale_program.clone()).explain(
         "stellar",
@@ -2033,12 +2164,19 @@ fn explain_budget_hint_sets_aside_a_stale_program_refresh_and_the_probe() -> Res
     assert_eq!(stale.next_sync, Some(NextSync::Full));
     assert_eq!(stale.page_budget, Some(48));
     assert_eq!(serde_json::to_value(&stale)?["page_budget"], 48);
+    assert_eq!(stale.suggested_max_requests, Some(60));
+    let next = stale.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.program, next.probe, next.requests), (1, 1, Some(51)));
     let error = Engine::new(&mut store, &source, stale_program)
         .list("stellar", &filter, whole_set())
         .unwrap_err()
         .to_string();
-    assert!(error.contains("49 page requests"), "{error}");
+    assert!(
+        error.contains("49 page requests after the probe"),
+        "{error}"
+    );
     assert!(error.contains("with 48 remaining"), "{error}");
+    assert!(error.contains("--max-requests 60 "), "{error}");
     source.complete();
     Ok(())
 }
@@ -2077,6 +2215,323 @@ fn explain_counts_a_repo_lookup_against_the_page_budget() -> Result<()> {
     // A cold program (1) and the repo search (1) precede the probe (1).
     assert_eq!(plan.next_sync, Some(NextSync::Full));
     assert_eq!(plan.page_budget, Some(47));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_measures_an_unsynced_scope_and_the_run_reuses_the_probe() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = [issue("a", 1, false, RECENT), issue("b", 1, false, RECENT)];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 150, rows[..1].to_vec()),
+        page(100, None, Some("p2"), 150, rows[..1].to_vec()),
+        page(100, Some("p2"), None, 150, rows[1..].to_vec()),
+    ]);
+    let filter = unassigned();
+    let tight = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let (plan, warnings) = Engine::new(&mut store, &source, tight.clone()).explain_measured(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The cold program record and the probe, both through the request budget.
+    assert_eq!(
+        plan.measured,
+        Some(Measured {
+            requests: 2,
+            program: true,
+            repo_lookup: 0,
+            probe: true,
+        })
+    );
+    assert_eq!(
+        (plan.estimated_requests, plan.estimated_issues),
+        (Some(2), Some(150))
+    );
+    assert_eq!(plan.estimate_basis, Some(EstimateBasis::Probe));
+    assert_eq!(
+        (plan.cached, plan.fresh, plan.next_sync),
+        (Some(false), Some(false), Some(NextSync::Full))
+    );
+    // The next run starts with its whole budget and repeats neither request.
+    assert_eq!(plan.page_budget, Some(3));
+    assert_eq!(plan.suggested_max_requests, None);
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.program, next.probe, next.pages), (0, 0, Some(2)));
+    assert_eq!((next.requests, next.bound), (Some(2), Bound::About));
+    assert_eq!(serde_json::to_value(&plan)?["measured"]["requests"], 2);
+    assert_eq!(serde_json::to_value(&plan)?["next_run"]["requests"], 2);
+
+    // The measurement is stored, so explaining again is free.
+    let (again, warnings) = Engine::new(&mut store, &source, tight.clone()).explain_measured(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(again.measured, None);
+    assert_eq!(again.estimated_requests, Some(2));
+    assert_eq!(source.queries().len(), 1);
+
+    // Two requests are exactly the two pages: the run sends no second probe.
+    let two = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, two);
+    let listing = engine.list("stellar", &filter, whole_set())?;
+    assert!(!listing.partial);
+    assert_eq!(ids(&listing), ["a", "b"]);
+    let limits: Vec<_> = source.queries().iter().map(|query| query.limit).collect();
+    assert_eq!(limits, [1, 100, 100]);
+    source.complete();
+
+    // Fresh cache: the size of a full sync is still two pages, the cost is zero.
+    let (fresh, _) = Engine::new(&mut store, &source, tight).explain_measured(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert_eq!(fresh.measured, None);
+    assert_eq!(fresh.estimated_requests, Some(2));
+    assert_eq!(fresh.next_sync, Some(NextSync::Cached));
+    let next = fresh.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    Ok(())
+}
+
+#[test]
+fn explain_sizes_an_unsynced_scope_from_the_same_querys_page_listing() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            1,
+            None,
+            Some("next"),
+            2_412,
+            vec![issue("a", 1, false, RECENT)],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let one = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    engine.list("stellar", &Filter::default(), one)?;
+
+    // `--all` syncs the query that page listing already counted.
+    let (plan, warnings) = engine.explain_measured("stellar", &Filter::default(), whole_set())?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(plan.mode, Mode::ScopedSync);
+    assert_eq!(plan.measured, None);
+    assert_eq!(
+        (plan.estimated_requests, plan.estimated_issues),
+        (Some(25), Some(2_412))
+    );
+    assert_eq!(plan.estimate_basis, Some(EstimateBasis::Listing));
+    assert_eq!(plan.next_sync, Some(NextSync::Full));
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.probe, next.pages), (1, Some(25)));
+    assert_eq!((next.requests, next.bound), (Some(26), Bound::About));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_bounds_an_unsynced_scope_by_a_broader_one_until_it_is_measured() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            1,
+            None,
+            Some("next"),
+            2_412,
+            vec![issue("a", 1, false, RECENT)],
+        ),
+        page(1, None, None, 300, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let one = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    engine.list("stellar", &Filter::default(), one)?;
+
+    // Open issues without a PR or an applicant are a subset of the open ones.
+    let filter = unassigned();
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..whole_set()
+    };
+    let (bounded, warnings) = engine.explain_measured("stellar", &filter, offline)?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(bounded.measured, None);
+    assert_eq!(bounded.estimated_requests, Some(25));
+    assert_eq!(bounded.estimate_basis, Some(EstimateBasis::UpperBound));
+    let next = bounded.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    let online = engine.explain("stellar", &filter, whole_set())?;
+    assert_eq!(online.estimate_basis, Some(EstimateBasis::UpperBound));
+    let next = online.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(26), Bound::AtMost));
+    assert_eq!(source.queries().len(), 1);
+
+    // Online, the probe replaces the loose bound with the real size.
+    let (measured, warnings) = engine.explain_measured("stellar", &filter, whole_set())?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        measured.measured,
+        Some(Measured {
+            requests: 1,
+            program: false,
+            repo_lookup: 0,
+            probe: true,
+        })
+    );
+    assert_eq!(
+        (measured.estimated_requests, measured.estimated_issues),
+        (Some(3), Some(300))
+    );
+    assert_eq!(measured.estimate_basis, Some(EstimateBasis::Probe));
+    let next = measured.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(3), Bound::About));
+    assert_eq!(
+        source.queries()[1].assigned_applicant,
+        Some(false),
+        "the probe measures the explained scope"
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_resolves_the_repository_before_measuring_its_scope() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 7, 0)],
+        ),
+        page(1, None, None, 7, vec![repo_issue("a", 5)]),
+        page(100, None, None, 7, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..unassigned()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let (plan, warnings) = engine.explain_measured("stellar", &filter, whole_set())?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        plan.measured,
+        Some(Measured {
+            requests: 3,
+            program: true,
+            repo_lookup: 1,
+            probe: true,
+        })
+    );
+    assert_eq!(plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(plan.estimated_requests, Some(1));
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!(
+        (next.repo_lookup, next.probe, next.requests),
+        (0, 0, Some(1))
+    );
+
+    // The run repeats neither the lookup nor the probe.
+    let listing = engine.list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&listing), ["a"]);
+    assert_eq!(source.repo_ids(), vec![Some(REPO_UUID.to_owned()); 2]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_probe_of_an_empty_scope_is_its_whole_sync() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program, page(1, None, None, 0, Vec::new())]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let (plan, warnings) = engine.explain_measured("stellar", &unassigned(), whole_set())?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(plan.measured.map(|spent| spent.requests), Some(2));
+    assert_eq!(
+        (plan.estimated_requests, plan.estimated_issues),
+        (Some(0), Some(0))
+    );
+    // As in a run, nothing is left to fetch after a probe that found nothing.
+    assert_eq!(
+        (plan.cached, plan.fresh, plan.next_sync),
+        (Some(true), Some(true), Some(NextSync::Cached))
+    );
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    let listing = engine.list("stellar", &unassigned(), whole_set())?;
+    assert!(!listing.partial);
+    assert!(listing.data.is_empty());
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+
+    // A forced resync of the empty scope is again one probe and no page.
+    let full = engine.explain(
+        "stellar",
+        &unassigned(),
+        ListingOptions {
+            full: true,
+            ..whole_set()
+        },
+    )?;
+    assert_eq!(full.next_sync, Some(NextSync::Full));
+    let next = full.next_run.expect("explain forecasts the next run");
+    assert_eq!(
+        (next.probe, next.pages, next.requests),
+        (1, Some(0), Some(1))
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_probe_respects_the_request_budget() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program]);
+    let config = EngineConfig {
+        max_requests: 1,
+        ..EngineConfig::default()
+    };
+    let (plan, warnings) = Engine::new(&mut store, &source, config).explain_measured(
+        "stellar",
+        &unassigned(),
+        whole_set(),
+    )?;
+    assert_eq!(
+        warnings,
+        ["request budget reached before the size probe; the scope was not measured"]
+    );
+    assert_eq!(
+        plan.measured,
+        Some(Measured {
+            requests: 1,
+            program: true,
+            repo_lookup: 0,
+            probe: false,
+        })
+    );
+    assert_eq!(plan.estimated_requests, None);
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.program, next.probe, next.requests), (0, 1, None));
+    assert_eq!(next.bound, Bound::Unknown);
     source.complete();
     Ok(())
 }
@@ -2328,6 +2783,15 @@ fn explain_reports_an_incremental_sync_for_a_stale_complete_scope() -> Result<()
     assert!(serde_json::to_value(&explained)?
         .get("page_budget")
         .is_none());
+    // The full-sync size stays one page; the refresh reads at least one page
+    // of recent updates and sends no probe.
+    assert_eq!(explained.estimated_requests, Some(1));
+    let next = explained.next_run.expect("explain forecasts the next run");
+    assert_eq!(
+        (next.probe, next.pages, next.requests),
+        (0, Some(1), Some(1))
+    );
+    assert_eq!(next.bound, Bound::AtLeast);
     source.complete();
     Ok(())
 }
@@ -2349,12 +2813,27 @@ fn explain_reports_result_pages_for_a_passthrough_listing() -> Result<()> {
     );
     assert_eq!(cold.estimated_requests, Some(1));
     assert_eq!(cold.page_budget, None);
+    // The uncached program record and one result page.
+    let next = cold.next_run.expect("explain forecasts the next run");
+    assert_eq!(
+        (next.program, next.pages, next.requests),
+        (1, Some(1), Some(2))
+    );
+    assert_eq!(
+        engine
+            .explain_measured("stellar", &Filter::default(), options)?
+            .0
+            .measured,
+        None
+    );
     engine.list("stellar", &Filter::default(), options)?;
     let warm = engine.explain("stellar", &Filter::default(), options)?;
     assert_eq!(
         (warm.cached, warm.fresh, warm.next_sync),
         (Some(true), Some(true), Some(NextSync::Cached))
     );
+    let next = warm.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
     source.complete();
     Ok(())
 }

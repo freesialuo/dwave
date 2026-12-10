@@ -146,6 +146,10 @@ pub(crate) struct ScopeState {
     pub high_water: Option<DateTime<Utc>>,
     pub estimated_requests: Option<u64>,
     pub total: Option<u64>,
+    /// When a `limit=1` size probe set `total` and the estimate without a
+    /// full sync having used it yet. The next full sync skips its own probe
+    /// while this one is within the listing TTL.
+    pub probed_at: Option<DateTime<Utc>>,
     pub run: Option<Scan>,
 }
 
