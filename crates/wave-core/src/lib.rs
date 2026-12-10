@@ -4,6 +4,7 @@
 //! - [`source::HttpWaveSource`] and [`gateway::Gateway`] for rate-limited, budgeted, retry-safe Wave GET requests,
 //! - [`store::Store`] and [`engine::Engine`] for TTL-aware caching, query planning, and resumable scoped syncs,
 //! - [`watch::Watcher`] for on-demand watchlist snapshots and change detection,
+//! - [`rollup::group_by_repo`] for local per-repository rollups of a whole matching set,
 //! - [`github::GitHubClient`] for conditional (`ETag`/`304`) GitHub issue and timeline cross-checking, and
 //! - tolerant typed projections ([`Issue`], [`IssueState`], [`Program`], [`Repo`], [`Wave`], [`WaveStatus`]) that preserve unrecognized fields in `extra`.
 
@@ -13,6 +14,7 @@ pub mod filter;
 pub mod gateway;
 pub mod github;
 pub mod models;
+pub mod rollup;
 pub mod source;
 pub mod store;
 pub mod watch;

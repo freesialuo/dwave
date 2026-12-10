@@ -67,6 +67,23 @@ pub enum Mode {
     ScopedSync,
 }
 
+/// What the next listing run would fetch for its scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextSync {
+    /// The cache answers without listing requests.
+    #[serde(rename = "none")]
+    Cached,
+    /// A passthrough listing fetches result pages.
+    Pages,
+    /// An unfinished scope sync continues from its cursor.
+    Resume,
+    /// A probe and every page of the scope.
+    Full,
+    /// Recently updated pages only.
+    Incremental,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
     pub mode: Mode,
@@ -74,6 +91,20 @@ pub struct Plan {
     /// Filters the remote query cannot express; applied to cached rows.
     pub local: LocalFilter,
     pub estimated_requests: Option<u64>,
+    /// The listing returns every match instead of one page.
+    pub all: bool,
+    /// The request budget for one run.
+    pub max_requests: u64,
+    /// Explain only: the scope has cached rows to serve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached: Option<bool>,
+    /// Explain only: the cached scope is complete and within the listing TTL,
+    /// so a run with default freshness makes no listing requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
+    /// Explain only: what this run would fetch for the scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_sync: Option<NextSync>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -134,6 +165,11 @@ impl Filter {
                 updated_since: self.updated_since,
             },
             estimated_requests: None,
+            all: false,
+            max_requests: 0,
+            cached: None,
+            fresh: None,
+            next_sync: None,
         }
     }
 
