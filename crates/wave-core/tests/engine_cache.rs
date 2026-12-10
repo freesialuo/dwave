@@ -553,6 +553,50 @@ fn incremental_unassigned_sync_sees_newly_assigned_issues() -> Result<()> {
 }
 
 #[test]
+fn incremental_sync_sees_issues_that_close_or_gain_a_pr() -> Result<()> {
+    let mut store = Store::memory()?;
+    let closing = issue("closing", 300, false, RECENT);
+    let gaining_pr = issue("gaining-pr", 200, false, RECENT);
+    let staying = issue("staying", 100, false, RECENT);
+    let mut closed = issue("closing", 300, false, "2026-11-24T16:05:00Z");
+    closed["state"] = json!("closed");
+    let with_pr = issue("gaining-pr", 200, true, "2026-11-24T16:05:00Z");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 3, vec![closing.clone()]),
+        page(
+            100,
+            None,
+            None,
+            3,
+            vec![closing, gaining_pr, staying.clone()],
+        ),
+        page(100, None, None, 3, vec![closed, with_pr, staying]),
+    ]);
+    let config = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let first = engine.list("stellar", &unassigned(), whole_set())?;
+    assert_eq!(ids(&first), ["closing", "gaining-pr", "staying"]);
+    let second = engine.list("stellar", &unassigned(), whole_set())?;
+    assert!(!second.partial);
+    assert_eq!(ids(&second), ["staying"]);
+    let pushed: Vec<_> = source
+        .queries()
+        .iter()
+        .map(|query| (query.state.clone(), query.has_pr))
+        .collect();
+    // Probe and full page stay narrow; the incremental page drops the state
+    // and PR predicates so departures are seen and filtered locally.
+    let narrow = (Some("open".to_owned()), Some(false));
+    assert_eq!(pushed, [narrow.clone(), narrow, (None, None)]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn warm_open_scope_serves_unassigned_queries_without_requests() -> Result<()> {
     let mut store = Store::memory()?;
     let mut wave_assigned = issue("wave-assigned", 500, false, RECENT);
@@ -1717,6 +1761,24 @@ fn explain_budget_hint_sets_aside_a_stale_program_refresh_and_the_probe() -> Res
         .to_string();
     assert!(error.contains("49 page requests"), "{error}");
     assert!(error.contains("with 48 remaining"), "{error}");
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_budget_hint_counts_requests_the_engine_already_spent() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program]);
+    let config = EngineConfig {
+        max_requests: 5,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    engine.program("stellar", Freshness::Fresh)?;
+    // One request is spent and the program is cached, so the probe leaves 3.
+    let plan = engine.explain("stellar", &unassigned(), whole_set())?;
+    assert_eq!(plan.next_sync, Some(NextSync::Full));
+    assert_eq!(plan.page_budget, Some(3));
     source.complete();
     Ok(())
 }

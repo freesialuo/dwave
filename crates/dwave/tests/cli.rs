@@ -801,6 +801,84 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
 }
 
 #[test]
+fn repos_without_a_wave_total_keep_paging_while_wave_reports_more() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, Freshness},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+    };
+
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            anyhow::bail!("fixture has no issue listing")
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+
+        fn program_repos(&self, _: &str, query: &RepoQuery) -> anyhow::Result<Page<Value>> {
+            // A full first page with no total; Wave still reports a next page.
+            let data = (0..query.limit)
+                .map(|index| {
+                    json!({
+                        "id": format!("program-repo-{index}"),
+                        "issueCount": 10,
+                        "repo": { "gitHubRepoFullName": format!("org/repo-{index}") },
+                    })
+                })
+                .collect();
+            Ok(Page {
+                data,
+                total: None,
+                next_cursor: Some("2".to_owned()),
+            })
+        }
+    }
+
+    let fixture = Fixture::new("repos-no-total");
+    {
+        let mut store = fixture.store();
+        let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
+        engine.program("stellar", Freshness::Fresh).unwrap();
+        engine
+            .repos(
+                "stellar-id",
+                &RepoQuery {
+                    sort: Some(RepoSort::Issues),
+                    limit: 2,
+                    page: 1,
+                    ..RepoQuery::default()
+                },
+                Freshness::Fresh,
+            )
+            .unwrap();
+    }
+    let first = envelope(
+        &fixture.run(&[
+            "repos",
+            "--limit",
+            "2",
+            "--sort",
+            "issues",
+            "--offline",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(first["page"]["next_page"], 2);
+    assert_eq!(first["page"]["pages"], 2);
+}
+
+#[test]
 fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
     use wave_core::{
         engine::{Engine, EngineConfig, Freshness},

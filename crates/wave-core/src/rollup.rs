@@ -58,7 +58,7 @@ pub fn group_by_repo(issues: &[Value]) -> Vec<RepoGroup> {
         group.points = group.points.saturating_add(points);
         group.weighted_points = group
             .weighted_points
-            .saturating_add(weighted(points, &issue["pointsMultiplier"]));
+            .saturating_add(weighted(&issue["points"], &issue["pointsMultiplier"]));
     }
     groups.sort_by(|left, right| {
         right
@@ -81,18 +81,25 @@ fn whole(value: &Value) -> Option<u64> {
     })
 }
 
-fn weighted(points: u64, multiplier: &Value) -> u64 {
+/// Points times the multiplier, rounded once after multiplying.
+fn weighted(points: &Value, multiplier: &Value) -> u64 {
+    let base = whole(points).unwrap_or(0);
     if multiplier.is_null() {
-        return points;
+        return base;
     }
-    if let Some(factor) = multiplier.as_u64() {
+    if let (Some(points), Some(factor)) = (points.as_u64(), multiplier.as_u64()) {
         return points.saturating_mul(factor);
     }
-    match multiplier.as_f64().filter(|factor| factor.is_finite()) {
-        Some(factor) => (points as f64 * factor.max(0.0)).round() as u64,
-        // A malformed multiplier keeps the base points.
-        None => points,
-    }
+    // A malformed multiplier keeps the base points.
+    let Some(factor) = multiplier.as_f64().filter(|factor| factor.is_finite()) else {
+        return base;
+    };
+    points
+        .as_f64()
+        .filter(|points| points.is_finite())
+        .map_or(0, |points| {
+            (points.max(0.0) * factor.max(0.0)).round() as u64
+        })
 }
 
 #[cfg(test)]
@@ -147,6 +154,17 @@ mod tests {
         assert_eq!(groups[0].issues, 3);
         assert_eq!(groups[0].points, 8);
         assert_eq!(groups[0].weighted_points, 8);
+    }
+
+    #[test]
+    fn rounds_fractional_points_once_after_the_multiplier() {
+        let groups = group_by_repo(&[
+            issue(Some("a/one"), json!(7.6), Some(json!(2))),
+            issue(Some("a/one"), json!(7.6), Some(json!(1.5))),
+        ]);
+        // round(7.6 × 2) = 15 and round(7.6 × 1.5) = 11, not 8 × 2 + 8 × 1.5.
+        assert_eq!(groups[0].points, 16);
+        assert_eq!(groups[0].weighted_points, 26);
     }
 
     #[test]

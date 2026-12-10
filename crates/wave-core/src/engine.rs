@@ -163,6 +163,10 @@ pub struct Listing {
 pub struct RepoPage {
     pub data: Vec<Value>,
     pub total: Option<u64>,
+    /// Wave reported another page; the only continuation signal when it
+    /// omits the total.
+    #[serde(default)]
+    pub has_next: bool,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -280,6 +284,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     let data = RepoPage {
                         data,
                         total: page.total,
+                        has_next: page.next_cursor.is_some(),
                     };
                     let now = Utc::now();
                     self.store.save_repo_ids(program_id, &data.data, now)?;
@@ -629,10 +634,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     self.config.program_ttl,
                     now,
                 );
-                let mut remaining = self
-                    .config
-                    .max_requests
-                    .saturating_sub(u64::from(program_request));
+                let mut remaining = self.remaining().saturating_sub(u64::from(program_request));
                 // Mirror `resolve_repo`: a single `--repo` without a cached
                 // UUID spends at least one search request when affordable.
                 let mut repos = filter.repos.iter();
@@ -1143,10 +1145,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .ok()
                 .and_then(|overlap| watermark.checked_sub_signed(overlap))
         });
-        // Full scans use the narrow unassigned predicate, but an issue that
-        // gains an applicant leaves that result set, so incremental scans
-        // read the broader scope to see the change and drop it locally.
+        // Full scans push the narrow state, PR, and unassigned predicates, but
+        // an issue that closes, gains a PR, or gains an applicant leaves that
+        // result set. Incremental scans read the broader scope to see the
+        // change, and the local filter rechecks each predicate and drops it.
         let incremental = RemoteQuery {
+            state: None,
+            has_pr: None,
             assigned_applicant: None,
             ..remote.clone()
         };

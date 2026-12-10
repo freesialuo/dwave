@@ -291,7 +291,14 @@ impl<'a> App<'a> {
         let total = refresh.data.total.unwrap_or(seen).max(seen);
         let mut report = Report::new(View::Repos, Value::Array(refresh.data.data), refresh.as_of)
             .program(program);
-        report.page = Some(render::Page::new(args.page, args.limit, total));
+        let mut page = render::Page::new(args.page, args.limit, total);
+        // Without a total the seen rows are only a lower bound, so keep
+        // Wave's own continuation flag instead of stopping here.
+        if refresh.data.total.is_none() && refresh.data.has_next {
+            page.next_page = args.page.checked_add(1);
+            page.pages = page.pages.max(u64::from(args.page) + 1);
+        }
+        report.page = Some(page);
         report.meta.partial = refresh.partial || resolved.partial;
         report.meta.warnings = refresh.warnings;
         report.meta.warnings.extend(resolved.warnings);
