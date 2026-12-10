@@ -365,6 +365,9 @@ impl<'a> App<'a> {
             report.page = Some(render::Page::new(page, limit, listing.total));
             report
         };
+        if let Some(page) = &mut report.page {
+            page.total_exact = listing.total_exact;
+        }
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.

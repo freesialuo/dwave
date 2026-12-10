@@ -114,6 +114,9 @@ pub struct Plan {
 /// The filter fields that are matched only against the local cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalFilter {
+    /// Case-insensitive title substring, evaluated on the full listing rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
     pub pending: Option<Bounds>,
     pub assigned: Option<bool>,
     pub points: Option<Bounds>,
@@ -132,6 +135,7 @@ impl Filter {
         forced_scope: bool,
     ) -> Plan {
         let mode = if forced_scope
+            || (self.search.is_some() && !self.repos.is_empty())
             || sort != Sort::Updated
             || self.pending.is_some()
             || self.assigned.is_some()
@@ -154,13 +158,15 @@ impl Filter {
                 // Wave's predicate ignores GitHub assignees, so only the
                 // unassigned side narrows safely; `local` keeps the exact check.
                 assigned_applicant: (self.assigned == Some(false)).then_some(false),
-                search: self.search.clone(),
+                // Wave keyword search can omit arbitrary title substrings.
+                search: None,
                 repo_id,
                 sort_by: Some("updatedAt".into()),
                 sort_order: Some("desc".into()),
                 limit: 100,
             },
             local: LocalFilter {
+                search: self.search.clone(),
                 pending: self.pending,
                 assigned: self.assigned,
                 points: self.points,

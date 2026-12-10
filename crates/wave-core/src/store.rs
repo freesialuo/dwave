@@ -138,6 +138,10 @@ pub struct Cached<T> {
 pub(crate) struct ScopeState {
     pub generation: i64,
     pub as_of: Option<DateTime<Utc>>,
+    // Bounds on observations in the visible generation. A cursor can be
+    // resumed much later, and an incremental refresh only revisits a prefix.
+    pub first_request_at: Option<DateTime<Utc>>,
+    pub last_page_at: Option<DateTime<Utc>>,
     pub full_at: Option<DateTime<Utc>>,
     pub high_water: Option<DateTime<Utc>>,
     pub estimated_requests: Option<u64>,
@@ -187,6 +191,15 @@ impl Scan {
 }
 
 impl ScopeState {
+    pub fn can_supersede(&self, current: &Self) -> bool {
+        current.visible_as_of().is_none()
+            || (self.run.is_none()
+                && self
+                    .first_request_at
+                    .zip(current.last_page_at)
+                    .is_some_and(|(start, observed)| start > observed))
+    }
+
     pub fn visible_generation(&self) -> i64 {
         self.run
             .as_ref()
@@ -551,6 +564,11 @@ impl Store {
         .collect()
     }
 
+    /// Pin comparisons across scopes and the corresponding membership reads.
+    pub(crate) fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
     pub(crate) fn save_scope_state(
         &self,
         scope: &str,
@@ -613,6 +631,32 @@ impl Store {
         )?;
         let rows =
             statement.query_map(params![scope, generation], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn scope_issues_by_id(
+        &self,
+        scope: &str,
+        generation: i64,
+        ids: &HashSet<String>,
+    ) -> Result<Vec<Value>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT issues.raw_json FROM json_each(?3) AS ids
+             CROSS JOIN scope_membership AS member
+             CROSS JOIN issues ON issues.id = member.issue_id
+             WHERE member.scope = ?1 AND member.generation = ?2 AND member.issue_id = ids.value
+               AND member.stale = 0 AND issues.raw_json IS NOT NULL",
+        )?;
+        let rows = statement.query_map(
+            params![scope, generation, serde_json::to_string(ids)?],
+            |row| row.get::<_, String>(0),
+        )?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
@@ -878,4 +922,82 @@ fn write_repo_id(
         params![program_id, name, repo_id, now.timestamp_millis()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selected_listing_keeps_its_rows_during_a_generation_rollover() -> Result<()> {
+        let path = std::env::current_exe()?
+            .with_file_name(format!("listing-rollover-{}.db", rand::random::<u64>()));
+        let reader = Store::open(&path)?;
+        let mut writer = Store::open(&path)?;
+        let now = Utc::now();
+        let first = ScopeState {
+            as_of: Some(now),
+            generation: 1,
+            ..ScopeState::default()
+        };
+        let old = json!({"id": "old", "title": "needle"});
+        writer.commit_page(
+            "broad",
+            "program",
+            std::slice::from_ref(&old),
+            (1, 0),
+            &first,
+            now,
+        )?;
+        let second = ScopeState {
+            generation: 2,
+            ..first.clone()
+        };
+        let new = json!({"id": "new", "title": "needle"});
+        let snapshot = reader.read_snapshot()?;
+        let (scope, state) = reader.listing_scopes()?.pop().unwrap();
+        writer.commit_page(
+            "broad",
+            "program",
+            std::slice::from_ref(&new),
+            (2, 0),
+            &second,
+            now,
+        )?;
+        let rows = reader.scope_issues(&scope, state.visible_generation())?;
+        snapshot.commit()?;
+        assert_eq!(state, first);
+        assert_eq!(rows, [old]);
+        let state = reader.scope_state("broad")?.unwrap();
+        let rows = reader.scope_issues("broad", state.visible_generation())?;
+        assert_eq!(state, second);
+        assert_eq!(rows, [new]);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_scope_timestamps_cannot_establish_cross_scope_order() -> Result<()> {
+        let legacy: ScopeState =
+            serde_json::from_str(r#"{"generation":1,"as_of":"2026-11-24T16:00:00Z"}"#)?;
+        let observed = legacy.as_of.unwrap();
+        let prefix = ScopeState {
+            last_page_at: Some(observed),
+            ..legacy.clone()
+        };
+        let candidate = ScopeState {
+            first_request_at: Some(observed + chrono::TimeDelta::seconds(1)),
+            ..legacy.clone()
+        };
+        assert!(legacy.can_supersede(&ScopeState::default()));
+        assert!(!legacy.can_supersede(&prefix));
+        assert!(!candidate.can_supersede(&legacy));
+        assert!(candidate.can_supersede(&prefix));
+        let same_instant = ScopeState {
+            first_request_at: Some(observed),
+            ..candidate
+        };
+        assert!(!same_instant.can_supersede(&prefix));
+        Ok(())
+    }
 }

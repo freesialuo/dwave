@@ -381,7 +381,7 @@ pub struct FilterArgs {
     #[arg(long = "label", value_name = "NAME")]
     labels: Vec<String>,
 
-    /// Search issue titles.
+    /// Match a case-insensitive substring in the issue title.
     #[arg(long)]
     search: Option<String>,
 

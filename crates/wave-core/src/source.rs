@@ -405,6 +405,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_keyword_cache_cannot_cover_a_title_search() {
+        use crate::filter::{Filter, Sort};
+
+        // The old completed listing may have zero matches for a repo where
+        // the issue endpoint nevertheless returns titles such as ProposalCard.
+        let old = RemoteQuery {
+            search: Some("card".into()),
+            ..open_query()
+        };
+        let filter = Filter {
+            search: old.search.clone(),
+            ..Filter::default()
+        };
+        for forced_scope in [false, true] {
+            let plan = filter.plan("program".into(), None, Sort::Updated, forced_scope);
+            assert_ne!(old, plan.remote);
+            assert!(!old.covers(&plan.remote));
+        }
+    }
+
+    #[test]
     fn assigned_applicant_scopes_cover_only_matching_requests() {
         let any = open_query();
         let unassigned = RemoteQuery {

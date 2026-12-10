@@ -88,6 +88,25 @@ fn envelope(out: &Output, code: i32) -> Value {
 }
 
 #[test]
+fn offline_search_without_cached_rows_reports_a_lower_bound() {
+    let fixture = Fixture::new("uncached-title-search");
+    let args = ["issues", "--offline", "--search", "XDR", "--limit", "1"];
+    let mut machine = args.to_vec();
+    machine.push("--json");
+    let result = envelope(&fixture.run(&machine), 0);
+    assert_eq!(result["meta"]["partial"], true);
+    assert_eq!(result["page"]["total_exact"], false);
+    assert_eq!(result["page"]["total"], 0);
+    assert_eq!(result["page"]["next_page"], Value::Null);
+
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    assert!(String::from_utf8(human.stdout)
+        .unwrap()
+        .contains("0 issue(s) confirmed so far"));
+}
+
+#[test]
 fn validates_filters_and_global_arguments_as_usage_errors() {
     let fixture = Fixture::new("invalid-args");
     for args in [

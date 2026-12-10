@@ -116,8 +116,26 @@ impl ListingOptions {
         Ok(())
     }
 
-    fn target(self) -> u64 {
-        u64::from(self.page) * u64::from(self.limit)
+    fn target(self, filter: &Filter) -> u64 {
+        // A local title search must find a real match beyond this page before
+        // advertising the next one. The API total counts unfiltered issues.
+        u64::from(self.page) * u64::from(self.limit) + u64::from(filter.search.is_some())
+    }
+
+    fn passthrough_limit(self, filter: &Filter, found: u64) -> u32 {
+        if filter.search.is_some() {
+            PAGE_LIMIT
+        } else {
+            (self.target(filter) - found).min(u64::from(PAGE_LIMIT)) as u32
+        }
+    }
+
+    fn describe_passthrough(self, filter: &Filter, plan: &mut Plan) {
+        plan.remote.limit = self.passthrough_limit(filter, 0);
+        plan.estimated_requests = filter
+            .search
+            .is_none()
+            .then(|| self.target(filter).div_ceil(u64::from(PAGE_LIMIT)));
     }
 
     fn offset(self) -> usize {
@@ -155,6 +173,8 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
+    /// False when a title search has only counted matches in a prefix.
+    pub total_exact: bool,
     pub plan: Plan,
 }
 
@@ -573,20 +593,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         options: ListingOptions,
     ) -> Result<Plan> {
         options.validate()?;
+        let snapshot = self.store.read_snapshot()?;
         let slug = program_slug.trim().to_ascii_lowercase();
         let program = self.store.cached_program(&slug)?;
         let program_id = program
             .as_ref()
             .and_then(|cached| cached.data["id"].as_str());
-        let mut plan = self.plan(program_id.unwrap_or(&slug), filter, options)?;
+        let program_key = program_id.unwrap_or(&slug);
+        let repo_id = self.listing_repo_id(program_key, filter)?;
+        let mut plan = self.plan(program_key, repo_id.clone(), filter, options)?;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
-        plan.estimated_requests = match plan.mode {
-            Mode::ScopedSync => initial.estimated_requests,
-            Mode::Passthrough => Some(options.target().div_ceil(u64::from(PAGE_LIMIT))),
-        };
-        if plan.mode == Mode::Passthrough {
-            plan.remote.limit = options.target().min(u64::from(PAGE_LIMIT)) as u32;
+        match plan.mode {
+            Mode::ScopedSync => plan.estimated_requests = initial.estimated_requests,
+            Mode::Passthrough => options.describe_passthrough(filter, &mut plan),
         }
         plan.all = options.all;
         plan.max_requests = self.config.max_requests;
@@ -594,13 +614,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         // Mirror `list` without requests: which cache would answer, and
         // whether this run would have to fetch listing pages first.
         let now = Utc::now();
-        let (key, state) =
-            if options.freshness == Freshness::Offline && initial.visible_as_of().is_none() {
-                self.offline_listing(&plan.remote)?
-                    .unwrap_or((key, initial))
-            } else {
-                (key, initial)
-            };
+        let (key, state) = self
+            .offline_listing(&plan, &initial, options.freshness)?
+            .unwrap_or((key, initial));
         plan.cached = Some(state.visible_as_of().is_some());
         // Freshness describes the scope a default run would use, which never
         // falls back to an offline superset and may pick another scope.
@@ -609,7 +625,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             full: false,
             ..options
         };
-        let default_plan = self.plan(program_id.unwrap_or(&slug), filter, settled)?;
+        let default_plan = self.plan(program_key, repo_id, filter, settled)?;
         let default_key = scope_key(&default_plan)?;
         let default_state = self.store.scope_state(&default_key)?.unwrap_or_default();
         plan.fresh = Some(
@@ -657,6 +673,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 next
             }
         });
+        snapshot.commit()?;
         Ok(plan)
     }
 
@@ -702,37 +719,32 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 partial: true,
                 warnings: program.warnings,
                 total: 0,
+                total_exact: filter.search.is_none(),
                 plan: self.explain(program_slug, filter, options)?,
             });
         }
         let program_id = record_id(&program.data)?;
         let resolution = self.resolve_repo(program_id, program_slug, filter, options.freshness)?;
-        let mut plan = self.plan(program_id, filter, options)?;
-        plan.all = options.all;
-        plan.max_requests = self.config.max_requests;
-        let key = scope_key(&plan)?;
-        let initial = self.store.scope_state(&key)?.unwrap_or_default();
-        plan.estimated_requests = initial.estimated_requests;
-        let alternate =
-            if options.freshness == Freshness::Offline && initial.visible_as_of().is_none() {
-                self.offline_listing(&plan.remote)?
-            } else {
-                None
-            };
-        let reused_cache = alternate.is_some();
-        let (key, initial) = alternate.unwrap_or((key, initial));
-        let mut state = initial.clone();
+        // Issues fetched by this call may teach us the UUID mid-scan. The
+        // current request still targets the repository scope it started with.
+        let repo_id = self.listing_repo_id(program_id, filter)?;
+        let now = Utc::now();
         let mut partial = program.partial;
         let mut warnings = program.warnings;
         warnings.extend(resolution);
         let mut budget_reached = false;
-        let now = Utc::now();
 
+        // On a cache hit, keep the selection and its rows in one snapshot.
+        let mut snapshot = self.store.read_snapshot()?;
+        let (mut plan, mut key, mut initial) =
+            self.listing_plan(program_id, repo_id.clone(), filter, options)?;
         if options.freshness != Freshness::Offline
-            && self.needs_sync(&key, &plan, &state, filter, options, now)?
+            && self.needs_sync(&key, &plan, &initial, filter, options, now)?
         {
+            snapshot.commit()?;
+            let mut lock_busy = false;
             if let Some(_guard) = self.store.lock_scope(&key, SCOPE_LOCK_WAIT)? {
-                state = self.store.scope_state(&key)?.unwrap_or_default();
+                let mut state = self.store.scope_state(&key)?.unwrap_or_default();
                 let changed_while_waiting = state != initial;
                 let effective = if changed_while_waiting {
                     ListingOptions {
@@ -744,7 +756,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     options
                 };
                 if self.needs_sync(&key, &plan, &state, filter, effective, now)? {
-                    partial |= match plan.mode {
+                    budget_reached = match plan.mode {
                         Mode::Passthrough => {
                             !self.passthrough(&key, &plan.remote, &mut state, filter, effective)?
                         }
@@ -752,19 +764,47 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                             !self.sync_scope(&key, &plan.remote, &mut state, effective)?
                         }
                     };
-                    if partial {
-                        budget_reached = true;
-                        warnings.push("request budget reached; the next run can continue from the cached cursor".into());
-                    }
                 }
             } else {
-                state = self.store.scope_state(&key)?.unwrap_or_default();
+                lock_busy = true;
+            }
+
+            // Work outside the snapshot may advance either the original
+            // prefix or a compatible listing. Select the result again.
+            snapshot = self.store.read_snapshot()?;
+            let (next_plan, next_key, next_state) =
+                self.listing_plan(program_id, repo_id, filter, options)?;
+            let completed_since_selection = next_state.as_of.is_some()
+                && next_state.run.is_none()
+                && (next_key != key
+                    || next_state.generation != initial.generation
+                    || next_state.as_of != initial.as_of
+                    || initial.run.is_some());
+            if completed_since_selection {
+                budget_reached = false;
+            } else if budget_reached {
+                partial = true;
+                warnings.push(
+                    "request budget reached; the next run can continue from the cached cursor"
+                        .into(),
+                );
+            } else if lock_busy {
                 partial = true;
                 warnings
                     .push("another process is syncing this scope; serving cached results".into());
             }
+            (plan, key, initial) = (next_plan, next_key, next_state);
         }
-
+        plan.estimated_requests = initial.estimated_requests;
+        let alternate = self.offline_listing(&plan, &initial, options.freshness)?;
+        let reused_cache = alternate.is_some();
+        let (key, state) = alternate.unwrap_or((key, initial));
+        let mut matches = self.store.scope_issues(&key, state.visible_generation())?;
+        snapshot.commit()?;
+        plan.all = options.all;
+        plan.max_requests = self.config.max_requests;
+        let cached_count = matches.len();
+        matches.retain(|issue| filter.matches(issue, now));
         let as_of = state.visible_as_of();
         if options.freshness == Freshness::Offline && is_stale(as_of, self.config.listing_ttl, now)
         {
@@ -774,7 +814,6 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 "cached listing is stale".into()
             });
         }
-        let mut matches = self.matches(&key, &state, filter, now)?;
         if reused_cache && state.run.is_some() {
             partial = true;
             warnings.push("only part of a compatible listing is cached".into());
@@ -787,16 +826,31 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     "no part of this scope is cached yet, so results are empty; rerun with a larger --max-requests".into(),
                 );
             } else if as_of.is_some() {
-                warnings.extend(self.unfinished_scope_warning(&key, &state, reused_cache)?);
+                warnings.extend(Self::unfinished_scope_warning(
+                    &state,
+                    reused_cache,
+                    cached_count,
+                ));
             }
         }
         partial |= as_of.is_none()
             || match plan.mode {
                 Mode::ScopedSync => state.run.is_some(),
                 Mode::Passthrough => {
-                    state.run.is_some() && (matches.len() as u64) < options.target()
+                    state.run.is_some() && (matches.len() as u64) < options.target(filter)
                 }
             };
+
+        if partial
+            && filter.search.is_some()
+            && options.freshness == Freshness::Offline
+            && !options.all
+            && state.run.is_some()
+        {
+            warnings.push(
+                "the cached scan is incomplete; rerun online to continue the title search".into(),
+            );
+        }
 
         if plan.mode == Mode::ScopedSync || reused_cache {
             matches.sort_by(|left, right| options.sort.compare(left, right));
@@ -806,8 +860,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 plan.estimated_requests = state.estimated_requests;
             }
         } else {
-            plan.estimated_requests = Some(options.target().div_ceil(u64::from(PAGE_LIMIT)));
-            plan.remote.limit = options.target().min(u64::from(PAGE_LIMIT)) as u32;
+            options.describe_passthrough(filter, &mut plan);
         }
 
         let (data, total) = if options.new_since_last {
@@ -828,7 +881,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         } else {
             let count = matches.len() as u64;
-            let total = if plan.mode == Mode::Passthrough && !reused_cache && state.run.is_some() {
+            let total = if plan.mode == Mode::Passthrough
+                && filter.search.is_none()
+                && !reused_cache
+                && state.run.is_some()
+            {
                 state.total.unwrap_or(count).max(count)
             } else {
                 count
@@ -850,96 +907,157 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
+            total_exact: filter.search.is_none() || (!partial && state.run.is_none()),
             plan,
         })
     }
 
-    fn offline_listing(&self, query: &RemoteQuery) -> Result<Option<(String, ScopeState)>> {
-        let mut best = None;
+    fn offline_listing(
+        &self,
+        plan: &Plan,
+        initial: &ScopeState,
+        freshness: Freshness,
+    ) -> Result<Option<(String, ScopeState)>> {
+        let current_as_of = initial.visible_as_of();
+        if freshness != Freshness::Offline
+            || (current_as_of.is_some() && (initial.run.is_none() || plan.local.search.is_none()))
+        {
+            return Ok(None);
+        }
+        let search = plan.local.search.is_some();
+        let mut complete = Vec::new();
+        let mut prefix = None;
         for (key, state) in self.store.listing_scopes()? {
             let Some(as_of) = state.visible_as_of() else {
                 continue;
             };
+            // An older complete snapshot can predate matches in this prefix.
+            if !state.can_supersede(initial) {
+                continue;
+            }
             let (_, cached): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
-            let score = (state.run.is_none(), as_of);
-            if cached.covers(query)
-                && best
-                    .as_ref()
-                    .is_none_or(|(previous, _, _)| score > *previous)
-            {
-                best = Some((score, key, state));
+            if !cached.covers(&plan.remote) {
+                continue;
+            }
+            let observed = if search && state.run.is_some() {
+                state.last_page_at.unwrap_or(as_of)
+            } else {
+                as_of
+            };
+            let rank = (observed, std::cmp::Reverse(key));
+            if state.run.is_none() {
+                complete.push((rank, state));
+            } else if prefix.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+                prefix = Some((rank, state));
             }
         }
-        Ok(best.map(|(_, key, state)| (key, state)))
+        // The best prefix may itself be a fallback when the requested scope is cold.
+        let best = complete
+            .into_iter()
+            .filter(|(_, state)| {
+                !search
+                    || prefix
+                        .as_ref()
+                        .is_none_or(|(_, prefix)| state.can_supersede(prefix))
+            })
+            .max_by(|left, right| left.0.cmp(&right.0))
+            .or(prefix);
+        Ok(best.map(|((_, std::cmp::Reverse(key)), state)| (key, state)))
     }
 
     /// Whole-set results from an unfinished scope sync are incomplete; say how
     /// much of the scope they cover. `broader` marks an offline fallback to a
     /// compatible listing, which rerunning offline cannot continue.
     fn unfinished_scope_warning(
-        &self,
-        key: &str,
         state: &ScopeState,
         broader: bool,
-    ) -> Result<Option<String>> {
-        let Some(run) = &state.run else {
-            return Ok(None);
-        };
+        cached: usize,
+    ) -> Option<String> {
+        let run = state.run.as_ref()?;
         if !broader && run.kind == ScanKind::Incremental {
-            return Ok(Some(
+            return Some(
                 "the incremental refresh of this scope is unfinished, so recent changes may be missing; rerun to continue the sync".into(),
-            ));
+            );
         }
         // A new scan that has fetched no page yet still shows the previous
         // complete generation: stale, but not a fragment.
         if let (false, None, Some(as_of)) = (broader, run.fetched_at, state.as_of) {
-            return Ok(Some(format!(
+            return Some(format!(
                 "a full resync of this scope is pending; showing the previous complete sync from {}",
                 as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
-            )));
+            ));
         }
-        let cached = self
-            .store
-            .scope_issues(key, state.visible_generation())?
-            .len();
         if broader {
             let of_total = state
                 .total
                 .map_or_else(String::new, |total| format!(" of ~{total}"));
-            return Ok(Some(format!(
+            return Some(format!(
                 "results come from a partly cached broader listing ({cached}{of_total} issues); an online run will sync this scope instead"
-            )));
+            ));
         }
-        Ok(Some(match state.total {
+        Some(match state.total {
             Some(total) => format!(
                 "results cover only the {cached} of ~{total} scope issues cached so far; rerun to continue the sync"
             ),
             None => format!(
                 "results cover only the {cached} scope issues cached so far; rerun to continue the sync"
             ),
-        }))
+        })
     }
 
-    fn plan(&self, program_id: &str, filter: &Filter, options: ListingOptions) -> Result<Plan> {
+    fn listing_repo_id(&self, program_id: &str, filter: &Filter) -> Result<Option<String>> {
         let mut names = filter.repos.iter().map(|name| name.to_ascii_lowercase());
         let first = names.next();
-        let repo_id = match first {
+        match first {
             Some(first) if names.all(|name| name == first) => {
-                self.store.repo_id(program_id, &first)?
+                self.store.repo_id(program_id, &first)
             }
-            _ => None,
-        };
+            _ => Ok(None),
+        }
+    }
+
+    fn listing_plan(
+        &self,
+        program_id: &str,
+        repo_id: Option<String>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<(Plan, String, ScopeState)> {
+        let plan = self.plan(program_id, repo_id, filter, options)?;
+        let key = scope_key(&plan)?;
+        let state = self.store.scope_state(&key)?.unwrap_or_default();
+        Ok((plan, key, state))
+    }
+
+    fn plan(
+        &self,
+        program_id: &str,
+        repo_id: Option<String>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<Plan> {
         let planned = filter.plan(
             program_id.into(),
             repo_id,
             options.sort,
             options.forced_scope(),
         );
+        // Offline title search compares all compatible caches in offline_listing.
+        if options.freshness == Freshness::Offline && filter.search.is_some() {
+            return Ok(planned);
+        }
         let current = self.store.scope_state(&scope_key(&planned)?)?;
+        // A paged title search can use a fresh, complete scope even when
+        // ordinary pagination has already cached a prefix of the program.
+        let search_prefix = planned.mode == Mode::Passthrough
+            && filter.search.is_some()
+            && options.freshness == Freshness::Default
+            && current.as_ref().is_some_and(|state| state.run.is_some());
         if options.full
-            || current
-                .as_ref()
-                .is_some_and(|state| state.run.is_some() || state.as_of.is_some())
+            || (!search_prefix
+                && current
+                    .as_ref()
+                    .is_some_and(|state| state.run.is_some() || state.as_of.is_some()))
         {
             return Ok(planned);
         }
@@ -972,6 +1090,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let Some(state) = self.store.scope_state(&scope_key(&candidate)?)? else {
                 continue;
             };
+            // A partial program scan can cost far more to resume than an
+            // available repo scope. A complete snapshot can also predate a
+            // match in the current prefix, even within the listing TTL.
+            if filter.search.is_some()
+                && (state.run.is_some()
+                    || current
+                        .as_ref()
+                        .is_some_and(|prefix| !state.can_supersede(prefix)))
+            {
+                continue;
+            }
             let resuming_repo_scope = !filter.repos.is_empty()
                 && candidate.remote.repo_id.is_none()
                 && state.run.is_some();
@@ -1007,9 +1136,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             Mode::ScopedSync => options.full || is_old || state.run.is_some(),
             Mode::Passthrough => {
                 is_old
-                    || state.run.as_ref().is_some_and(|run| run.paused)
                     || (state.run.is_some()
-                        && (self.matches(key, state, filter, now)?.len() as u64) < options.target())
+                        && (self.matches(key, state, filter, now)?.len() as u64)
+                            < options.target(filter))
             }
         })
     }
@@ -1039,44 +1168,82 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options
                 .freshness
                 .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
-        let had_budget_pause = state.run.as_ref().is_some_and(|run| run.paused);
-        if state.run.is_none() || (stale && !had_budget_pause) {
-            state.run = Some(Scan::new(ScanKind::Pass, state));
-            state.total = None;
-        }
-        loop {
-            let generation = state
-                .run
-                .as_ref()
-                .map_or(state.generation, |run| run.generation);
-            let found = self
-                .store
-                .scope_issues(key, generation)?
-                .iter()
-                .filter(|issue| filter.matches(issue, now))
-                .count() as u64;
-            if found >= options.target() || state.run.is_none() {
-                if let Some(run) = &mut state.run {
-                    run.paused = false;
-                    self.store.save_scope_state(key, state, Utc::now())?;
-                }
-                return Ok(true);
+        let target = options.target(filter);
+        let add_matches = |ids: &mut HashSet<String>, rows: Vec<Value>| -> Result<()> {
+            for issue in rows.iter().filter(|issue| filter.matches(issue, now)) {
+                ids.insert(record_id(issue)?.to_owned());
             }
-            let run = state.run.as_ref().expect("passthrough scan");
+            Ok(())
+        };
+        let mut data_version = self.store.data_version()?;
+        let mut matched = HashSet::new();
+        let resumable = state
+            .run
+            .as_ref()
+            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused));
+        let restart = if let Some(run) = resumable {
+            add_matches(&mut matched, self.store.scope_issues(key, run.generation)?)?;
+            // Resume a budget-limited search across TTL expiry only if it needs more rows.
+            stale && matched.len() as u64 >= target
+        } else {
+            true
+        };
+        let mut previous = None;
+        if restart {
+            let scan = Scan::new(ScanKind::Pass, state);
+            previous = state.run.replace(scan).map(|old| (old, state.total));
+            state.total = None;
+            matched.clear();
+        }
+        let generation = state.run.as_ref().expect("passthrough scan").generation;
+        while (matched.len() as u64) < target {
+            let run = state.run.as_mut().expect("passthrough scan");
             let q = RemoteQuery {
-                limit: (options.target() - found).min(u64::from(PAGE_LIMIT)) as u32,
+                limit: options.passthrough_limit(filter, matched.len() as u64),
                 ..remote.clone()
             };
+            let request_started_at = Utc::now();
             let Some(result) = self.request(|source| source.issues_page(&q, run.cursor.as_deref()))
             else {
+                // Retain the visible prefix if a refresh could not fetch even its first page.
+                if let Some((old, total)) = previous {
+                    state.run = Some(old);
+                    state.total = total;
+                }
                 if let Some(run) = &mut state.run {
                     run.paused = true;
                 }
                 self.store.save_scope_state(key, state, Utc::now())?;
                 return Ok(false);
             };
-            self.apply_page(key, remote, result?, state, None)?;
+            let page = result?;
+            let touched: HashSet<_> = page
+                .data
+                .iter()
+                .filter_map(|issue| issue["id"].as_str().map(str::to_owned))
+                .collect();
+            run.paused = false;
+            self.apply_page(key, remote, page, state, None, request_started_at)?;
+            if state.run.is_none() {
+                return Ok(true);
+            }
+            previous = None;
+            let current_version = self.store.data_version()?;
+            let rows = if current_version == data_version {
+                for id in &touched {
+                    matched.remove(id);
+                }
+                // Repeated rows can be older than the stored issue or change its title.
+                self.store.scope_issues_by_id(key, generation, &touched)?
+            } else {
+                // Other connections can refresh shared issues while this scope is locked.
+                data_version = current_version;
+                matched.clear();
+                self.store.scope_issues(key, generation)?
+            };
+            add_matches(&mut matched, rows)?;
         }
+        Ok(true)
     }
 
     fn sync_scope(
@@ -1132,7 +1299,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     && page.next_cursor.is_none()
                 {
                     state.run = Some(Scan::new(kind, state));
-                    self.apply_page(key, remote, page, state, None)?;
+                    self.apply_page(key, remote, page, state, None, now)?;
                     return Ok(true);
                 }
             }
@@ -1161,12 +1328,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 remote
             };
+            let request_started_at = Utc::now();
             let Some(result) =
                 self.request(|source| source.issues_page(query, run.cursor.as_deref()))
             else {
                 return Ok(false);
             };
-            self.apply_page(key, remote, result?, state, cutoff)?;
+            self.apply_page(key, remote, result?, state, cutoff, request_started_at)?;
         }
         Ok(true)
     }
@@ -1178,6 +1346,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         mut page: Page<Value>,
         state: &mut ScopeState,
         cutoff: Option<DateTime<Utc>>,
+        request_started_at: DateTime<Utc>,
     ) -> Result<()> {
         let now = Utc::now();
         let run = state.run.as_mut().context("missing scope scan")?;
@@ -1202,6 +1371,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .filter_map(|issue| issue_time(issue, "updatedAt"))
             .max();
         run.high_water = run.high_water.max(newest);
+        if run.fetched_at.is_none() && run.kind != ScanKind::Incremental {
+            state.first_request_at = Some(request_started_at);
+        }
+        state.last_page_at = Some(now);
         run.fetched_at.get_or_insert(now);
         let generation = run.generation;
         let position = run.position;
@@ -1367,4 +1540,226 @@ fn valid_repo_part(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[cfg(test)]
+mod listing_snapshot_tests {
+    use super::*;
+    use crate::gateway::Gateway;
+    use crate::source::HttpWaveSource;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn snapshot_fixture() -> Result<(Store, Store, Filter, HttpWaveSource)> {
+        let path = std::env::current_exe()?
+            .with_file_name(format!("listing-refresh-{}.db", rand::random::<u64>()));
+        let reader = Store::open(&path)?;
+        reader.save_program("stellar", &json!({"id":"program"}), Utc::now())?;
+        let filter = Filter {
+            search: Some("needle".into()),
+            ..Filter::default()
+        };
+        let source = HttpWaveSource::new(Arc::new(Gateway::new(0, Default::default())?));
+        Ok((reader, Store::open(path)?, filter, source))
+    }
+
+    #[test]
+    fn cached_title_search_keeps_its_snapshot_when_a_full_refresh_starts() -> Result<()> {
+        let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+        let broad = scope_key(&filter.plan("program".into(), None, Sort::Updated, true))?;
+        let now = Utc::now();
+        let mut state = ScopeState {
+            generation: 1,
+            as_of: Some(now),
+            ..ScopeState::default()
+        };
+        let row = json!({"id":"match","title":"needle","state":"open"});
+        writer.commit_page(
+            &broad,
+            "program",
+            std::slice::from_ref(&row),
+            (1, 0),
+            &state,
+            now,
+        )?;
+        let writer_key = broad.clone();
+        let mut reads = 0;
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "sync_state",
+                    column_name: "state_json"
+                }
+            ) {
+                reads += 1;
+                if reads == 3 {
+                    state.run = Some(Scan::new(ScanKind::Full, &state));
+                    writer.save_scope_state(&writer_key, &state, now).unwrap();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let result = Engine::new(&mut reader, &source, EngineConfig::default()).list(
+            "stellar",
+            &filter,
+            ListingOptions::default(),
+        )?;
+        assert!(reader.scope_state(&broad)?.unwrap().run.is_some());
+        assert_eq!(result.data, [row]);
+        assert_eq!(result.total, 1);
+        assert!(result.total_exact && !result.partial);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_title_search_drops_obsolete_budget_and_lock_warnings() -> Result<()> {
+        for (lock_busy, stale_program) in [(false, false), (true, false), (false, true)] {
+            let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+            let key = scope_key(&filter.plan("program".into(), None, Sort::Updated, true))?;
+            let mut guard = if lock_busy {
+                writer.lock_scope(&key, Duration::ZERO)?
+            } else {
+                None
+            };
+            assert_eq!(guard.is_some(), lock_busy);
+            let row = json!({"id":"finished","title":"needle","state":"open"});
+            let fetched = row.clone();
+            let mut begins = 0;
+            reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    begins += 1;
+                    if begins == 2 {
+                        let now = Utc::now();
+                        let state = ScopeState {
+                            generation: 1,
+                            as_of: Some(now),
+                            ..ScopeState::default()
+                        };
+                        writer
+                            .commit_page(
+                                &key,
+                                "program",
+                                std::slice::from_ref(&fetched),
+                                (1, 0),
+                                &state,
+                                now,
+                            )
+                            .unwrap();
+                        drop(guard.take());
+                    }
+                }
+                Authorization::Allow
+            }))?;
+            let options = ListingOptions {
+                sync: true,
+                ..ListingOptions::default()
+            };
+            let mut config = EngineConfig::default();
+            if stale_program {
+                config.program_ttl = Duration::ZERO;
+            }
+            let result =
+                Engine::new(&mut reader, &source, config).list("stellar", &filter, options)?;
+            assert_eq!(result.data, [row]);
+            assert_eq!(result.partial, stale_program, "{:?}", result.warnings);
+            assert_eq!(result.total_exact, !stale_program);
+            if stale_program {
+                assert!(result
+                    .warnings
+                    .iter()
+                    .any(|message| message.contains("before refreshing program")));
+                assert!(result
+                    .warnings
+                    .iter()
+                    .all(|message| message.contains("program")));
+            } else {
+                assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn title_search_compares_the_prefix_and_completed_scope_in_one_snapshot() -> Result<()> {
+        let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+        let now = Utc::now();
+        let key = |forced| scope_key(&filter.plan("program".into(), None, Sort::Updated, forced));
+        let prefix_key = key(false)?;
+        let broad_key = key(true)?;
+        let mut prefix = ScopeState::default();
+        let mut run = Scan::new(ScanKind::Pass, &prefix);
+        run.fetched_at = Some(now);
+        prefix.run = Some(run);
+        prefix.last_page_at = Some(now);
+        let row = |id: &str| json!({"id":id, "title":"needle", "state":"open"});
+        writer.commit_page(
+            &prefix_key,
+            "program",
+            &[row("old-a"), row("old-b")],
+            (1, 0),
+            &prefix,
+            now,
+        )?;
+
+        // Commit both changes after plan reads the prefix, just before it looks
+        // up the broad scope. Its scan started before the newest prefix row.
+        let start = now + TimeDelta::milliseconds(1);
+        let observed = start + TimeDelta::milliseconds(1);
+        let mut state_reads = 0;
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "sync_state",
+                column_name: "state_json",
+            } = ctx.action
+            {
+                state_reads += 1;
+                if state_reads == 2 {
+                    prefix.last_page_at = Some(observed);
+                    writer
+                        .commit_page(
+                            &prefix_key,
+                            "program",
+                            &[row("new")],
+                            (1, 2),
+                            &prefix,
+                            observed,
+                        )
+                        .unwrap();
+                    let broad = ScopeState {
+                        generation: 1,
+                        first_request_at: Some(start),
+                        as_of: Some(observed),
+                        ..ScopeState::default()
+                    };
+                    writer
+                        .commit_page(&broad_key, "program", &[], (1, 0), &broad, observed)
+                        .unwrap();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let listing = Engine::new(&mut reader, &source, EngineConfig::default()).list(
+            "stellar",
+            &filter,
+            ListingOptions {
+                limit: 1,
+                ..ListingOptions::default()
+            },
+        )?;
+        assert!(
+            reader.scope_state(&key(true)?)?.is_some(),
+            "the broad scan committed"
+        );
+        assert_eq!(listing.plan.mode, Mode::Passthrough);
+        assert_eq!(listing.total, 2);
+        assert!(!listing.total_exact);
+        Ok(())
+    }
 }

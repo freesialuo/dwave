@@ -7,6 +7,7 @@ use std::{
     io::{self, IsTerminal, Write},
 };
 use wave_core::{
+    engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
 };
@@ -45,10 +46,17 @@ pub struct Page {
     pub page: u32,
     pub limit: u32,
     pub total: u64,
+    /// An unfinished title search reports the number of confirmed matches.
+    #[serde(skip_serializing_if = "is_true")]
+    pub total_exact: bool,
     /// Total number of pages; 0 when nothing matched.
     pub pages: u64,
     /// The page to request next, or `null` on the last page.
     pub next_page: Option<u32>,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Page {
@@ -58,6 +66,7 @@ impl Page {
             page,
             limit,
             total,
+            total_exact: true,
             pages: total.div_ceil(per_page),
             next_page: (u64::from(page) * per_page < total)
                 .then(|| page.checked_add(1))
@@ -67,7 +76,7 @@ impl Page {
 
     /// `Page 2 of 10`, or just `Page 1` when nothing matched.
     fn label(&self) -> String {
-        if self.pages == 0 {
+        if self.pages == 0 || !self.total_exact {
             format!("Page {}", self.page)
         } else {
             format!("Page {} of {}", self.page, self.pages)
@@ -254,32 +263,58 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
         View::Issues => {
+            let references: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let repo = issue_ref(row);
+                    let id = cell(&row["id"]);
+                    // Keep a full Wave ID when there is no usable GitHub reference.
+                    let id = if IssueReference::parse(&repo).is_ok() {
+                        fit(&id, 8)
+                    } else {
+                        id
+                    };
+                    (repo, id)
+                })
+                .collect();
+            let (repo_width, id_width) =
+                references
+                    .iter()
+                    .fold((32, 8), |(repo_width, id_width), (repo, id)| {
+                        (
+                            repo_width.max(repo.chars().count()),
+                            id_width.max(id.chars().count()),
+                        )
+                    });
             heading(
                 out,
                 color,
                 &format!(
-                    "{:>7} {:>7}  {:<15} {:<3} {:<32} {:<8} {}",
+                    "{:>7} {:>7}  {:<15} {:<3} {:<repo_width$} {:<id_width$} {}",
                     "POINTS", "PENDING", "ASSIGNEE", "PR", "REPO#ISSUE", "ID", "TITLE"
                 ),
             )?;
-            for row in rows {
+            for (row, (repo, id)) in rows.iter().zip(references) {
                 writeln!(
                     out,
-                    "{:>7} {:>7}  {:<15} {:<3} {:<32} {:<8} {}{}",
+                    "{:>7} {:>7}  {:<15} {:<3} {repo:<repo_width$} {id:<id_width$} {}{}",
                     cell(&row["points"]),
                     cell(&row["pendingApplicationsCount"]),
                     fit(&assignee(row), 15),
                     pr_label(row),
-                    fit(&issue_ref(row), 32),
-                    fit(&cell(&row["id"]), 8),
                     fit(&cell(&row["title"]), 80),
                     github_label(row),
                 )?;
             }
             if let Some(page) = &report.page {
+                let qualifier = if page.total_exact {
+                    ""
+                } else {
+                    " confirmed so far"
+                };
                 writeln!(
                     out,
-                    "{} · {} of {} issue(s){}",
+                    "{} · {} of {} issue(s){qualifier}{}",
                     page.label(),
                     rows.len(),
                     page.total,
@@ -316,6 +351,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             match &report.page {
+                Some(page) if !page.total_exact && issues == 0 => {
+                    writeln!(out, "No matching issues confirmed so far")?
+                }
                 _ if issues == 0 => writeln!(out, "No matching issues")?,
                 Some(page) => {
                     let shown = if rows.len() as u64 == page.total {
@@ -323,9 +361,14 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     } else {
                         format!("{} · {} of ", page.label(), rows.len())
                     };
+                    let qualifier = if page.total_exact {
+                        ""
+                    } else {
+                        " confirmed so far"
+                    };
                     writeln!(
                         out,
-                        "{shown}{} repositories · {issues} issues{} · drill in with: dwave issues --repo OWNER/REPO",
+                        "{shown}{} repositories · {issues} issues{qualifier}{} · drill in with: dwave issues --repo OWNER/REPO",
                         page.total,
                         page.next_hint()
                     )?;
@@ -742,6 +785,81 @@ fn heading(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn issue_table_keeps_long_repository_references_copyable() {
+        let long_repo = "organization-with-a-long-name/repository-with-a-long-name";
+        let report = Report::new(
+            View::Issues,
+            json!([
+                {
+                    "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db",
+                    "repo": { "gitHubRepoFullName": long_repo },
+                    "gitHubIssueNumber": 123,
+                    "title": "Long reference"
+                },
+                {
+                    "id": "239d4125-a5fe-420c-8261-25d673bfd18c",
+                    "repo": { "gitHubRepoFullName": "owner/repo" },
+                    "gitHubIssueNumber": 4,
+                    "title": "Short reference"
+                }
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+
+        for (line, repo, number, title) in [
+            (lines[1], long_repo, 123, "Long reference"),
+            (lines[2], "owner/repo", 4, "Short reference"),
+        ] {
+            let printed_ref = line.split_whitespace().nth(4).unwrap();
+            assert_eq!(
+                IssueReference::parse(printed_ref).unwrap(),
+                IssueReference::GitHub(repo.into(), number)
+            );
+            let title_column = line.split_once(title).unwrap().0.chars().count();
+            assert_eq!(Some(title_column), lines[0].find("TITLE"));
+        }
+        assert_eq!(lines[2].split_whitespace().nth(5), Some("239d412…"));
+    }
+
+    #[test]
+    fn issue_table_keeps_wave_ids_copyable_without_a_github_reference() {
+        let id = "7c4bb135-e268-4f05-8c7b-a295195ae2db";
+        let report = Report::new(
+            View::Issues,
+            json!([
+                { "id": id, "title": "Sparse record" },
+                {
+                    "id": id,
+                    "repo": { "gitHubRepoFullName": "owner/repo" },
+                    "gitHubIssueNumber": 0,
+                    "title": "Missing issue number"
+                }
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+
+        for (line, title) in [
+            (lines[1], "Sparse record"),
+            (lines[2], "Missing issue number"),
+        ] {
+            let printed_id = line.split_whitespace().nth(5).unwrap();
+            assert_eq!(
+                IssueReference::parse(printed_id).unwrap(),
+                IssueReference::Id(id.into())
+            );
+            assert_eq!(line.find(title), lines[0].find("TITLE"));
+        }
+    }
 
     #[test]
     fn page_counts_pages_and_points_to_the_next_one() {
