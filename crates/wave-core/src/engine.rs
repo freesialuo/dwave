@@ -152,6 +152,19 @@ impl ListingOptions {
     }
 }
 
+/// A first full sync that does not fit the request budget; the message
+/// says what budget does.
+#[derive(Debug)]
+struct ScopeOverBudget(String);
+
+impl std::fmt::Display for ScopeOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, or narrow with --repo OWNER/REPO", self.0)
+    }
+}
+
+impl std::error::Error for ScopeOverBudget {}
+
 #[derive(Debug)]
 pub struct Refresh<T> {
     pub data: T,
@@ -192,10 +205,28 @@ pub struct RepoOptions {
     pub search: Option<String>,
     /// Primary languages; Wave matches any of them.
     pub languages: Vec<String>,
-    pub sort: RepoOrder,
+    /// `None` ranks a search's matches by how closely their names match it
+    /// and sorts by [`RepoOrder::Issues`] otherwise.
+    pub sort: Option<RepoOrder>,
     pub limit: u32,
     /// One-based page of the sorted catalogue.
     pub page: u32,
+}
+
+impl RepoOptions {
+    /// The search text Wave receives, if any.
+    fn search(&self) -> Option<&str> {
+        self.search
+            .as_deref()
+            .map(str::trim)
+            .filter(|search| !search.is_empty())
+    }
+
+    /// The local sort key; `None` ranks a search by name match.
+    fn order(&self) -> Option<RepoOrder> {
+        self.sort
+            .or_else(|| self.search().is_none().then_some(RepoOrder::Issues))
+    }
 }
 
 impl Default for RepoOptions {
@@ -204,7 +235,7 @@ impl Default for RepoOptions {
             freshness: Freshness::Default,
             search: None,
             languages: Vec::new(),
-            sort: RepoOrder::default(),
+            sort: None,
             limit: 20,
             page: 1,
         }
@@ -301,7 +332,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     }
 
     /// One page of a program's repositories, sorted over the whole matching
-    /// catalogue. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
+    /// catalogue; a search without a sort key lists the closest name matches
+    /// first. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
     /// available-issue scope; only an availability sort key may sync that
     /// scope, so every other listing costs the catalogue requests alone.
     pub fn repos(&mut self, program_slug: &str, options: &RepoOptions) -> Result<RepoListing> {
@@ -309,13 +341,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             (1..=PAGE_LIMIT).contains(&options.limit) && options.page > 0,
             "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
         );
-        let ranked = options.sort.needs_availability();
-        // A ranked --fresh run refreshes the program once, in `list` below.
-        let program_freshness = match options.freshness {
-            Freshness::Fresh if ranked => Freshness::Default,
-            freshness => freshness,
-        };
-        let program = self.program(program_slug, program_freshness)?;
+        let order = options.order();
+        let ranked = order.is_some_and(RepoOrder::needs_availability);
+        // Fetched at most once: the issue listing below reuses this record.
+        let program = self.program(program_slug, options.freshness)?;
         let program_id = program.data["id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -346,8 +375,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             all: true,
             ..ListingOptions::default()
         };
+        // Its staleness and warnings are already this listing's own.
+        let resolved = Refresh {
+            data: program.data.clone(),
+            as_of: program.as_of,
+            partial: false,
+            warnings: Vec::new(),
+        };
         let available = self
-            .list(program_slug, &available_filter(), scope)
+            .list_with_program(program_slug, resolved, &available_filter(), scope)
+            // `repos` has no --repo flag to narrow the scope with.
+            .map_err(|error| match error.downcast::<ScopeOverBudget>() {
+                Ok(ScopeOverBudget(message)) => anyhow::anyhow!(message),
+                Err(error) => error,
+            })
             .with_context(|| {
                 if ranked {
                     "could not sync the available issues that rank the repositories"
@@ -389,17 +430,45 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 ));
             }
             None => {
-                let cost = available.plan.estimated_requests.map_or_else(
-                    || "1 request per 100 available issues".to_owned(),
-                    |pages| format!("about {} requests", pages + 1),
-                );
+                // What `--explain` forecasts for that sync's own run.
+                let sync_options = ListingOptions {
+                    sync: true,
+                    limit: 1,
+                    ..ListingOptions::default()
+                };
+                let next_run = self
+                    .explain_within(
+                        program_slug,
+                        &available_filter(),
+                        sync_options,
+                        self.config.max_requests,
+                    )?
+                    .next_run;
+                let cost = match next_run.and_then(|run| run.requests.map(|n| (n, run.bound))) {
+                    Some((requests, bound)) => {
+                        let noun = if requests == 1 { "request" } else { "requests" };
+                        match bound {
+                            Bound::Exact => format!("{requests} {noun}"),
+                            Bound::AtMost => format!("at most {requests} {noun}"),
+                            Bound::AtLeast => format!("{requests} or more requests"),
+                            Bound::About | Bound::Unknown => format!("about {requests} {noun}"),
+                        }
+                    }
+                    None => "1 request per 100 available issues".to_owned(),
+                };
                 warnings.push(format!(
                     "available-issue counts are unknown until that scope is synced; run: {sync} ({cost})"
                 ));
             }
         }
         Availability::annotate(rollup.as_ref(), &mut data);
-        repos::sort(&mut data, options.sort);
+        // Wave's search is a loose filter in its own sort order, so a search
+        // without a sort key ranks its matches by name here.
+        match (order, options.search()) {
+            (Some(order), _) => repos::sort(&mut data, order),
+            (None, Some(search)) => repos::sort_by_name_match(&mut data, search),
+            (None, None) => {}
+        }
         let total = data.len() as u64;
         let offset = usize::try_from(u64::from(options.page - 1) * u64::from(options.limit))
             .unwrap_or(usize::MAX);
@@ -434,12 +503,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         languages.sort_unstable();
         languages.dedup();
         let mut query = RepoQuery {
-            search: options
-                .search
-                .as_deref()
-                .map(str::trim)
-                .filter(|search| !search.is_empty())
-                .map(str::to_owned),
+            search: options.search().map(str::to_owned),
             languages,
             // The key only fixes the fetch order: the busiest repositories
             // come first, should the budget run out before the last page.
@@ -1051,6 +1115,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             repo_lookup: u64::from(repo_lookup),
             probe: 0,
             pages: Some(0),
+            github: None,
         };
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
@@ -1193,6 +1258,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     ) -> Result<Listing> {
         options.validate()?;
         let program = self.program(program_slug, options.freshness)?;
+        self.list_with_program(program_slug, program, filter, options)
+    }
+
+    /// [`Self::list`] with the program record its run already resolved.
+    fn list_with_program(
+        &mut self,
+        program_slug: &str,
+        program: Refresh<Value>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<Listing> {
         if program.data.is_null() {
             return Ok(Listing {
                 data: Vec::new(),
@@ -1774,9 +1850,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         } else {
                             ""
                         };
-                        bail!(
-                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
-                        );
+                        return Err(ScopeOverBudget(format!(
+                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally)"
+                        ))
+                        .into());
                     }
                     Some(estimate) if estimate > remaining => {}
                     _ => {

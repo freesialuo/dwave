@@ -5,7 +5,7 @@
 //! - [`store::Store`] and [`engine::Engine`] for TTL-aware caching, query planning, and resumable scoped syncs,
 //! - [`watch::Watcher`] for on-demand watchlist snapshots and change detection,
 //! - [`rollup::group_by_repo`] for local per-repository rollups of a whole matching set,
-//! - [`github::GitHubClient`] for conditional (`ETag`/`304`) GitHub issue and timeline cross-checking, and
+//! - [`github::GitHubClient`] for cross-checking issues with GitHub: batched GraphQL status checks cached per issue, with a conditional (`ETag`/`304`) REST fallback when no token is available, and
 //! - tolerant typed projections ([`Issue`], [`IssueState`], [`Program`], [`Repo`], [`Wave`], [`WaveStatus`]) that preserve unrecognized fields in `extra`.
 
 pub mod config;

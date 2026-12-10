@@ -2,7 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, ACCEPT, ETAG, IF_NONE_MATCH, RETRY_AFTER};
+use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER};
 use reqwest::Url;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::HashMap;
@@ -14,6 +14,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
+const GITHUB_HOST: &str = "api.github.com";
+/// The only URL the gateway ever posts to.
+const GITHUB_GRAPHQL: &str = "https://api.github.com/graphql";
 
 #[derive(Clone, Copy, Debug)]
 pub struct HostPolicy {
@@ -96,6 +99,14 @@ impl GetRequest {
     }
 }
 
+/// A GitHub GraphQL query. It carries no URL: the gateway posts it to the
+/// fixed GraphQL endpoint only, so the token cannot be sent anywhere else.
+pub struct GraphQlRequest {
+    pub bearer_token: String,
+    /// The JSON document `{"query": ..., "variables": ...}`.
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct Fetched<T> {
     /// Absent for HTTP 304 and 404.
@@ -117,7 +128,7 @@ pub struct TransportError {
     pub retryable: bool,
 }
 
-/// Implementations send one GET attempt, with no redirects or internal retries.
+/// Implementations send one attempt, with no redirects or internal retries.
 pub trait HttpTransport: Send + Sync {
     fn get(
         &self,
@@ -125,6 +136,21 @@ pub trait HttpTransport: Send + Sync {
         url: &Url,
         timeout: Duration,
     ) -> std::result::Result<HttpResponse, TransportError>;
+
+    /// One JSON POST of a GitHub GraphQL query to `url`, which is always the
+    /// gateway's fixed GraphQL endpoint. Transports that never talk to GitHub
+    /// keep this default.
+    fn post_graphql(
+        &self,
+        _request: &GraphQlRequest,
+        _url: &Url,
+        _timeout: Duration,
+    ) -> std::result::Result<HttpResponse, TransportError> {
+        Err(TransportError {
+            error: anyhow::anyhow!("this transport does not send GraphQL queries"),
+            retryable: false,
+        })
+    }
 }
 
 struct ReqwestTransport(Client);
@@ -140,7 +166,7 @@ impl HttpTransport for ReqwestTransport {
             ACCEPT,
             request.accept.as_deref().unwrap_or("application/json"),
         );
-        if url.host_str() == Some("api.github.com") && url.scheme() == "https" {
+        if url.host_str() == Some(GITHUB_HOST) && url.scheme() == "https" {
             get = get.header("X-GitHub-Api-Version", "2026-03-10");
         }
         if let Some(etag) = &request.etag {
@@ -149,34 +175,66 @@ impl HttpTransport for ReqwestTransport {
         if let Some(token) = &request.bearer_token {
             get = get.bearer_auth(token);
         }
-        let response = get.send().map_err(|error| TransportError {
-            retryable: error.is_timeout() || error.is_connect(),
-            error: error.without_url().into(),
-        })?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let mut body = Vec::new();
-        if status.is_success() {
-            response
-                .take(MAX_BODY_BYTES + 1)
-                .read_to_end(&mut body)
-                .map_err(|error| TransportError {
-                    retryable: true,
-                    error: error.into(),
-                })?;
-            if body.len() as u64 > MAX_BODY_BYTES {
-                return Err(TransportError {
-                    retryable: false,
-                    error: anyhow::anyhow!("response exceeds {MAX_BODY_BYTES} bytes"),
-                });
-            }
-        }
-        Ok(HttpResponse {
-            status: status.as_u16(),
-            headers,
-            body,
-        })
+        read_response(get.send())
     }
+
+    fn post_graphql(
+        &self,
+        request: &GraphQlRequest,
+        url: &Url,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, TransportError> {
+        // The token is GitHub's; refuse to attach it to any other address.
+        if url.as_str() != GITHUB_GRAPHQL {
+            return Err(TransportError {
+                retryable: false,
+                error: anyhow::anyhow!("GraphQL queries go to {GITHUB_GRAPHQL} only"),
+            });
+        }
+        read_response(
+            self.0
+                .post(url.clone())
+                .timeout(timeout)
+                .header(ACCEPT, "application/json")
+                .header(CONTENT_TYPE, "application/json")
+                .bearer_auth(&request.bearer_token)
+                .body(request.body.clone())
+                .send(),
+        )
+    }
+}
+
+/// Reads a successful body up to the size cap; other statuses keep headers only.
+fn read_response(
+    response: reqwest::Result<reqwest::blocking::Response>,
+) -> std::result::Result<HttpResponse, TransportError> {
+    let response = response.map_err(|error| TransportError {
+        retryable: error.is_timeout() || error.is_connect(),
+        error: error.without_url().into(),
+    })?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut body = Vec::new();
+    if status.is_success() {
+        response
+            .take(MAX_BODY_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| TransportError {
+                retryable: true,
+                error: error.into(),
+            })?;
+        if body.len() as u64 > MAX_BODY_BYTES {
+            return Err(TransportError {
+                retryable: false,
+                error: anyhow::anyhow!("response exceeds {MAX_BODY_BYTES} bytes"),
+            });
+        }
+    }
+    Ok(HttpResponse {
+        status: status.as_u16(),
+        headers,
+        body,
+    })
 }
 
 #[derive(Default)]
@@ -283,8 +341,42 @@ impl Gateway {
                 && url.password().is_none(),
             "GET requires an HTTP(S) URL without credentials"
         );
+        self.send(
+            "GET",
+            &url,
+            |status| matches!(status, 200..=299 | 304 | 404),
+            |timeout| self.transport.get(&request, &url, timeout),
+        )
+    }
+
+    /// Posts one read-only GraphQL query to GitHub's fixed endpoint, under the
+    /// same request budget, GitHub host policy, and retries as a GET. Only a
+    /// 2xx response is decoded; GraphQL reports most failures, including an
+    /// exhausted primary rate limit, in an `errors` array of a 200 response.
+    pub fn github_graphql<T: DeserializeOwned>(
+        &self,
+        request: &GraphQlRequest,
+    ) -> Result<Fetched<T>> {
+        let url = Url::parse(GITHUB_GRAPHQL).expect("valid GitHub GraphQL URL");
+        self.send(
+            "POST",
+            &url,
+            |status| matches!(status, 200..=299),
+            |timeout| self.transport.post_graphql(request, &url, timeout),
+        )
+    }
+
+    /// Sends attempts until one ends in a `done` status, within the budget
+    /// and the host's rate and retry policy.
+    fn send<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        url: &Url,
+        done: impl Fn(u16) -> bool,
+        attempt_once: impl Fn(Duration) -> std::result::Result<HttpResponse, TransportError>,
+    ) -> Result<Fetched<T>> {
         let host = url.host_str().context("HTTP URL has no host")?;
-        let policy = if host == "api.github.com" {
+        let policy = if host == GITHUB_HOST {
             HostPolicy {
                 rate_per_second: 1.0,
                 burst: 2,
@@ -297,11 +389,11 @@ impl Gateway {
         for attempt in 0..policy.max_attempts {
             self.start_attempt(host, policy, attempt > 0)?;
 
-            let (error, retry_after) = match self.transport.get(&request, &url, policy.timeout) {
+            let (error, retry_after) = match attempt_once(policy.timeout) {
                 Ok(response) => {
                     self.record_response(&response);
                     match response.status {
-                        200..=299 | 304 | 404 => return decode(host, response),
+                        status if done(status) => return decode(host, response),
                         status => {
                             let (retryable, retry_after) =
                                 retry_status(status, &response.headers, host, policy);
@@ -321,7 +413,7 @@ impl Gateway {
                     }
                 }
                 Err(failure) => {
-                    let error = failure.error.context(format!("GET {host}"));
+                    let error = failure.error.context(format!("{method} {host}"));
                     if !failure.retryable {
                         return Err(error);
                     }
@@ -428,13 +520,12 @@ fn retry_status(
     host: &str,
     policy: HostPolicy,
 ) -> (bool, Option<Duration>) {
-    let github_limited = host == "api.github.com"
+    let github_limited = host == GITHUB_HOST
         && matches!(status, 403 | 429)
         && headers
             .get("x-ratelimit-remaining")
             .is_some_and(|v| v == "0");
-    let github_cooldown =
-        host == "api.github.com" && status == 403 && headers.contains_key(RETRY_AFTER);
+    let github_cooldown = host == GITHUB_HOST && status == 403 && headers.contains_key(RETRY_AFTER);
     let retryable =
         github_limited || github_cooldown || status == 429 || (500..=599).contains(&status);
     let now = SystemTime::now();
@@ -499,6 +590,117 @@ mod tests {
             bucket.acquire(policy, enough_time),
             Duration::from_millis(500)
         );
+    }
+
+    /// Answers every request from a script and records where it went.
+    struct Scripted {
+        statuses: Mutex<Vec<u16>>,
+        posts: Mutex<Vec<(String, String, Vec<u8>)>>,
+    }
+
+    impl HttpTransport for std::sync::Arc<Scripted> {
+        fn get(
+            &self,
+            _: &GetRequest,
+            _: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            panic!("unexpected GET")
+        }
+
+        fn post_graphql(
+            &self,
+            request: &GraphQlRequest,
+            url: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            self.posts.lock().unwrap().push((
+                url.to_string(),
+                request.bearer_token.clone(),
+                request.body.clone(),
+            ));
+            Ok(HttpResponse {
+                status: self.statuses.lock().unwrap().remove(0),
+                headers: HeaderMap::new(),
+                body: br#"{"data":{}}"#.to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn graphql_posts_only_to_github_within_the_budget_and_retry_policy() -> Result<()> {
+        let transport = std::sync::Arc::new(Scripted {
+            statuses: Mutex::new(vec![502, 200, 200, 404, 302]),
+            posts: Mutex::default(),
+        });
+        let quick = HostPolicy {
+            retry_base: Duration::from_millis(1),
+            ..HostPolicy::default()
+        };
+        let gateway = Gateway::with_transport(5, quick, std::sync::Arc::clone(&transport))?;
+        let request = GraphQlRequest {
+            bearer_token: "secret".into(),
+            body: br#"{"query":"{viewer{login}}"}"#.to_vec(),
+        };
+        // A gateway timeout is retried, and both attempts count.
+        let answer = gateway.github_graphql::<serde_json::Value>(&request)?;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, Some(serde_json::json!({"data": {}})));
+        assert_eq!(
+            (gateway.metrics().requests, gateway.metrics().retries),
+            (2, 1)
+        );
+        gateway.github_graphql::<serde_json::Value>(&request)?;
+        // Unlike a GET, a 404 is an error: there is no such thing as a
+        // missing GraphQL endpoint to cache.
+        let error = gateway
+            .github_graphql::<serde_json::Value>(&request)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "api.github.com returned HTTP 404");
+        assert!(!format!("{error:?}").contains("secret"));
+        // A redirect is an answer, not somewhere to send the token next.
+        let error = gateway
+            .github_graphql::<serde_json::Value>(&request)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "api.github.com returned HTTP 302");
+        let error = gateway
+            .github_graphql::<serde_json::Value>(&request)
+            .unwrap_err();
+        assert!(error.downcast_ref::<BudgetExhausted>().is_some());
+
+        let posts = transport.posts.lock().unwrap();
+        assert_eq!(posts.len(), 5);
+        for (url, token, body) in posts.iter() {
+            assert_eq!(url, "https://api.github.com/graphql");
+            assert_eq!(token, "secret");
+            assert_eq!(body, &request.body);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_real_transport_refuses_to_post_a_token_anywhere_else() {
+        let transport = ReqwestTransport(Client::new());
+        let request = GraphQlRequest {
+            bearer_token: "secret".into(),
+            body: Vec::new(),
+        };
+        for url in [
+            "https://api.github.com.evil.example/graphql",
+            "http://api.github.com/graphql",
+            "https://api.github.com/graphql?next=1",
+            "https://api.github.com:8443/graphql",
+        ] {
+            let url = Url::parse(url).unwrap();
+            let Err(error) = transport.post_graphql(&request, &url, Duration::from_secs(1)) else {
+                panic!("posted to {url}");
+            };
+            assert!(!error.retryable);
+            assert_eq!(
+                error.error.to_string(),
+                "GraphQL queries go to https://api.github.com/graphql only"
+            );
+        }
     }
 
     #[test]

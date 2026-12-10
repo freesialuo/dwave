@@ -148,24 +148,55 @@ impl Availability {
 pub(crate) fn sort(records: &mut [Value], order: RepoOrder) {
     records.sort_by_cached_key(|record| {
         let available = |field: &str| record[AVAILABLE_FIELD][field].as_u64();
-        let issues = RepoSort::Issues.value(record);
         let (primary, secondary) = match order {
-            RepoOrder::Issues => (issues, None),
+            RepoOrder::Issues => (RepoSort::Issues.value(record), None),
             RepoOrder::Stars => (RepoSort::Stars.value(record), None),
             RepoOrder::Forks => (RepoSort::Forks.value(record), None),
             RepoOrder::Available => (available("issues"), available("weighted_points")),
             RepoOrder::Weighted => (available("weighted_points"), available("issues")),
         };
-        let name = repo_name(record).unwrap_or_default();
-        (
-            Reverse(primary),
-            Reverse(secondary),
-            Reverse(issues),
-            name.to_lowercase(),
-            name.to_owned(),
-            record["id"].as_str().unwrap_or_default().to_owned(),
-        )
+        (Reverse(primary), Reverse(secondary), tie_break(record))
     });
+}
+
+/// Orders the matches of a search by how closely the repository name
+/// (`owner/name`) matches it, case-insensitively, best first: the full name,
+/// then the bare name equal to the search; either starting with it; the full
+/// name containing every whitespace-separated term; then the rest, which
+/// Wave matched loosely or by description. Ties fall back as in [`sort`].
+pub(crate) fn sort_by_name_match(records: &mut [Value], search: &str) {
+    let query = search.trim().to_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    records.sort_by_cached_key(|record| {
+        let full = repo_name(record).unwrap_or_default().to_lowercase();
+        let bare = full
+            .rsplit_once('/')
+            .map_or(full.as_str(), |(_, bare)| bare);
+        let tier: u8 = if full == query {
+            0
+        } else if bare == query {
+            1
+        } else if full.starts_with(&query) || bare.starts_with(&query) {
+            2
+        } else if !terms.is_empty() && terms.iter().all(|term| full.contains(term)) {
+            3
+        } else {
+            4
+        };
+        (tier, tie_break(record))
+    });
+}
+
+/// Wave's issue count, then the name and record ID, so an order is the same
+/// on every run and page boundaries never overlap.
+fn tie_break(record: &Value) -> (Reverse<Option<u64>>, String, String, String) {
+    let name = repo_name(record).unwrap_or_default();
+    (
+        Reverse(RepoSort::Issues.value(record)),
+        name.to_lowercase(),
+        name.to_owned(),
+        record["id"].as_str().unwrap_or_default().to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -283,5 +314,71 @@ mod tests {
         Availability::annotate(None, &mut records);
         sort(&mut records, RepoOrder::Available);
         assert_eq!(names(&records), ["z/most", "A/tie", "b/tie", "no/count"]);
+    }
+
+    #[test]
+    fn search_matches_rank_by_name_closeness_then_issue_count() {
+        // Wave's own order for `micopay`: featured fuzzy matches first.
+        let mut records = vec![
+            record("Emmy123222/Stellar-MicroPay", None, 37, 0),
+            record("Flamki/stellarmind", None, 24, 0),
+            record("Micopay/micopay-protocol", None, 5, 0),
+            record("Micopay/micopay-cafe", None, 3, 0),
+            record("other/micopay", None, 1, 0),
+            record("Micopay/micopay-issuer-os", None, 0, 0),
+            record("Zed/Micopay", None, 1, 0),
+        ];
+        sort_by_name_match(&mut records, "  MICOPAY ");
+        assert_eq!(
+            names(&records),
+            [
+                // Bare name equal to the search; ties by issue count, name.
+                "other/micopay",
+                "Zed/Micopay",
+                // Starting with it, owner or bare name.
+                "Micopay/micopay-protocol",
+                "Micopay/micopay-cafe",
+                "Micopay/micopay-issuer-os",
+                // Wave's loose matches last, by issue count.
+                "Emmy123222/Stellar-MicroPay",
+                "Flamki/stellarmind",
+            ]
+        );
+
+        let mut records = vec![
+            record("big/fuzzy", None, 90, 0),
+            record("x/has-wallet-core", None, 2, 0),
+            record("wallet/tools", None, 1, 0),
+            record("Org/Wallet", None, 0, 0),
+            record("org/wallet-sdk", None, 4, 0),
+        ];
+        sort_by_name_match(&mut records, "org/wallet");
+        assert_eq!(
+            names(&records),
+            [
+                "Org/Wallet",
+                "org/wallet-sdk",
+                "big/fuzzy",
+                "x/has-wallet-core",
+                "wallet/tools"
+            ]
+        );
+        // A bare name equal to the search leads when no full name equals it;
+        // every term as a substring outranks a loose match.
+        sort_by_name_match(&mut records, "wallet");
+        assert_eq!(
+            names(&records),
+            [
+                "Org/Wallet",
+                "org/wallet-sdk",
+                "wallet/tools",
+                "x/has-wallet-core",
+                "big/fuzzy"
+            ]
+        );
+        sort_by_name_match(&mut records, "has core");
+        assert_eq!(names(&records)[0], "x/has-wallet-core");
+        sort_by_name_match(&mut records, "wallet/tools");
+        assert_eq!(names(&records)[0], "wallet/tools");
     }
 }
