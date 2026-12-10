@@ -45,7 +45,7 @@ dwave --json watch check --github
 dwave --json watch log 'owner/repo#123'
 ```
 
-Replace example references with actual values. Typical flow: `repos` (paged) or `issues --group-by repo --github` to pick a repository, then `issues --repo ... --preset unassigned --github` (lists only GitHub-verified available issues), and `issue show ... --github` for details on a candidate. Use `--offline` for cached reads and `--fresh` only when a refresh is needed.
+Replace example references with actual values. Typical flow: `repos` (paged) or `issues --preset unassigned --group-by repo --github` to pick a repository, then `issues --repo ... --preset unassigned --github` (lists only GitHub-verified available issues), and `issue show ... --github` for details on a candidate. Use `--offline` for cached reads and `--fresh` only when a refresh is needed.
 
 For `watch check` and `issues --new-since-last`, exit `10` means confirmed changes (even if `meta.partial` is `true`), `0` means a complete check with no changes, `1` means an error or a partial check without confirmed changes, and `2` means a usage error. Always inspect `meta.partial` and `meta.warnings`. Summarize observed changes without claiming an application or other write was made.
 
