@@ -2148,6 +2148,69 @@ fn available_issue(id: &str, repo: &str, repo_id: Option<&str>, points: u32) -> 
 }
 
 #[test]
+fn ranking_over_budget_does_not_offer_a_repo_flag_that_repos_lacks() -> Result<()> {
+    let config = || EngineConfig {
+        max_requests: 5,
+        ..EngineConfig::default()
+    };
+    // 2,000 available issues take 20 pages: more than the budget allows.
+    let probe = || {
+        page(
+            1,
+            None,
+            None,
+            2000,
+            vec![available_issue("a", REPO, None, 100)],
+        )
+    };
+    let hint = "rerun once with --max-requests";
+    let narrow = "or narrow with --repo OWNER/REPO";
+
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        probe(),
+    ]);
+    let error = Engine::new(&mut store, &source, config())
+        .repos("stellar", &ranked_by(RepoOrder::Available))
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("could not sync the available issues that rank the repositories: scope needs about 20 page requests"),
+        "{message}"
+    );
+    assert!(message.contains(hint), "{message}");
+    assert!(
+        message.ends_with("(later runs sync incrementally)"),
+        "{message}"
+    );
+    assert!(!message.contains("--repo"), "{message}");
+    source.complete();
+
+    // `issues` and `sync` do have --repo, and keep the full hint.
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program, probe()]);
+    let error = Engine::new(&mut store, &source, config())
+        .list(
+            "stellar",
+            &available_filter(),
+            ListingOptions {
+                sync: true,
+                ..ListingOptions::default()
+            },
+        )
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(hint) && message.ends_with(narrow),
+        "{message}"
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Result<()> {
     let mut store = Store::memory()?;
     let issues = vec![

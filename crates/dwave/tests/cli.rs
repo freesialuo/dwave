@@ -367,6 +367,115 @@ fn issue_show_keeps_wave_data_when_github_identity_is_invalid() {
         .contains("GitHub"));
 }
 
+/// A GitHub status as a check would have cached it just now.
+fn seed_github(
+    fixture: &Fixture,
+    repo: &str,
+    number: u64,
+    status: &wave_core::github::GhIssueStatus,
+) {
+    wave_core::github::cache_status(&fixture.store(), repo, number, Some(status), Utc::now())
+        .unwrap();
+}
+
+fn closing_pr(repo: &str, number: u64) -> wave_core::github::GhPr {
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    wave_core::github::GhPr::new(url, "open", false, Some(true))
+}
+
+#[test]
+fn issue_show_github_prints_readable_status_and_keeps_json_structured() {
+    use wave_core::github::GhIssueStatus;
+
+    let fixture = Fixture::new("issue-show-github");
+    fixture.write_issue(0);
+    let taken = GhIssueStatus::new("org/project", "open", [], [closing_pr("org/project", 91)]);
+    seed_github(&fixture, "org/project", 77, &taken);
+
+    let args = ["issue", "show", ISSUE_ID, "--github", "--offline"];
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let github: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("GitHub") && !line.starts_with("GitHub issue:"))
+        .collect();
+    assert_eq!(
+        github[..4],
+        [
+            "GitHub: taken: open PR #91",
+            "GitHub state: open",
+            "GitHub assignees: none",
+            "GitHub PR: #91 open, closes this issue  https://github.com/org/project/pull/91",
+        ],
+        "{stdout}"
+    );
+    assert!(github[4].starts_with("GitHub as of: 20"), "{stdout}");
+    assert!(
+        !stdout.contains("linked_prs") && !stdout.contains('{'),
+        "{stdout}"
+    );
+
+    let mut machine = args.to_vec();
+    machine.push("--json");
+    let issue = envelope(&fixture.run(&machine), 0);
+    assert_eq!(issue["meta"]["partial"], false);
+    assert_eq!(
+        issue["data"]["github"],
+        json!({
+            "state": "open", "assignees": [],
+            "linked_prs": ["https://github.com/org/project/pull/91"],
+            "prs": [{ "url": "https://github.com/org/project/pull/91", "state": "open",
+                      "draft": false, "closes": true, "claims": true }],
+            "available": false, "taken_by": "closing_pr",
+        })
+    );
+    assert!(issue["data"]["github_as_of"].is_string());
+}
+
+#[test]
+fn watch_shows_github_changes_in_words() {
+    use wave_core::github::GhIssueStatus;
+
+    let fixture = Fixture::new("watch-github");
+    fixture.write_issue(0);
+    assert_status(&fixture.run(&["watch", "add", ISSUE_ID, "--offline"]), 0);
+    seed_github(
+        &fixture,
+        "org/project",
+        77,
+        &GhIssueStatus::new("org/project", "open", [], []),
+    );
+    let baseline = envelope(
+        &fixture.run(&["watch", "check", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(baseline["data"], json!([]));
+
+    let taken = GhIssueStatus::new("org/project", "open", [], [closing_pr("org/project", 91)]);
+    seed_github(&fixture, "org/project", 77, &taken);
+    let changed = fixture.run(&["watch", "check", "--github", "--offline"]);
+    assert_status(&changed, 10);
+    let words = "github changed  open; no assignee; no PR; available on GitHub → open; no assignee; PR org/project#91 open, closes this issue; taken: open PR org/project#91";
+    let stdout = String::from_utf8_lossy(&changed.stdout);
+    assert!(stdout.trim_end().ends_with(words), "{stdout}");
+
+    let log = fixture.run(&["watch", "log", ISSUE_ID]);
+    assert_status(&log, 0);
+    let stdout = String::from_utf8_lossy(&log.stdout);
+    assert!(stdout.contains(words), "{stdout}");
+    assert!(
+        stdout.contains(r#""github":"open; no assignee; no PR; available on GitHub""#),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("linked_prs"), "{stdout}");
+    // Machines still get the structured status.
+    let log = envelope(&fixture.run(&["watch", "log", ISSUE_ID, "--json"]), 0);
+    assert_eq!(log["data"][0]["changes"][0]["type"], "github_changed");
+    assert_eq!(log["data"][0]["changes"][0]["to"]["taken_by"], "closing_pr");
+    assert_eq!(log["data"][0]["snapshot"]["github"]["available"], false);
+}
+
 #[test]
 fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     use wave_core::{
@@ -407,6 +516,7 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
                 json!({
                     "id": MISSING_ID, "state": "open", "title": "Second issue",
                     "waveProgramId": "stellar-id", "updatedAt": "2026-02-19T00:00:00Z",
+                    "prLink": null, "assignedApplicant": null,
                 }),
             ];
             let offset: usize = cursor.unwrap_or("0").parse()?;
@@ -522,6 +632,15 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     );
     assert_eq!(baseline["data"], json!([]));
     assert_eq!(baseline["meta"]["partial"], false);
+    let new_and_free = [
+        "issues",
+        "--unassigned",
+        "--new-since-last",
+        "--github",
+        "--offline",
+        "--json",
+    ];
+    assert_eq!(envelope(&fixture.run(&new_and_free), 0)["data"], json!([]));
 
     update_scope(2);
     let out_of_range = envelope(
@@ -548,6 +667,31 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         0,
     );
     assert_eq!(repeat["data"], json!([]));
+
+    // A new issue is reported once, so one GitHub cannot check is still
+    // listed, without a verdict, instead of being lost.
+    let unchecked = envelope(&fixture.run(&new_and_free), 10);
+    assert_eq!(unchecked["data"][0]["title"], "Second issue");
+    assert_eq!(unchecked["data"][0]["github"], Value::Null);
+    assert_eq!(unchecked["meta"]["partial"], true);
+    assert_eq!(
+        unchecked["meta"]["warnings"],
+        json!([
+            "GitHub verified 0 of 1 new issues; the 1 it could not check are still listed, see the other warnings",
+            "Wave issue has no GitHub repository or issue number",
+        ])
+    );
+    assert_eq!(
+        unchecked["meta"]["github_check"],
+        json!({
+            "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
+            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
+            "removed": 0, "unverified": 1, "unchecked": 0,
+        })
+    );
+    assert_eq!(unchecked["page"]["total"], 1);
+    assert_eq!(unchecked["page"]["total_exact"], false);
+    assert_eq!(envelope(&fixture.run(&new_and_free), 0)["data"], json!([]));
 
     let reference = "org/project#77";
     envelope(
@@ -587,6 +731,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
     use wave_core::{
         engine::{Engine, EngineConfig, ListingOptions},
         filter::Filter,
+        github::{cache_status, GhIssueStatus},
         source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
     };
 
@@ -625,6 +770,9 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
         Engine::new(&mut store, &Source, EngineConfig::default())
             .list("stellar", &Filter::default(), ListingOptions::default())
             .unwrap();
+        // With --github the row stays only while GitHub confirms it is free.
+        let free = GhIssueStatus::new("org/project", "open", [], []);
+        cache_status(&store, "org/project", 77, Some(&free), Utc::now()).unwrap();
     }
     let lag_warnings = |args: &[&str]| {
         let mut args = args.to_vec();
@@ -663,6 +811,58 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
         .unwrap()
         .iter()
         .any(|warning| warning == LAG));
+
+    // Once GitHub shows the issue as taken, a listing that asks for free
+    // issues drops it, and any other listing keeps it with its status.
+    let taken = GhIssueStatus::new("org/project", "open", ["al".to_owned()], []);
+    cache_status(
+        &fixture.store(),
+        "org/project",
+        77,
+        Some(&taken),
+        Utc::now(),
+    )
+    .unwrap();
+    let check = |filtered: bool| {
+        json!({
+            "filtered": filtered, "scope": if filtered { "matching" } else { "listed" },
+            "issues": 1, "verified": 1, "taken": 1,
+            "taken_by": { "closed": 0, "assignee": 1, "closing_pr": 0, "referencing_pr": 0 },
+            "removed": u64::from(filtered), "unverified": 0, "unchecked": 0,
+        })
+    };
+    for filter in [
+        &["--no-pr"][..],
+        &["--unassigned"],
+        &["--unassigned", "--no-pr"],
+    ] {
+        let mut args = vec!["issues", "--github", "--offline", "--json"];
+        args.extend(filter);
+        let verified = envelope(&fixture.run(&args), 0);
+        assert_eq!(verified["data"], json!([]), "{filter:?}");
+        assert_eq!(verified["meta"]["github_check"], check(true), "{filter:?}");
+        assert_eq!(verified["page"]["total"], 0, "{filter:?}");
+        assert_eq!(verified["meta"]["partial"], false, "{filter:?}");
+    }
+    let annotated = envelope(
+        &fixture.run(&["issues", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(annotated["data"][0]["title"], "No PR yet");
+    assert_eq!(annotated["data"][0]["github"]["taken_by"], "assignee");
+    assert_eq!(annotated["meta"]["github_check"], check(false));
+    assert_eq!(annotated["page"]["total"], 1);
+    let human = fixture.run(&["issues", "--github", "--offline"]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.ends_with(
+            " No PR yet [GitHub: taken: assigned to al]\n\
+             Page 1 of 1 · 1 of 1 issue(s)\n\
+             GitHub: 1 of 1 listed issue(s) checked · 1 taken (1 assigned)\n"
+        ),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1524,9 +1724,10 @@ fn whole_set_flags_reject_paging_github_and_discovery_as_usage_errors() {
         &["issues", "--all", "--limit", "5"][..],
         &["issues", "--all", "--page", "2"],
         &["issues", "--all", "--group-by", "repo"],
-        &["issues", "--all", "--github"],
         &["issues", "--all", "--new-since-last"],
+        // A rollup counts issues, so --github needs a filter it can decide.
         &["issues", "--group-by", "repo", "--github"],
+        &["issues", "--has-pr", "--group-by", "repo", "--github"],
         &["issues", "--group-by", "repo", "--new-since-last"],
         &["issues", "--group-by", "label"],
         &["issues", "--group-by", "repo", "--page", "2", "--offline"],
@@ -1536,6 +1737,467 @@ fn whole_set_flags_reject_paging_github_and_discovery_as_usage_errors() {
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
     }
+}
+
+const BIG: &str = "org/big";
+
+/// The synced unassigned scope with eight matching issues, five of which
+/// are free on GitHub: `one` and `two` (both org/project#1), `three`, and
+/// `free`. No status is cached for `unchecked`.
+fn github_checked_scope(name: &str) -> Fixture {
+    use wave_core::github::{GhIssueStatus, GhPr};
+
+    const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
+    let row = |id: &str, repo: &str, number: u64, points: u32, multiplier: u32| {
+        let mut row = unassigned_row(id, repo, points, json!(multiplier));
+        row["gitHubIssueNumber"] = json!(number);
+        row
+    };
+    let fixture = synced_unassigned_scope_with(
+        name,
+        vec![
+            row("taken-pr", "org/project", 2, 400, 1),
+            row("assigned", "org/project", 3, 50, 1),
+            row("closed", LONG, 4, 60, 1),
+            row("mention", BIG, 5, 1000, 1),
+            row("free", BIG, 6, 70, 2),
+            row("unchecked", BIG, 7, 80, 1),
+        ],
+    );
+    let free = |repo: &str| GhIssueStatus::new(repo, "open", [], []);
+    let mention = GhPr::new(
+        format!("https://github.com/{BIG}/pull/8"),
+        "open",
+        true,
+        Some(false),
+    );
+    for (repo, number, status) in [
+        ("org/project", 1, free("org/project")),
+        (LONG, 1, free(LONG)),
+        (BIG, 6, free(BIG)),
+        (
+            "org/project",
+            2,
+            GhIssueStatus::new("org/project", "open", [], [closing_pr("org/project", 9)]),
+        ),
+        (
+            "org/project",
+            3,
+            GhIssueStatus::new("org/project", "open", ["al".to_owned()], []),
+        ),
+        (LONG, 4, GhIssueStatus::new(LONG, "closed", [], [])),
+        (BIG, 5, GhIssueStatus::new(BIG, "open", [], [mention])),
+    ] {
+        seed_github(&fixture, repo, number, &status);
+    }
+    fixture
+}
+
+fn ids(output: &Value) -> Vec<String> {
+    let mut ids: Vec<_> = output["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|issue| issue["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn github_decides_which_available_issues_are_listed_counted_and_paged() {
+    let fixture = github_checked_scope("github-verify");
+    seed_github(
+        &fixture,
+        BIG,
+        7,
+        &wave_core::github::GhIssueStatus::new(BIG, "open", [], []),
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["issues", "--preset", "unassigned", "--github", "--offline"];
+        args.extend(extra);
+        fixture.run(&args)
+    };
+    let check = json!({
+        "filtered": true, "scope": "matching", "issues": 9, "verified": 9, "taken": 4,
+        "taken_by": { "closed": 1, "assignee": 1, "closing_pr": 1, "referencing_pr": 1 },
+        "removed": 4, "unverified": 0, "unchecked": 0,
+    });
+
+    // Wave lists nine issues as available; GitHub shows four of them taken.
+    let listed = envelope(&run(&["--json"]), 0);
+    assert_eq!(ids(&listed), ["free", "one", "three", "two", "unchecked"]);
+    assert_eq!(listed["meta"]["partial"], false);
+    assert_eq!(listed["meta"]["warnings"], json!([]));
+    assert_eq!(listed["meta"]["github_check"], check);
+    assert_eq!(
+        listed["page"],
+        json!({ "page": 1, "limit": 20, "total": 5, "pages": 1, "next_page": null })
+    );
+    for issue in listed["data"].as_array().unwrap() {
+        assert_eq!(issue["github"]["available"], true, "{issue}");
+        assert!(issue["github_as_of"].is_string());
+    }
+
+    // Pages are cut from what GitHub left, so none of them comes up short.
+    let first = envelope(&run(&["--json", "--limit", "2", "--sort", "points"]), 0);
+    assert_eq!(ids(&first), ["one", "three"]);
+    assert_eq!(
+        first["page"],
+        json!({ "page": 1, "limit": 2, "total": 5, "pages": 3, "next_page": 2 })
+    );
+    let last = envelope(
+        &run(&["--json", "--limit", "2", "--page", "3", "--sort", "points"]),
+        0,
+    );
+    assert_eq!(ids(&last), ["free"]);
+    assert_eq!(last["page"]["next_page"], Value::Null);
+
+    let human = run(&[]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 8, "{stdout}");
+    assert!(
+        lines[1..6]
+            .iter()
+            .all(|line| line.ends_with(" [GitHub: available]")),
+        "{stdout}"
+    );
+    assert_eq!(lines[6], "Page 1 of 1 · 5 of 5 issue(s)");
+    assert_eq!(
+        lines[7],
+        "GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed)"
+    );
+    assert!(!String::from_utf8_lossy(&human.stderr).contains("Warning"));
+
+    // The rollup counts the same five issues.
+    let rollup = envelope(&run(&["--json", "--group-by", "repo"]), 0);
+    assert_eq!(rollup["meta"]["github_check"], check);
+    let groups: Vec<_> = rollup["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            (
+                group["repo"].as_str().unwrap(),
+                group["issues"].as_u64().unwrap(),
+                group["points"].as_u64().unwrap(),
+                group["weighted_points"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("org/project", 2, 600, 700),
+            (BIG, 2, 150, 220),
+            (
+                "org/other-project-with-a-name-longer-than-forty",
+                1,
+                300,
+                450
+            ),
+        ]
+    );
+    let human = run(&["--group-by", "repo"]);
+    assert!(String::from_utf8_lossy(&human.stdout).ends_with(
+        "3 repositories · 5 issues · drill in with: dwave issues --repo OWNER/REPO\n\
+         GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed)\n"
+    ));
+    assert!(!String::from_utf8_lossy(&human.stderr).contains("can lag"));
+
+    // --all streams the verified set.
+    let all = run(&["--all", "--ndjson"]);
+    assert_status(&all, 0);
+    let records: Vec<Value> = String::from_utf8_lossy(&all.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 5);
+    for record in &records {
+        assert_eq!(record["data"][0]["github"]["taken_by"], Value::Null);
+        assert_eq!(record["page"]["total"], 5);
+        assert_eq!(record["meta"]["github_check"]["removed"], 4);
+    }
+}
+
+#[test]
+fn github_leaves_out_issues_it_could_not_check_and_says_so() {
+    let fixture = github_checked_scope("github-unverified");
+    let args = ["issues", "--preset", "unassigned", "--github", "--offline"];
+    let mut machine = args.to_vec();
+    machine.push("--json");
+    let listed = envelope(&fixture.run(&machine), 0);
+    // `unchecked` has no cached status and --offline cannot fetch one.
+    assert_eq!(ids(&listed), ["free", "one", "three", "two"]);
+    assert_eq!(listed["meta"]["partial"], true);
+    assert_eq!(
+        listed["meta"]["warnings"],
+        json!([
+            "GitHub verified 8 of 9 matching issues; the 1 it could not check are not listed, see the other warnings",
+            "no cached GitHub response in offline mode",
+        ])
+    );
+    assert_eq!(listed["meta"]["github_check"]["unverified"], 1);
+    assert_eq!(listed["meta"]["github_check"]["verified"], 8);
+    assert_eq!(listed["page"]["total"], 4);
+    assert_eq!(listed["page"]["total_exact"], false);
+
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.ends_with(
+            "Page 1 · 4 of 4 issue(s) confirmed so far\n\
+             GitHub: 8 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed) · 1 could not be checked and left out\n"
+        ),
+        "{stdout}"
+    );
+    assert!(String::from_utf8_lossy(&human.stderr).contains("Partial results"));
+
+    // The rollup never counts an unverified issue as available.
+    let mut rollup = machine.clone();
+    rollup.extend(["--group-by", "repo"]);
+    let rollup = envelope(&fixture.run(&rollup), 0);
+    assert_eq!(rollup["meta"]["partial"], true);
+    let big = rollup["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["repo"] == BIG)
+        .unwrap();
+    assert_eq!(big["issues"], 1);
+}
+
+/// The synced unassigned scope with 129 matching issues, more than one
+/// GitHub batch of 100: `org/bulk#1` to `#126` and the three base rows.
+fn bulk_scope(name: &str) -> Fixture {
+    let rows: Vec<_> = (1..=126)
+        .map(|number| {
+            let mut row = unassigned_row(&format!("bulk-{number:03}"), "org/bulk", 10, json!(1));
+            row["gitHubIssueNumber"] = json!(number);
+            row["updatedAt"] = json!(format!("2026-03-01T00:00:{:02}Z", number % 60));
+            row
+        })
+        .collect();
+    synced_unassigned_scope_with(name, rows)
+}
+
+#[test]
+fn explain_counts_a_github_request_for_every_batch_with_a_stale_status() {
+    use wave_core::github::{cache_status, GhIssueStatus};
+
+    let fixture = bulk_scope("github-explain-batches");
+    let all = fixture.run(&[
+        "issues",
+        "--preset",
+        "unassigned",
+        "--offline",
+        "--all",
+        "--json",
+    ]);
+    let all: Value = serde_json::from_slice(&all.stdout).unwrap();
+    let rows = all["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 129);
+    // Every status is cached, but the first and the last listed issue's
+    // are past the TTL: one in each batch of 100 the run would send.
+    let reference = |row: &Value| {
+        let repo = row["repo"]["gitHubRepoFullName"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (repo, row["gitHubIssueNumber"].as_u64().unwrap())
+    };
+    let stale = [reference(&rows[0]), reference(&rows[128])];
+    let store = fixture.store();
+    for row in rows {
+        let (repo, number) = reference(row);
+        let age = if stale.contains(&(repo.clone(), number)) {
+            2
+        } else {
+            0
+        };
+        let as_of = Utc::now() - chrono::TimeDelta::hours(age);
+        let free = GhIssueStatus::new(&repo, "open", [], []);
+        cache_status(&store, &repo, number, Some(&free), as_of).unwrap();
+    }
+    drop(store);
+    let mut explain = fixture.command();
+    explain
+        .args([
+            "issues",
+            "--preset",
+            "unassigned",
+            "--github",
+            "--group-by",
+            "repo",
+        ])
+        .args(["--explain", "--json"])
+        .env_remove("GH_TOKEN")
+        .env("GITHUB_TOKEN", "fixture-token");
+    let plan = envelope(&explain.output().unwrap(), 0);
+    let cost = &plan["data"]["next_run"]["github"];
+    assert_eq!(
+        (&cost["requests"], &cost["bound"]),
+        (&json!(2), &json!("exact"))
+    );
+    assert_eq!(cost["issues"], 129);
+}
+
+#[test]
+fn github_stops_checking_once_the_page_is_full_and_marks_the_total() {
+    use wave_core::github::GhIssueStatus;
+
+    let fixture = bulk_scope("github-early-stop");
+    let free = GhIssueStatus::new("org/bulk", "open", [], []);
+    let taken = GhIssueStatus::new("org/bulk", "open", [], [closing_pr("org/bulk", 900)]);
+    let store = fixture.store();
+    for number in 1..=126 {
+        let status = if number % 2 == 0 { &taken } else { &free };
+        wave_core::github::cache_status(&store, "org/bulk", number, Some(status), Utc::now())
+            .unwrap();
+    }
+    drop(store);
+    for repo in [
+        "org/project",
+        "org/other-project-with-a-name-longer-than-forty",
+    ] {
+        seed_github(&fixture, repo, 1, &GhIssueStatus::new(repo, "open", [], []));
+    }
+
+    let args = [
+        "issues",
+        "--preset",
+        "unassigned",
+        "--github",
+        "--offline",
+        "--limit",
+        "5",
+    ];
+    let mut machine = args.to_vec();
+    machine.push("--json");
+    let page = envelope(&fixture.run(&machine), 0);
+    assert_eq!(page["data"].as_array().unwrap().len(), 5);
+    let check = &page["meta"]["github_check"];
+    // The first batch of 100 held enough free issues for the page.
+    assert_eq!(check["issues"], 129);
+    assert_eq!(check["verified"], 100);
+    assert_eq!(check["unchecked"], 29);
+    assert_eq!(page["meta"]["partial"], false);
+    assert_eq!(page["page"]["total_exact"], false);
+    assert_eq!(page["page"]["next_page"], 2);
+    let confirmed = page["page"]["total"].as_u64().unwrap();
+    assert!((6..=100).contains(&confirmed), "{confirmed}");
+    let human = fixture.run(&args);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "Page 1 · 5 of {confirmed} issue(s) confirmed so far · next: --page 2\n"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("29 not checked yet (use --all or --group-by repo to check every match)"),
+        "{stdout}"
+    );
+
+    // --all and --group-by check every match and report exact totals.
+    let mut rollup = machine.clone();
+    rollup.truncate(5);
+    rollup.extend(["--json", "--group-by", "repo"]);
+    let rollup = envelope(&fixture.run(&rollup), 0);
+    assert_eq!(rollup["meta"]["github_check"]["verified"], 129);
+    assert_eq!(rollup["meta"]["github_check"]["unchecked"], 0);
+    assert_eq!(rollup["meta"]["github_check"]["removed"], 63);
+    assert_eq!(rollup["meta"]["partial"], false);
+    let bulk = &rollup["data"][0];
+    assert_eq!(
+        (&bulk["repo"], &bulk["issues"]),
+        (&json!("org/bulk"), &json!(63))
+    );
+}
+
+#[test]
+fn explain_states_the_github_requests_without_making_any() {
+    let fixture = github_checked_scope("github-explain");
+    let explain = |extra: &[&str], token: Option<&str>| {
+        let mut args = vec!["issues", "--preset", "unassigned", "--github", "--explain"];
+        args.extend(extra);
+        let mut command = fixture.command();
+        command.args(&args).env_remove("GH_TOKEN");
+        match token {
+            Some(token) => command.env("GITHUB_TOKEN", token),
+            // No token in the environment and no `gh` to ask for one.
+            None => command
+                .env_remove("GITHUB_TOKEN")
+                .env("PATH", &fixture.root),
+        };
+        command.output().unwrap()
+    };
+    // Eight of the nine matching issues have a cached status.
+    let plan = envelope(&explain(&["--json"], Some("fixture-token")), 0);
+    assert_eq!(plan["data"]["all"], true);
+    assert_eq!(plan["data"]["next_run"]["requests"], 0);
+    assert_eq!(
+        plan["data"]["next_run"]["github"],
+        json!({
+            "requests": 1, "bound": "at_most", "issues": 9, "cached": 7,
+            "authenticated": true, "batch_size": 100,
+        })
+    );
+    let human = explain(&[], Some("fixture-token"));
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("\nGitHub check: at most 1 request (9 issues to check, 7 of them cached; 100 issues per request)\n"),
+        "{stdout}"
+    );
+    assert!(
+        !format!("{stdout}{}", String::from_utf8_lossy(&human.stderr)).contains("fixture-token")
+    );
+
+    // A rollup checks every match, so its count is exact; offline it is 0.
+    let rollup = envelope(
+        &explain(&["--json", "--group-by", "repo"], Some("fixture-token")),
+        0,
+    );
+    assert_eq!(rollup["data"]["next_run"]["github"]["bound"], "exact");
+    let offline = envelope(&explain(&["--json", "--offline"], Some("fixture-token")), 0);
+    assert_eq!(offline["data"]["next_run"]["github"]["requests"], 0);
+
+    // Only the run finds the new issues: a page of them at most.
+    let new = envelope(
+        &explain(&["--json", "--new-since-last"], Some("fixture-token")),
+        0,
+    );
+    assert_eq!(
+        new["data"]["next_run"]["github"],
+        json!({
+            "requests": 1, "bound": "at_most", "issues": 20, "cached": 0,
+            "authenticated": true, "batch_size": 100,
+        })
+    );
+
+    // Without a token the REST fallback takes two or more requests an issue.
+    let fallback = envelope(&explain(&["--json", "--group-by", "repo"], None), 0);
+    assert_eq!(
+        fallback["data"]["next_run"]["github"],
+        json!({
+            "requests": 2, "bound": "at_least", "issues": 9, "cached": 7,
+            "authenticated": false, "batch_size": 100,
+        })
+    );
+    // A page that fills early needs fewer, a long timeline more.
+    let paged = envelope(&explain(&["--json"], None), 0);
+    assert_eq!(paged["data"]["next_run"]["github"]["bound"], "about");
+    assert_eq!(paged["data"]["next_run"]["github"]["requests"], 2);
+    // Plans without --github are unchanged.
+    let plain = envelope(
+        &fixture.run(&["issues", "--preset", "unassigned", "--explain", "--json"]),
+        0,
+    );
+    assert!(plain["data"]["next_run"].get("github").is_none());
 }
 
 #[test]

@@ -8,7 +8,7 @@ use args::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
-use render::{Report, View};
+use render::{CheckScope, GitHubCheck, Report, View};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io, process::ExitCode, sync::Arc, time::Duration};
@@ -19,9 +19,9 @@ use wave_core::{
     engine::{
         Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
     },
-    filter::Filter,
+    filter::{Bound, Filter, GitHubCost, NextSync, Plan},
     gateway::{Gateway, HostPolicy},
-    github::{GitHubClient, GitHubResult},
+    github::{issue_reference, GitHubClient, GitHubResult, TakenBy, BATCH_SIZE},
     rollup::{group_by_repo, sort_groups},
     source::HttpWaveSource,
     store::Store,
@@ -296,15 +296,28 @@ impl<'a> App<'a> {
             )));
         }
         let filter = self.filter(args.preset.as_deref(), &args.filter)?;
+        // With a filter that asks for issues nobody has taken, GitHub decides
+        // which rows stay; otherwise --github only annotates them.
+        let verify = args.github && asks_for_availability(&filter);
+        if args.github && args.group_by.is_some() && !verify {
+            return Err(usage(anyhow!(
+                "--group-by with --github counts the issues GitHub shows as available, so it needs a filter for open issues nobody has taken: --no-pr or --unassigned (or a preset such as unassigned), without --has-pr, --assigned, or another --state"
+            )));
+        }
+        // The pages of a verified listing are cut from the issues GitHub
+        // leaves, so it reads the whole matching set like --all does.
+        let paged_verify = verify && !args.all && args.group_by.is_none() && !args.new_since_last;
         // Rollups and --all read the whole matching set; the page applies to
         // the groups, not to the issues.
-        let whole = args.all || args.group_by.is_some();
+        let whole = args.all || args.group_by.is_some() || paged_verify;
+        let limit = args.limit.unwrap_or(IssuesArgs::DEFAULT_LIMIT);
         let options = ListingOptions {
             freshness: self.freshness,
             sort: args.sort(),
-            limit: match args.limit {
-                Some(limit) if !whole => limit,
-                _ => IssuesArgs::DEFAULT_LIMIT,
+            limit: if whole {
+                IssuesArgs::DEFAULT_LIMIT
+            } else {
+                limit
             },
             page: if whole { 1 } else { args.page },
             new_since_last: args.new_since_last,
@@ -312,20 +325,58 @@ impl<'a> App<'a> {
             sync: false,
             all: whole,
         };
+        // A paged verification stops once it has the page and one row more.
+        let needed = paged_verify.then(|| {
+            usize::try_from(u64::from(args.page) * u64::from(limit) + 1).unwrap_or(usize::MAX)
+        });
         if args.explain {
-            return self.explain(program, &filter, options);
+            let github = args.github.then_some(needed.is_some());
+            return self.explain(program, &filter, options, github);
         }
-        let listing = self.engine().list(program, &filter, options)?;
-        let changed = args.new_since_last && !listing.data.is_empty();
-        let mut report = if let Some(GroupByArg::Repo) = args.group_by {
-            let mut groups = group_by_repo(&listing.data);
-            if args.sort.is_some() {
-                sort_groups(&mut groups, &listing.data, args.sort());
+        let mut listing = self.engine().list(program, &filter, options)?;
+        let mut issues = std::mem::take(&mut listing.data);
+        let (mut total, mut total_exact) = (listing.total, listing.total_exact);
+        let mut check = None;
+        if args.github && !issues.is_empty() {
+            let matching = issues.len() as u64;
+            let scope = match (verify, args.new_since_last) {
+                (false, _) => CheckScope::Listed,
+                (true, false) => CheckScope::Matching,
+                (true, true) => CheckScope::New,
+            };
+            let (kept, summary) =
+                self.github_check(issues, scope, needed, &mut listing.warnings)?;
+            issues = kept;
+            listing.partial |= summary.unverified > 0;
+            if verify && args.new_since_last {
+                // Only this page of the new matches was checked.
+                total = total.saturating_sub(matching - issues.len() as u64);
+                total_exact &= summary.unverified == 0 && listing.total == matching;
+            } else if verify {
+                total = issues.len() as u64;
+                total_exact &= summary.unverified == 0 && summary.unchecked == 0;
             }
-            let total = groups.len() as u64;
+            check = Some(summary);
+        }
+        if paged_verify {
+            let offset =
+                usize::try_from(u64::from(args.page - 1) * u64::from(limit)).unwrap_or(usize::MAX);
+            issues = issues
+                .into_iter()
+                .skip(offset)
+                .take(limit as usize)
+                .collect();
+        }
+        let changed = args.new_since_last && !issues.is_empty();
+        let mut report = if let Some(GroupByArg::Repo) = args.group_by {
+            let mut groups = group_by_repo(&issues);
+            if args.sort.is_some() {
+                sort_groups(&mut groups, &issues, args.sort());
+            }
+            let groups_total = groups.len() as u64;
             let limit = args
                 .limit
-                .unwrap_or_else(|| u32::try_from(total).unwrap_or(u32::MAX).max(1));
+                .unwrap_or_else(|| u32::try_from(groups_total).unwrap_or(u32::MAX).max(1));
             let shown: Vec<_> = groups
                 .into_iter()
                 .skip(
@@ -334,28 +385,27 @@ impl<'a> App<'a> {
                 )
                 .take(limit as usize)
                 .collect();
-            let view = View::RepoRollup {
-                issues: listing.total,
-            };
+            let view = View::RepoRollup { issues: total };
             let mut report = Report::new(view, to_json(shown)?, listing.as_of).program(program);
-            report.page = Some(render::Page::new(args.page, limit, total));
+            report.page = Some(render::Page::new(args.page, limit, groups_total));
             report
         } else {
             let (page, limit) = if args.all {
-                (1, u32::try_from(listing.total).unwrap_or(u32::MAX).max(1))
+                (1, u32::try_from(total).unwrap_or(u32::MAX).max(1))
             } else {
-                (args.page, options.limit)
+                (args.page, limit)
             };
-            let mut report = Report::new(View::Issues, Value::Array(listing.data), listing.as_of)
-                .program(program);
-            report.page = Some(render::Page::new(page, limit, listing.total));
+            let mut report =
+                Report::new(View::Issues, Value::Array(issues), listing.as_of).program(program);
+            report.page = Some(render::Page::new(page, limit, total));
             report
         };
         if let Some(page) = &mut report.page {
-            page.total_exact = listing.total_exact;
+            page.total_exact = total_exact;
         }
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
+        report.meta.github_check = check;
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
         let listed = report
             .data
@@ -369,18 +419,122 @@ impl<'a> App<'a> {
             });
         }
         report.changed = changed;
-        if let Some(issues) = report
-            .data
-            .as_array_mut()
-            .filter(|issues| args.github && !issues.is_empty())
-        {
-            let client = self.github()?;
-            for issue in issues {
-                self.enrich(&client, issue, &mut report.meta)?;
-            }
-        }
         report.failed_check = args.new_since_last && report.meta.partial;
         Ok(report)
+    }
+
+    /// Checks `issues` against GitHub in listing order, [`BATCH_SIZE`] at a
+    /// time, and records each status in the issue's `github` field.
+    ///
+    /// [`CheckScope::Listed`] returns every issue, with a null status where
+    /// GitHub gave none. The other scopes leave out the issues GitHub shows
+    /// as taken. [`CheckScope::Matching`] also leaves out those whose status
+    /// could not be read, so every issue it returns is confirmed available,
+    /// and stops early once `needed` issues are kept. [`CheckScope::New`]
+    /// keeps them: a new issue is reported once, so dropping it would lose
+    /// it. The caller reports a result with unverified issues as partial.
+    fn github_check(
+        &self,
+        issues: Vec<Value>,
+        scope: CheckScope,
+        needed: Option<usize>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Vec<Value>, GitHubCheck)> {
+        let client = self.github()?;
+        let filtered = scope != CheckScope::Listed;
+        let keeps_unverified = scope != CheckScope::Matching;
+        let mut check = GitHubCheck {
+            filtered,
+            scope,
+            issues: issues.len() as u64,
+            ..GitHubCheck::default()
+        };
+        let mut kept = Vec::new();
+        let mut budget_exhausted = false;
+        let mut issues = issues.into_iter().peekable();
+        while issues.peek().is_some() {
+            if budget_exhausted || needed.is_some_and(|needed| kept.len() >= needed) {
+                break;
+            }
+            let chunk: Vec<_> = issues.by_ref().take(BATCH_SIZE).collect();
+            let references: Vec<_> = chunk.iter().map(issue_reference).collect();
+            let results = match client.statuses(&self.store, &references, self.freshness, self.now)
+            {
+                Ok(batch) => {
+                    budget_exhausted = batch.budget_exhausted;
+                    batch.results
+                }
+                Err(error) => chunk.iter().map(|_| failed_enrichment(&error)).collect(),
+            };
+            for (mut issue, result) in chunk.into_iter().zip(results) {
+                let verified = result.verified();
+                let taken = result
+                    .status
+                    .as_ref()
+                    .filter(|_| verified)
+                    .and_then(|status| status.taken_by);
+                attach(&mut issue, &result)?;
+                warnings.extend(result.warnings);
+                if !verified {
+                    check.unverified += 1;
+                } else {
+                    check.verified += 1;
+                    if let Some(reason) = taken {
+                        check.taken += 1;
+                        match reason {
+                            TakenBy::Closed => check.taken_by.closed += 1,
+                            TakenBy::Assignee => check.taken_by.assignee += 1,
+                            TakenBy::ClosingPr => check.taken_by.closing_pr += 1,
+                            TakenBy::ReferencingPr => check.taken_by.referencing_pr += 1,
+                        }
+                    }
+                }
+                let dropped = filtered && (taken.is_some() || !(verified || keeps_unverified));
+                if !dropped {
+                    kept.push(issue);
+                }
+            }
+        }
+        if budget_exhausted {
+            // The issues the budget did not reach have no status either.
+            for mut issue in issues.by_ref() {
+                check.unverified += 1;
+                if keeps_unverified {
+                    attach(&mut issue, &GitHubResult::default())?;
+                    kept.push(issue);
+                }
+            }
+        }
+        // Whatever is left was not needed to fill the page.
+        check.unchecked = issues.len() as u64;
+        check.removed = if filtered { check.taken } else { 0 };
+        if filtered && check.unverified > 0 {
+            let (of, outcome, budget) = if keeps_unverified {
+                (
+                    "new",
+                    "are still listed",
+                    ": the request budget ran out, so raise --max-requests or check them with `dwave issue show ID --github`",
+                )
+            } else {
+                (
+                    "matching",
+                    "are not listed",
+                    ": the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests",
+                )
+            };
+            warnings.push(format!(
+                "GitHub verified {} of {} {of} issues; the {} it could not check {outcome}{}",
+                check.verified,
+                check.issues - check.unchecked,
+                check.unverified,
+                if budget_exhausted {
+                    budget
+                } else {
+                    ", see the other warnings"
+                }
+            ));
+        }
+        Ok((kept, check))
     }
 
     fn sync(&mut self, program: &str, args: &SyncArgs) -> Result<Report> {
@@ -393,7 +547,7 @@ impl<'a> App<'a> {
             ..ListingOptions::default()
         };
         if args.explain {
-            return self.explain(program, &filter, options);
+            return self.explain(program, &filter, options, None);
         }
         let listing = self.engine().list(program, &filter, options)?;
         let mut report = Report::new(
@@ -424,16 +578,115 @@ impl<'a> App<'a> {
         Ok(filter)
     }
 
+    /// `github` is set for a `--github` run: `Some(true)` when its check may
+    /// stop early, once the requested page is full.
     fn explain(
         &mut self,
         program: &str,
         filter: &Filter,
         options: ListingOptions,
+        github: Option<bool>,
     ) -> Result<Report> {
-        let (plan, warnings) = self.engine().explain_measured(program, filter, options)?;
+        let (mut plan, warnings) = self.engine().explain_measured(program, filter, options)?;
+        if let Some(stops_early) = github {
+            let cost = self.github_cost(program, filter, options, &plan, stops_early)?;
+            if let Some(run) = &mut plan.next_run {
+                run.github = Some(cost);
+            }
+        }
         let mut report = Report::new(View::Plan, to_json(plan)?, Some(self.now)).program(program);
         report.meta.warnings = warnings;
         Ok(report)
+    }
+
+    /// What the GitHub check of the explained run would cost, judged from
+    /// the cached matching issues and cached statuses alone: no request is
+    /// made to Wave or to GitHub.
+    fn github_cost(
+        &mut self,
+        program: &str,
+        filter: &Filter,
+        options: ListingOptions,
+        plan: &Plan,
+        stops_early: bool,
+    ) -> Result<GitHubCost> {
+        let cached = ListingOptions {
+            freshness: Freshness::Offline,
+            new_since_last: false,
+            full: false,
+            ..options
+        };
+        // An uncached scope has no rows to count yet.
+        let rows = self
+            .engine()
+            .list(program, filter, cached)
+            .ok()
+            .filter(|listing| listing.as_of.is_some())
+            .map(|listing| listing.data);
+        let client = self.github()?;
+        let references: Vec<_> = rows.iter().flatten().map(issue_reference).collect();
+        // The run checks the listing a batch at a time, and a batch with
+        // any status to fetch is one request.
+        let mut pending = client.pending(&self.store, &[], self.freshness, self.now)?;
+        let mut requests = 0;
+        for batch in references.chunks(BATCH_SIZE) {
+            let batch = client.pending(&self.store, batch, self.freshness, self.now)?;
+            requests += batch.requests();
+            pending.fetch += batch.fetch;
+            pending.cached += batch.cached;
+        }
+        let mut cost = GitHubCost {
+            requests: Some(requests),
+            bound: Bound::Exact,
+            issues: Some(references.len() as u64),
+            cached: pending.cached,
+            authenticated: pending.authenticated,
+            batch_size: BATCH_SIZE as u64,
+        };
+        if rows.is_none() || options.new_since_last {
+            // Every issue of the scope at most, and local filters only
+            // narrow it; or a page of new issues, which only the run finds.
+            let issues = if options.all {
+                plan.estimated_issues
+            } else {
+                Some(u64::from(options.limit))
+            };
+            let fetch = if self.freshness == Freshness::Offline {
+                Some(0)
+            } else {
+                issues
+            };
+            cost.issues = issues;
+            cost.cached = 0;
+            cost.requests = fetch.map(|fetch| {
+                wave_core::github::Pending {
+                    fetch,
+                    cached: 0,
+                    authenticated: pending.authenticated,
+                }
+                .requests()
+            });
+            cost.bound = if cost.requests.is_none() {
+                Bound::Unknown
+            } else {
+                Bound::AtMost
+            };
+        } else if plan.next_sync != Some(NextSync::Cached) {
+            // The sync before the check can add or drop matching issues.
+            cost.bound = Bound::About;
+        } else if stops_early {
+            cost.bound = Bound::AtMost;
+        }
+        if !pending.authenticated && cost.requests.is_some_and(|requests| requests > 0) {
+            // A long timeline takes more than its two requests, so only an
+            // exact count of issues gives a floor.
+            cost.bound = if cost.bound == Bound::Exact {
+                Bound::AtLeast
+            } else {
+                Bound::About
+            };
+        }
+        Ok(cost)
     }
 
     fn issue(&mut self, program: &str, reference: &str, github: bool) -> Result<Report> {
@@ -442,32 +695,14 @@ impl<'a> App<'a> {
         let mut report = report_for(View::Issue, refresh)?.program(program);
         if github {
             let client = self.github()?;
-            self.enrich(&client, &mut report.data, &mut report.meta)?;
+            let result = client
+                .enrich_issue(&self.store, &report.data, self.freshness, self.now)
+                .unwrap_or_else(|error| failed_enrichment(&error));
+            attach(&mut report.data, &result)?;
+            report.meta.partial |= result.partial;
+            report.meta.warnings.extend(result.warnings);
         }
         Ok(report)
-    }
-
-    fn enrich(
-        &self,
-        client: &GitHubClient,
-        issue: &mut Value,
-        meta: &mut render::Meta,
-    ) -> Result<()> {
-        let enrichment = match client.enrich_issue(&self.store, issue, self.freshness, self.now) {
-            Ok(enrichment) => enrichment,
-            Err(error) => GitHubResult {
-                partial: true,
-                warnings: vec![format!("GitHub enrichment failed: {error:#}")],
-                ..GitHubResult::default()
-            },
-        };
-        if let Some(fields) = issue.as_object_mut() {
-            fields.insert("github".into(), to_json(enrichment.status)?);
-            fields.insert("github_as_of".into(), to_json(enrichment.as_of)?);
-        }
-        meta.partial |= enrichment.partial;
-        meta.warnings.extend(enrichment.warnings);
-        Ok(())
     }
 
     fn watch(&mut self, program: &str, command: &WatchCommand) -> Result<Report> {
@@ -583,6 +818,35 @@ impl<'a> App<'a> {
     }
 }
 
+/// Whether a filter asks for open issues nobody has taken: no PR, no
+/// assignee, or both, and neither of the opposites.
+fn asks_for_availability(filter: &Filter) -> bool {
+    filter
+        .state
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("open"))
+        && filter.has_pr != Some(true)
+        && filter.assigned != Some(true)
+        && (filter.has_pr == Some(false) || filter.assigned == Some(false))
+}
+
+/// Records a GitHub check in the issue's `github` and `github_as_of` fields.
+fn attach(issue: &mut Value, result: &GitHubResult) -> Result<()> {
+    if let Some(fields) = issue.as_object_mut() {
+        fields.insert("github".into(), to_json(&result.status)?);
+        fields.insert("github_as_of".into(), to_json(result.as_of)?);
+    }
+    Ok(())
+}
+
+fn failed_enrichment(error: &anyhow::Error) -> GitHubResult {
+    GitHubResult {
+        partial: true,
+        warnings: vec![format!("GitHub enrichment failed: {error:#}")],
+        ..GitHubResult::default()
+    }
+}
+
 fn issue_id(value: &Value) -> Result<&str> {
     value
         .get("id")
@@ -644,6 +908,110 @@ fn to_json(value: impl Serialize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wave_core::github::{cache_status, GhIssueStatus, GhPr};
+
+    /// Runs the check over 130 issues with a spent request budget. Only
+    /// o/r#1 (free), #2 (taken) and #120 (free) have a cached status.
+    fn check_without_budget(scope: CheckScope) -> (Vec<Value>, GitHubCheck, Vec<String>) {
+        let config = Config::default();
+        let now = Utc::now();
+        // No request can be made: every attempt is over the budget.
+        let app = App::new(
+            &config,
+            Store::memory().unwrap(),
+            Some(0),
+            Freshness::Default,
+            now,
+        )
+        .unwrap();
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        let pull = GhPr::new("https://github.com/o/r/pull/9", "open", false, Some(true));
+        let taken = GhIssueStatus::new("o/r", "open", [], [pull]);
+        for (number, status) in [(1, &free), (2, &taken), (120, &free)] {
+            cache_status(&app.store, "o/r", number, Some(status), now).unwrap();
+        }
+        let issues = (1..=130)
+            .map(|number| {
+                json!({
+                    "id": format!("issue-{number}"), "gitHubIssueNumber": number,
+                    "repo": { "gitHubRepoFullName": "o/r" },
+                })
+            })
+            .collect();
+        let mut warnings = Vec::new();
+        let (kept, check) = app
+            .github_check(issues, scope, None, &mut warnings)
+            .unwrap();
+        assert_eq!(app.gateway.metrics().requests, 0);
+        warnings.dedup();
+        (kept, check, warnings)
+    }
+
+    const BUDGET: &str = "request budget reached before GitHub checked every issue; rerun to continue (checked issues stay cached), or raise --max-requests";
+
+    #[test]
+    fn a_spent_budget_leaves_unchecked_issues_out_of_a_verified_listing() {
+        let (kept, check, warnings) = check_without_budget(CheckScope::Matching);
+        // Only the issue GitHub confirmed as free is listed; #120 sits past
+        // the batch that ran out of budget, so nobody looked at it.
+        let ids: Vec<_> = kept.iter().map(|issue| &issue["id"]).collect();
+        assert_eq!(ids, ["issue-1"]);
+        assert_eq!(kept[0]["github"]["available"], true);
+        assert_eq!(
+            serde_json::to_value(&check).unwrap(),
+            json!({
+                "filtered": true, "scope": "matching", "issues": 130, "verified": 2, "taken": 1,
+                "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 1, "referencing_pr": 0 },
+                "removed": 1, "unverified": 128, "unchecked": 0,
+            })
+        );
+        assert_eq!(
+            warnings,
+            [
+                BUDGET,
+                "GitHub verified 2 of 130 matching issues; the 128 it could not check are not listed: the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_spent_budget_keeps_new_and_annotated_issues_without_a_verdict() {
+        let (kept, check, warnings) = check_without_budget(CheckScope::New);
+        // A new issue is reported once, so only the taken one is dropped.
+        assert_eq!(kept.len(), 129);
+        assert!(kept.iter().all(|issue| issue["id"] != "issue-2"));
+        assert_eq!(kept[0]["github"]["available"], true);
+        assert!(kept[1..]
+            .iter()
+            .all(|issue| issue["github"].is_null() && issue["github_as_of"].is_null()));
+        assert_eq!(
+            (
+                check.verified,
+                check.removed,
+                check.unverified,
+                check.unchecked
+            ),
+            (2, 1, 128, 0)
+        );
+        assert_eq!(
+            warnings,
+            [
+                BUDGET,
+                "GitHub verified 2 of 130 new issues; the 128 it could not check are still listed: the request budget ran out, so raise --max-requests or check them with `dwave issue show ID --github`",
+            ]
+        );
+
+        let (kept, check, warnings) = check_without_budget(CheckScope::Listed);
+        assert_eq!(kept.len(), 130);
+        assert_eq!(kept[1]["github"]["taken_by"], "closing_pr");
+        assert!(kept[2..].iter().all(|issue| issue["github"].is_null()));
+        assert_eq!(
+            (check.filtered, check.verified, check.taken, check.removed),
+            (false, 2, 1, 0)
+        );
+        assert_eq!((check.unverified, check.unchecked), (128, 0));
+        assert_eq!(warnings, [BUDGET]);
+    }
 
     #[test]
     fn broken_pipes_are_recognized_inside_json_errors() {

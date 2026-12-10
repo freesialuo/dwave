@@ -10,6 +10,7 @@ use wave_core::{
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
+    github::{GhIssueStatus, GhPr},
     repos::AVAILABLE_FIELD,
 };
 
@@ -41,8 +42,59 @@ pub struct Meta {
     pub as_of: Option<DateTime<Utc>>,
     pub partial: bool,
     pub warnings: Vec<String>,
+    /// What `issues --github` found, when it checked anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_check: Option<GitHubCheck>,
     #[serde(flatten)]
     pub metrics: Metrics,
+}
+
+/// The outcome of checking a listing's issues against GitHub.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GitHubCheck {
+    /// GitHub decided the result (the filter asked for available issues):
+    /// issues it shows as taken are left out.
+    pub filtered: bool,
+    /// Which issues were handed to the check.
+    pub scope: CheckScope,
+    /// How many issues that is.
+    pub issues: u64,
+    /// Issues whose GitHub status is known.
+    pub verified: u64,
+    /// Verified issues GitHub shows as taken.
+    pub taken: u64,
+    pub taken_by: TakenCounts,
+    /// Taken issues left out of the result; 0 unless `filtered`.
+    pub removed: u64,
+    /// Issues whose GitHub status could not be read, or that the request
+    /// budget did not reach. Left out in the `matching` scope, so that every
+    /// issue it lists is confirmed available; listed in the others.
+    pub unverified: u64,
+    /// Matching issues that were not checked because the requested page was
+    /// already full; they belong to later pages.
+    pub unchecked: u64,
+}
+
+/// The issues a GitHub check looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckScope {
+    /// The rows of the listing, which the check only annotates.
+    #[default]
+    Listed,
+    /// Every issue matching the filter in Wave.
+    Matching,
+    /// The issues `--new-since-last` found.
+    New,
+}
+
+/// Taken issues by reason; an issue counts once, under the first that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TakenCounts {
+    pub closed: u64,
+    pub assignee: u64,
+    pub closing_pr: u64,
+    pub referencing_pr: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -259,6 +311,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             if let Some(next) = plan["next_sync"].as_str() {
                 writeln!(out, "Next run: {}", next_run(next, plan))?;
             }
+            if let Some(line) = github_cost(plan) {
+                writeln!(out, "GitHub check: {line}")?;
+            }
             if let Some(budget) = plan["max_requests"].as_u64() {
                 writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
             }
@@ -323,7 +378,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     page.next_hint()
                 )?;
             }
-            Ok(())
+            github_footer(out, report)
         }
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
@@ -377,7 +432,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 None => {}
             }
-            Ok(())
+            github_footer(out, report)
         }
         View::Issue => {
             heading(out, color, &cell(&data["title"]))?;
@@ -405,8 +460,10 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     clean(repo)
                 )?;
             }
-            if data.get("github").is_some() {
-                writeln!(out, "GitHub status: {}", cell(&data["github"]))?;
+            if let Some(github) = data.get("github") {
+                for line in github_lines(github, repo_name(data)) {
+                    writeln!(out, "{line}")?;
+                }
                 writeln!(out, "GitHub as of: {}", cell(&data["github_as_of"]))?;
             }
             Ok(())
@@ -518,7 +575,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     "{}  {}  {}",
                     cell(&row["taken_at"]),
                     cell(&row["issue_id"]),
-                    cell(&row["snapshot"])
+                    snapshot_cell(&row["snapshot"])
                 )?;
                 if let Some(changes) = row["changes"].as_array() {
                     for row in changes {
@@ -551,7 +608,12 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
         cell(&row["type"]).replace('_', " ")
     )?;
     if row.get("from").is_some() || row.get("to").is_some() {
-        write!(out, "  {} → {}", cell(&row["from"]), cell(&row["to"]))?;
+        let side: fn(&Value) -> String = if row["type"] == "github_changed" {
+            github_summary
+        } else {
+            cell
+        };
+        write!(out, "  {} → {}", side(&row["from"]), side(&row["to"]))?;
     }
     for key in ["who", "url"] {
         if let Some(value) = row.get(key) {
@@ -913,17 +975,225 @@ fn issue_ref(issue: &Value) -> String {
     }
 }
 
+/// The verdict on an issue row: `[GitHub: available]`, `[GitHub: taken:
+/// open PR #12]`, or `[GitHub unavailable]` when the check failed.
 fn github_label(issue: &Value) -> String {
-    match issue.get("github") {
-        Some(Value::Null) => " [GitHub unavailable]".into(),
-        Some(status) => format!(
+    let Some(github) = issue.get("github") else {
+        return String::new();
+    };
+    let status = github_status(github);
+    match status
+        .as_ref()
+        .and_then(|status| status.verdict(repo_name(issue)))
+    {
+        Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        None if github.is_null() => " [GitHub unavailable]".into(),
+        // A record without a verdict, as stored before 0.3.2.
+        None => format!(
             " [GitHub: {}, {} assignee(s), {} PR(s)]",
-            cell(&status["state"]),
-            status["assignees"].as_array().map_or(0, Vec::len),
-            status["linked_prs"].as_array().map_or(0, Vec::len),
+            cell(&github["state"]),
+            github["assignees"].as_array().map_or(0, Vec::len),
+            github["linked_prs"].as_array().map_or(0, Vec::len),
         ),
-        None => String::new(),
     }
+}
+
+/// A `github` value as the status it stores, if it is one.
+fn github_status(value: &Value) -> Option<GhIssueStatus> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// One linked pull request: `#12 open draft, closes this issue`. Pull
+/// requests of `repo` are named by number alone.
+fn pull_request(pr: &GhPr, repo: Option<&str>) -> String {
+    let draft = if pr.draft { " draft" } else { "" };
+    let role = match (pr.closes, pr.claims) {
+        (Some(true), _) => ", closes this issue",
+        (_, true) => ", mentions this issue",
+        _ => "",
+    };
+    clean(&format!("{} {}{draft}{role}", pr.label(repo), pr.state))
+}
+
+/// `issue show --github`: the verdict first, then the facts behind it.
+fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
+    let Some(status) = github_status(github) else {
+        return vec![if github.is_null() {
+            "GitHub: unavailable (see warnings)".into()
+        } else {
+            format!("GitHub: {}", github_summary(github))
+        }];
+    };
+    let mut lines = Vec::new();
+    if let Some(verdict) = status.verdict(repo) {
+        lines.push(format!("GitHub: {}", clean(&verdict)));
+    }
+    lines.push(format!("GitHub state: {}", clean(&status.state)));
+    lines.push(format!(
+        "GitHub assignees: {}",
+        if status.assignees.is_empty() {
+            "none".into()
+        } else {
+            clean(&status.assignees.join(", "))
+        }
+    ));
+    match &status.prs {
+        Some(prs) if !prs.is_empty() => {
+            for pr in prs {
+                lines.push(format!(
+                    "GitHub PR: {}  {}",
+                    pull_request(pr, repo),
+                    clean(&pr.url)
+                ));
+            }
+        }
+        None if !status.linked_prs.is_empty() => {
+            for url in &status.linked_prs {
+                lines.push(format!("GitHub PR: {}", clean(url)));
+            }
+        }
+        _ => lines.push("GitHub PRs: none".into()),
+    }
+    lines
+}
+
+/// A GitHub status on one line, for change and history rows:
+/// `open; no assignee; PR o/r#12 open, closes this issue; taken: open PR o/r#12`.
+fn github_summary(github: &Value) -> String {
+    let Some(status) = github_status(github) else {
+        return if github.is_null() {
+            "-".into()
+        } else {
+            cell(github)
+        };
+    };
+    let mut parts = vec![
+        status.state.clone(),
+        if status.assignees.is_empty() {
+            "no assignee".into()
+        } else {
+            format!("assigned to {}", status.assignees.join(", "))
+        },
+    ];
+    let prs: Vec<_> = match &status.prs {
+        Some(prs) => prs.iter().map(|pr| pull_request(pr, None)).collect(),
+        None => status.linked_prs.clone(),
+    };
+    parts.push(if prs.is_empty() {
+        "no PR".into()
+    } else {
+        format!("PR {}", prs.join(", PR "))
+    });
+    parts.extend(status.verdict(None));
+    clean(&parts.join("; "))
+}
+
+/// A watch snapshot with its GitHub status in words instead of nested JSON.
+fn snapshot_cell(snapshot: &Value) -> String {
+    let mut snapshot = snapshot.clone();
+    if let Some(github) = snapshot
+        .get_mut("github")
+        .filter(|github| !github.is_null())
+    {
+        *github = Value::String(github_summary(github));
+    }
+    cell(&snapshot)
+}
+
+/// What the GitHub check did to an issue listing or rollup.
+fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    let Some(check) = &report.meta.github_check else {
+        return Ok(());
+    };
+    let scope = match check.scope {
+        CheckScope::Listed => "listed",
+        CheckScope::Matching => "matching",
+        CheckScope::New => "new",
+    };
+    let mut parts = vec![format!(
+        "{} of {} {scope} issue(s) checked",
+        check.verified, check.issues
+    )];
+    if check.taken > 0 {
+        let reasons: Vec<_> = [
+            (check.taken_by.closing_pr, "open PR"),
+            (check.taken_by.referencing_pr, "PR mention"),
+            (check.taken_by.assignee, "assigned"),
+            (check.taken_by.closed, "closed"),
+        ]
+        .into_iter()
+        .filter(|(issues, _)| *issues > 0)
+        .map(|(issues, reason)| format!("{issues} {reason}"))
+        .collect();
+        parts.push(format!(
+            "{} taken{} ({})",
+            check.taken,
+            if check.filtered { " and left out" } else { "" },
+            reasons.join(", ")
+        ));
+    } else {
+        parts.push("none taken".into());
+    }
+    if check.unverified > 0 {
+        parts.push(format!(
+            "{} could not be checked{}",
+            check.unverified,
+            if check.scope == CheckScope::Matching {
+                " and left out"
+            } else {
+                ""
+            }
+        ));
+    }
+    if check.unchecked > 0 {
+        parts.push(format!(
+            "{} not checked yet (use --all or --group-by repo to check every match)",
+            check.unchecked
+        ));
+    }
+    writeln!(out, "GitHub: {}", parts.join(" · "))
+}
+
+/// The GitHub requests a `--github` run adds to the Wave ones.
+fn github_cost(plan: &Value) -> Option<String> {
+    let cost = plan["next_run"].get("github")?;
+    let batch = cost["batch_size"].as_u64().unwrap_or(100);
+    let amount = match (cost["requests"].as_u64(), cost["bound"].as_str()) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), Some("at_least")) => format!("{requests} or more requests"),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let mut notes = Vec::new();
+    match cost["issues"].as_u64() {
+        Some(issues) => notes.push(format!(
+            "{} to check, {} of them cached",
+            count(issues, "issue"),
+            cost["cached"].as_u64().unwrap_or(0)
+        )),
+        None => notes.push("the matching issues are not cached yet".into()),
+    }
+    notes.push(if cost["authenticated"].as_bool() == Some(true) {
+        format!("{batch} issues per request")
+    } else {
+        format!("no GitHub token: 2 or more requests per issue instead of 1 per {batch} issues")
+    });
+    let wave = plan["next_run"]["requests"].as_u64();
+    let budget = match (
+        cost["requests"].as_u64(),
+        wave,
+        plan["max_requests"].as_u64(),
+    ) {
+        (Some(github), Some(wave), Some(budget)) if github > 0 && github + wave > budget => {
+            format!(
+                "; with the Wave requests that is more than the request budget: rerun to continue, or use --max-requests {}",
+                (github + wave).next_multiple_of(10)
+            )
+        }
+        _ => String::new(),
+    };
+    Some(format!("{amount} ({}){budget}", notes.join("; ")))
 }
 
 pub fn clean(value: &str) -> String {
@@ -1135,6 +1405,346 @@ mod tests {
             );
             assert_eq!(line.find(title), lines[0].find("TITLE"));
         }
+    }
+
+    fn rendered(report: &Report) -> String {
+        let mut out = Vec::new();
+        human(&mut out, report, false).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn pull(number: u64, state: &str, draft: bool, closes: Option<bool>) -> GhPr {
+        let url = format!("https://github.com/org/project/pull/{number}");
+        GhPr::new(url, state, draft, closes)
+    }
+
+    fn github(state: &str, assignees: &[&str], prs: Vec<GhPr>) -> Value {
+        let assignees = assignees.iter().map(|login| (*login).to_owned());
+        serde_json::to_value(GhIssueStatus::new("org/project", state, assignees, prs)).unwrap()
+    }
+
+    fn github_part(output: &str) -> Vec<&str> {
+        output
+            .lines()
+            .filter(|line| line.starts_with("GitHub") && !line.starts_with("GitHub issue:"))
+            .collect()
+    }
+
+    #[test]
+    fn issue_show_prints_the_github_status_as_lines_with_a_verdict() {
+        let issue = |github: Value| {
+            Report::new(
+                View::Issue,
+                json!({
+                    "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db", "title": "Fix it",
+                    "repo": { "gitHubRepoFullName": "Org/Project" }, "gitHubIssueNumber": 7,
+                    "github": github, "github_as_of": "2026-12-10T08:00:00Z",
+                }),
+                None,
+            )
+        };
+        let mut elsewhere = pull(3, "merged", false, Some(false));
+        elsewhere.url = "https://github.com/else/where/pull/3".into();
+        let taken = rendered(&issue(github(
+            "open",
+            &[],
+            vec![
+                pull(12, "open", true, Some(true)),
+                pull(9, "closed", false, Some(true)),
+                pull(14, "open", false, Some(false)),
+                elsewhere,
+            ],
+        )));
+        assert_eq!(
+            github_part(&taken),
+            [
+                "GitHub: taken: open draft PR #12",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PR: else/where#3 merged  https://github.com/else/where/pull/3",
+                "GitHub PR: #12 open draft, closes this issue  https://github.com/org/project/pull/12",
+                "GitHub PR: #14 open, mentions this issue  https://github.com/org/project/pull/14",
+                "GitHub PR: #9 closed, closes this issue  https://github.com/org/project/pull/9",
+                "GitHub as of: 2026-12-10T08:00:00Z",
+            ]
+        );
+        assert!(
+            !taken.contains('{') && !taken.contains("linked_prs"),
+            "{taken}"
+        );
+
+        // Names come from GitHub: control characters never reach the terminal.
+        let assigned = rendered(&issue(github("open", &["al\u{1b}[31m", "bo"], vec![])));
+        assert_eq!(
+            github_part(&assigned),
+            [
+                "GitHub: taken: assigned to al [31m, bo",
+                "GitHub state: open",
+                "GitHub assignees: al [31m, bo",
+                "GitHub PRs: none",
+                "GitHub as of: 2026-12-10T08:00:00Z",
+            ]
+        );
+        let free = rendered(&issue(github(
+            "open",
+            &[],
+            vec![pull(9, "merged", false, Some(true))],
+        )));
+        assert_eq!(github_part(&free)[0], "GitHub: available on GitHub");
+        let closed = rendered(&issue(github("closed", &[], vec![])));
+        assert_eq!(github_part(&closed)[0], "GitHub: taken: closed on GitHub");
+
+        let mut failed = issue(Value::Null);
+        failed.data["github_as_of"] = Value::Null;
+        assert_eq!(
+            github_part(&rendered(&failed)),
+            ["GitHub: unavailable (see warnings)", "GitHub as of: -"]
+        );
+        // A record from before 0.3.2 has no verdict to print.
+        let old = rendered(&issue(json!({
+            "state": "open", "assignees": ["al"],
+            "linked_prs": ["https://github.com/org/project/pull/9"],
+        })));
+        assert_eq!(
+            github_part(&old)[..3],
+            [
+                "GitHub state: open",
+                "GitHub assignees: al",
+                "GitHub PR: https://github.com/org/project/pull/9",
+            ]
+        );
+        // Without --github nothing is printed about it.
+        let mut plain = issue(Value::Null);
+        plain.data.as_object_mut().unwrap().remove("github");
+        assert!(github_part(&rendered(&plain)).is_empty());
+    }
+
+    #[test]
+    fn issue_table_shows_the_github_verdict_and_the_check_summary() {
+        let row = |github: Option<Value>| {
+            let mut row = json!({
+                "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db", "title": "Row",
+                "repo": { "gitHubRepoFullName": "org/project" }, "gitHubIssueNumber": 7,
+            });
+            if let Some(github) = github {
+                row["github"] = github;
+            }
+            row
+        };
+        let label = |github: Option<Value>| github_label(&row(github));
+        assert_eq!(label(None), "");
+        assert_eq!(label(Some(Value::Null)), " [GitHub unavailable]");
+        assert_eq!(
+            label(Some(github("open", &[], vec![]))),
+            " [GitHub: available]"
+        );
+        assert_eq!(
+            label(Some(github(
+                "open",
+                &[],
+                vec![pull(12, "open", false, Some(true))]
+            ))),
+            " [GitHub: taken: open PR #12]"
+        );
+        assert_eq!(
+            label(Some(github(
+                "open",
+                &[],
+                vec![pull(12, "open", false, None)]
+            ))),
+            " [GitHub: taken: open PR #12 mentions this issue]"
+        );
+        assert_eq!(
+            label(Some(github("open", &["al"], vec![]))),
+            " [GitHub: taken: assigned to al]"
+        );
+        assert_eq!(
+            label(Some(github("closed", &[], vec![]))),
+            " [GitHub: taken: closed]"
+        );
+        assert_eq!(
+            label(Some(
+                json!({"state": "open", "assignees": [], "linked_prs": ["u"]})
+            )),
+            " [GitHub: open, 0 assignee(s), 1 PR(s)]"
+        );
+
+        let mut report = Report::new(
+            View::Issues,
+            json!([row(Some(github("open", &[], vec![])))]),
+            None,
+        );
+        report.page = Some(Page::new(1, 20, 1));
+        report.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::Matching,
+            issues: 9,
+            verified: 7,
+            taken: 6,
+            taken_by: TakenCounts {
+                closed: 1,
+                assignee: 2,
+                closing_pr: 2,
+                referencing_pr: 1,
+            },
+            removed: 6,
+            unverified: 1,
+            unchecked: 1,
+        });
+        let output = rendered(&report);
+        let lines: Vec<_> = output.lines().collect();
+        assert!(lines[1].ends_with(" Row [GitHub: available]"), "{output}");
+        assert_eq!(lines[2], "Page 1 of 1 · 1 of 1 issue(s)");
+        assert_eq!(
+            lines[3],
+            "GitHub: 7 of 9 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
+        );
+
+        // Annotating keeps every row, and a rollup carries the same summary.
+        let mut rollup = Report::new(
+            View::RepoRollup { issues: 3 },
+            json!([{ "repo": "org/project", "issues": 3, "points": 300, "weighted_points": 300 }]),
+            None,
+        );
+        rollup.page = Some(Page::new(1, 1, 1));
+        rollup.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::Matching,
+            issues: 3,
+            verified: 3,
+            ..GitHubCheck::default()
+        });
+        assert!(rendered(&rollup)
+            .ends_with("\nGitHub: 3 of 3 matching issue(s) checked · none taken\n"));
+        let annotated = GitHubCheck {
+            issues: 2,
+            verified: 1,
+            taken: 1,
+            taken_by: TakenCounts {
+                closed: 1,
+                ..TakenCounts::default()
+            },
+            unverified: 1,
+            ..GitHubCheck::default()
+        };
+        report.meta.github_check = Some(annotated.clone());
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 1 of 2 listed issue(s) checked · 1 taken (1 closed) · 1 could not be checked\n"
+        ));
+        // New issues GitHub could not check stay listed.
+        report.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::New,
+            removed: 1,
+            ..annotated
+        });
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 1 of 2 new issue(s) checked · 1 taken and left out (1 closed) · 1 could not be checked\n"
+        ));
+    }
+
+    #[test]
+    fn watch_changes_and_history_describe_github_in_words() {
+        let id = "7c4bb135-e268-4f05-8c7b-a295195ae2db";
+        let before = github("open", &[], vec![]);
+        let after = github("open", &["al"], vec![pull(12, "open", false, Some(true))]);
+        let change = json!({
+            "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+            "type": "github_changed", "from": before, "to": after,
+        });
+        let words = "open; no assignee; no PR; available on GitHub → open; assigned to al; PR org/project#12 open, closes this issue; taken: assigned to al";
+        let changes = rendered(&Report::new(View::Changes, json!([change]), None));
+        assert_eq!(
+            changes,
+            format!("2026-12-10T08:00:00Z  {id}  github changed  {words}\n")
+        );
+        // Other changes keep their plain cells.
+        let applications = json!({
+            "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+            "type": "applications_changed", "from": 0, "to": 2,
+        });
+        assert!(
+            rendered(&Report::new(View::Changes, json!([applications]), None))
+                .ends_with("applications changed  0 → 2\n")
+        );
+
+        let history = rendered(&Report::new(
+            View::History,
+            json!([{
+                "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+                "snapshot": { "present": true, "state": "open", "github": after, "github_as_of": "2026-12-10T08:00:00Z" },
+                "changes": [change],
+            }]),
+            None,
+        ));
+        let lines: Vec<_> = history.lines().collect();
+        assert_eq!(lines.len(), 2, "{history}");
+        assert!(
+            lines[0].contains(r#""github":"open; assigned to al; PR org/project#12 open, closes this issue; taken: assigned to al""#),
+            "{history}"
+        );
+        assert!(lines[0].contains(r#""present":true"#), "{history}");
+        assert!(lines[1].ends_with(words), "{history}");
+        for raw in ["linked_prs", "taken_by", "\"prs\""] {
+            assert!(
+                !history.contains(raw) && !changes.contains(raw),
+                "{raw}: {history}"
+            );
+        }
+        // Snapshots without a GitHub check, and old records, still print.
+        assert_eq!(
+            snapshot_cell(&json!({"present": true, "github": null})),
+            r#"{"github":null,"present":true}"#
+        );
+        assert_eq!(
+            github_summary(&json!({"state": "open", "assignees": [], "linked_prs": ["u"]})),
+            "open; no assignee; PR u"
+        );
+        assert_eq!(github_summary(&Value::Null), "-");
+    }
+
+    #[test]
+    fn plan_states_the_github_requests_next_to_the_wave_ones() {
+        let plan = |github: Value, wave: u64| {
+            json!({
+                "max_requests": 50,
+                "next_run": { "requests": wave, "bound": "exact", "github": github },
+            })
+        };
+        let cost =
+            |requests: Value, bound: &str, issues: Value, cached: u64, authenticated: bool| {
+                json!({
+                    "requests": requests, "bound": bound, "issues": issues, "cached": cached,
+                    "authenticated": authenticated, "batch_size": 100,
+                })
+            };
+        assert_eq!(github_cost(&json!({ "next_run": { "requests": 1 } })), None);
+        assert_eq!(
+            github_cost(&plan(cost(json!(1), "at_most", json!(39), 0, true), 1)).as_deref(),
+            Some(
+                "at most 1 request (39 issues to check, 0 of them cached; 100 issues per request)"
+            )
+        );
+        assert_eq!(
+            github_cost(&plan(cost(json!(0), "exact", json!(39), 39, true), 0)).as_deref(),
+            Some("0 requests (39 issues to check, 39 of them cached; 100 issues per request)")
+        );
+        assert_eq!(
+            github_cost(&plan(cost(json!(78), "at_least", json!(39), 0, false), 1)).as_deref(),
+            Some("78 or more requests (39 issues to check, 0 of them cached; no GitHub token: 2 or more requests per issue instead of 1 per 100 issues); with the Wave requests that is more than the request budget: rerun to continue, or use --max-requests 80")
+        );
+        assert_eq!(
+            github_cost(&plan(cost(Value::Null, "unknown", Value::Null, 0, true), 3)).as_deref(),
+            Some("unknown (the matching issues are not cached yet; 100 issues per request)")
+        );
+        let report = Report::new(
+            View::Plan,
+            plan(cost(json!(24), "about", json!(2400), 12, true), 2),
+            None,
+        );
+        assert!(rendered(&report).contains(
+            "\nGitHub check: ~24 requests (2400 issues to check, 12 of them cached; 100 issues per request)\n"
+        ));
     }
 
     #[test]

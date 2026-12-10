@@ -152,6 +152,19 @@ impl ListingOptions {
     }
 }
 
+/// A first full sync that does not fit the request budget; the message
+/// says what budget does.
+#[derive(Debug)]
+struct ScopeOverBudget(String);
+
+impl std::fmt::Display for ScopeOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, or narrow with --repo OWNER/REPO", self.0)
+    }
+}
+
+impl std::error::Error for ScopeOverBudget {}
+
 #[derive(Debug)]
 pub struct Refresh<T> {
     pub data: T,
@@ -371,6 +384,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let available = self
             .list_with_program(program_slug, resolved, &available_filter(), scope)
+            // `repos` has no --repo flag to narrow the scope with.
+            .map_err(|error| match error.downcast::<ScopeOverBudget>() {
+                Ok(ScopeOverBudget(message)) => anyhow::anyhow!(message),
+                Err(error) => error,
+            })
             .with_context(|| {
                 if ranked {
                     "could not sync the available issues that rank the repositories"
@@ -1097,6 +1115,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             repo_lookup: u64::from(repo_lookup),
             probe: 0,
             pages: Some(0),
+            github: None,
         };
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
@@ -1831,9 +1850,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         } else {
                             ""
                         };
-                        bail!(
-                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
-                        );
+                        return Err(ScopeOverBudget(format!(
+                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally)"
+                        ))
+                        .into());
                     }
                     Some(estimate) if estimate > remaining => {}
                     _ => {

@@ -125,6 +125,28 @@ pub struct NextRun {
     pub probe: u64,
     /// Listing pages; `None` when the size is unknown.
     pub pages: Option<u64>,
+    /// With `--github`: the GitHub requests of the run, which `requests`
+    /// leaves out. They draw on the same request budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubCost>,
+}
+
+/// The GitHub requests a `--github` run is expected to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GitHubCost {
+    /// `None` when the issues to check are not known yet.
+    pub requests: Option<u64>,
+    /// How `requests` relates to the real count. Statuses cached meanwhile
+    /// and a page that fills early make the run cheaper.
+    pub bound: Bound,
+    /// Issues the check covers; `None` when the scope is not cached.
+    pub issues: Option<u64>,
+    /// Those whose GitHub status is cached within the GitHub TTL.
+    pub cached: u64,
+    /// A token is available, so one request checks `batch_size` issues.
+    /// Without one, each issue takes two or more requests.
+    pub authenticated: bool,
+    pub batch_size: u64,
 }
 
 /// What an explain itself fetched to measure a scope of unknown size.
