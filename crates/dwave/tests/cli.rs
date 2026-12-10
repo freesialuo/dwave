@@ -709,19 +709,21 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
                     "repo": { "id": id, "gitHubRepoFullName": name, "languages": languages },
                 })
             };
+            // A search keeps Wave's relevance order, so no sort key is sent.
+            assert_eq!(query.sort, None);
             Ok(Page {
                 data: vec![
-                    record(
-                        "small-id",
-                        "org/project-docs-with-a-name-longer-than-forty-characters",
-                        2,
-                        json!({ "Rust": 10 }),
-                    ),
                     record(
                         "project-id",
                         "org/project",
                         19,
                         json!({ "CSS": 5, "Rust": 900, "TypeScript": 100 }),
+                    ),
+                    record(
+                        "small-id",
+                        "org/project-docs-with-a-name-longer-than-forty-characters",
+                        2,
+                        json!({ "Rust": 10 }),
                     ),
                 ],
                 total: Some(2),
@@ -968,6 +970,8 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
             query: &RepoQuery,
         ) -> anyhow::Result<Page<Value>> {
             assert_eq!(program_id, "stellar-id");
+            // A search keeps Wave's relevance order: no sort key is sent.
+            assert_eq!(query.sort.is_some(), query.search.is_none());
             // This Wave serves two repositories per page.
             let first = (query.page as usize - 1) * 2;
             let data: Vec<_> = WAVE_ORDER
@@ -993,7 +997,49 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
             ..RepoOptions::default()
         };
         engine.repos("stellar", &options).unwrap();
+        let search = RepoOptions {
+            search: Some("repo".into()),
+            ..options
+        };
+        engine.repos("stellar", &search).unwrap();
     }
+    let names = |listing: &Value| -> Vec<String> {
+        listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                record["repo"]["gitHubRepoFullName"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let searched = |page: &str, sort: Option<&str>| {
+        let mut args = vec![
+            "repos",
+            "--search",
+            "repo",
+            "--limit",
+            "2",
+            "--page",
+            page,
+            "--offline",
+            "--json",
+        ];
+        args.extend(sort.map(|sort| ["--sort", sort]).into_iter().flatten());
+        names(&envelope(&fixture.run(&args), 0))
+    };
+    // Without --sort a search pages through Wave's own order, across its
+    // upstream pages.
+    assert_eq!(searched("1", None), ["org/repo-3", "org/repo-1"]);
+    assert_eq!(searched("2", None), ["org/repo-4", "org/repo-2"]);
+    assert_eq!(searched("3", None), ["org/repo-0"]);
+    // An explicit key sorts every match.
+    assert_eq!(searched("1", Some("issues")), ["org/repo-0", "org/repo-1"]);
+    assert_eq!(searched("3", Some("issues")), ["org/repo-4"]);
+
     let run = |page: &str, json: bool| {
         let mut args = vec!["repos", "--limit", "2", "--page", page, "--offline"];
         if json {
