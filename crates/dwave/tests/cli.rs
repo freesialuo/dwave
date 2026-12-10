@@ -1149,6 +1149,7 @@ fn whole_set_flags_reject_paging_github_and_discovery_as_usage_errors() {
         &["issues", "--group-by", "repo", "--github"],
         &["issues", "--group-by", "repo", "--new-since-last"],
         &["issues", "--group-by", "label"],
+        &["issues", "--group-by", "repo", "--page", "2", "--offline"],
     ] {
         let out = fixture.run(args);
         assert_status(&out, 2);

@@ -299,6 +299,12 @@ impl<'a> App<'a> {
     }
 
     fn issues(&mut self, program: &str, args: &IssuesArgs) -> Result<Report> {
+        // Without --limit every group is on page 1, so a later page is empty.
+        if args.group_by.is_some() && args.limit.is_none() && args.page > 1 {
+            return Err(usage(anyhow!(
+                "--page with --group-by needs --limit; without it every group is on page 1"
+            )));
+        }
         let filter = self.filter(args.preset.as_deref(), &args.filter)?;
         // Rollups and --all read the whole matching set; the page applies to
         // the groups, not to the issues.

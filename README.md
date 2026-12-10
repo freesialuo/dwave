@@ -114,13 +114,13 @@ Run `dwave <command> --help` for full option details on any subcommand.
 | `--ndjson` | Stream one `dwave/v1` JSON envelope per record |
 | `--db <path>` | Override the SQLite cache path (`DWAVE_DB` env var, else platform data dir) |
 | `--config <path>` | Override the TOML config path (`DWAVE_CONFIG` env var, else platform config dir) |
-
-To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
 | `-v`, `--verbose` | Print request, retry, `304` unchanged, and byte metrics to `stderr` |
 | `--no-color` | Disable ANSI color in human output (also respects `NO_COLOR`) |
 | `--fresh` | Bypass TTLs and refresh requested data (conflicts with `--offline`) |
 | `--offline` | Serve strictly from the local cache without network requests |
 | `--max-requests <n>` | Override the per-invocation HTTP request cap (`>= 1`, includes retries and GitHub calls) |
+
+To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
 
 ### Filtering, Presets, and Query Modes
 
@@ -133,7 +133,7 @@ To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE
 
 **Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query, the `local` filters applied to cached rows, the estimated requests, whether the cache is fresh, what the next run would fetch, and the request budget):**
 
-- **Passthrough**: When every active filter and sort is server-pushable (and `--full` / `--new-since-last` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`.
+- **Passthrough**: When every active filter and sort is server-pushable (and `--full`, `--new-since-last`, `--group-by`, and `--all` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`.
 - **Scoped sync**: When any predicate or sort requires local evaluation, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. If a scope's full sync cannot fit the remaining budget, the error suggests a concrete value: rerun once with `--max-requests N` (later runs sync incrementally), or narrow with `--repo OWNER/REPO`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
 
 **Built-in presets (`dwave preset list`):**
@@ -175,7 +175,7 @@ dwave issues --preset unassigned --repo owner/name          # 0 requests: drill 
 dwave --ndjson issues --preset unassigned --all             # every matching issue, one envelope per line
 ```
 
-Groups are ordered by issue count; `--limit` / `--page` page the groups (default: all of them). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
+Groups are ordered by issue count; `--limit` / `--page` page the groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
 
 ## JSON Output, Watch Events, and Automation
 
