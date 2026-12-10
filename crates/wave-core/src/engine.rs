@@ -637,7 +637,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             if resolved && unsized_full(&plan) && !lookup_deferred {
                 self.measure_scope(&plan, &mut measured, &mut warnings)?;
                 plan = self.explain_within(program_slug, filter, options, budget)?;
-                if unsized_full(&plan) && warnings.is_empty() {
+                if measured.probe && unsized_full(&plan) {
                     warnings.push("Wave did not report the size of this scope".into());
                 }
             }
@@ -663,15 +663,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         warnings: &mut Vec<String>,
     ) -> Result<bool> {
         if self.store.cached_program(slug)?.is_none() {
-            let calls = self.calls;
-            let program = self.program(slug, Freshness::Default);
-            measured.program = self.calls > calls;
-            match program {
+            match self.program(slug, Freshness::Default) {
                 Ok(program) if program.data.is_null() => warnings.push(
                     "request budget reached before the program record; the scope was not measured"
                         .into(),
                 ),
-                Ok(_) => {}
+                Ok(_) => measured.program = true,
                 Err(error) => warnings.push(format!("could not measure this scope: {error:#}")),
             }
         }
@@ -709,9 +706,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         match self.probe_scope(&plan.remote, &mut state) {
             Some(Ok(page)) => {
                 measured.probe = true;
-                if empty_scope(&page) {
+                if empty_scope(&page) && state.as_of.is_none() {
                     // As in `sync_scope`, this probe is the whole sync of an
-                    // empty scope; the run would otherwise fetch it again.
+                    // empty, never-synced scope; the run would otherwise
+                    // fetch it again. Explain never replaces synced rows.
                     state.probed_at = None;
                     state.run = Some(Scan::new(ScanKind::Full, &state));
                     self.apply_page(&key, &plan.remote, page, &mut state, None, now)?;

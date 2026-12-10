@@ -2503,6 +2503,61 @@ fn explain_probe_of_an_empty_scope_is_its_whole_sync() -> Result<()> {
 }
 
 #[test]
+fn explain_reports_a_failed_probe_without_claiming_a_measurement() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::BeforeListing(Box::new(|| anyhow::bail!("HTTP 500 from Wave API"))),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let (plan, warnings) = engine.explain_measured("stellar", &unassigned(), whole_set())?;
+    assert_eq!(
+        warnings,
+        ["could not measure this scope: HTTP 500 from Wave API"]
+    );
+    // Both requests were spent; only the program record is stored.
+    assert_eq!(
+        plan.measured,
+        Some(Measured {
+            requests: 2,
+            program: true,
+            repo_lookup: 0,
+            probe: false,
+        })
+    );
+    assert_eq!(plan.estimated_requests, None);
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.program, next.probe, next.requests), (0, 1, None));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn fresh_explain_measures_once_and_still_counts_the_program_refresh() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 150, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let fresh = ListingOptions {
+        freshness: Freshness::Fresh,
+        ..whole_set()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let (plan, warnings) = engine.explain_measured("stellar", &unassigned(), fresh)?;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(plan.measured.map(|spent| spent.requests), Some(2));
+    // `--fresh` refetches the program record; the stored probe is not data.
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.program, next.probe, next.pages), (1, 0, Some(2)));
+    assert_eq!(next.requests, Some(3));
+    let (again, _) = engine.explain_measured("stellar", &unassigned(), fresh)?;
+    assert_eq!(again.measured, None);
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn explain_probe_respects_the_request_budget() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([Reply::Program]);

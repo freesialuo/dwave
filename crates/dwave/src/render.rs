@@ -583,7 +583,10 @@ fn plan_size(plan: &Value) -> String {
         return "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)".into();
     };
     let (at_most, source) = match plan["estimate_basis"].as_str() {
-        Some("upper_bound") => ("at most ", Some("bound from a broader cached scope")),
+        Some("upper_bound") => (
+            "at most ",
+            Some("bound from a broader scope's cached total"),
+        ),
         Some("listing") => ("", Some("from the cached listing total")),
         Some("scope") => ("", Some("from this scope's last probe")),
         _ => ("", None),
@@ -619,10 +622,15 @@ fn measured(plan: &Value) -> Option<String> {
     if measured["probe"].as_bool() == Some(true) {
         parts.push("size probe");
     }
+    // A failed request is counted too, but leaves nothing to reuse.
+    let stored = if parts.is_empty() {
+        "nothing stored, see the warnings".to_owned()
+    } else {
+        format!("stored for the next run: {}", parts.join(" + "))
+    };
     Some(format!(
-        "Measured with: {} ({}), which the next run reuses",
-        count(requests, "request"),
-        parts.join(" + ")
+        "Measured with: {} ({stored})",
+        count(requests, "request")
     ))
 }
 
@@ -1019,7 +1027,9 @@ mod tests {
         );
         assert_eq!(
             measured(&measured_plan).as_deref(),
-            Some("Measured with: 2 requests (program record + size probe), which the next run reuses")
+            Some(
+                "Measured with: 2 requests (stored for the next run: program record + size probe)"
+            )
         );
         assert_eq!(
             next_run("full", &measured_plan),
@@ -1039,7 +1049,15 @@ mod tests {
         );
         assert_eq!(
             measured(&small).as_deref(),
-            Some("Measured with: 1 request (size probe), which the next run reuses")
+            Some("Measured with: 1 request (stored for the next run: size probe)")
+        );
+        // A probe that failed was still spent, but there is nothing to reuse.
+        let failed = json!({
+            "measured": { "requests": 1, "program": false, "repo_lookup": 0, "probe": false },
+        });
+        assert_eq!(
+            measured(&failed).as_deref(),
+            Some("Measured with: 1 request (nothing stored, see the warnings)")
         );
         assert_eq!(
             next_run("full", &small),
@@ -1057,7 +1075,7 @@ mod tests {
         });
         assert_eq!(
             plan_size(&bounded),
-            "Full sync size: at most 81 pages (8063 issues in scope; bound from a broader cached scope)"
+            "Full sync size: at most 81 pages (8063 issues in scope; bound from a broader scope's cached total)"
         );
         assert_eq!(
             next_run("full", &bounded),

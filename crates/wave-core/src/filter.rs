@@ -130,13 +130,14 @@ pub struct NextRun {
 /// What an explain itself fetched to measure a scope of unknown size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Measured {
-    /// Requests spent, as counted in the run's request metrics.
+    /// Requests spent, as counted in the run's request metrics, including
+    /// any that failed.
     pub requests: u64,
-    /// The program record was not cached.
+    /// The uncached program record was fetched and stored.
     pub program: bool,
-    /// Repository-search requests that resolved `--repo` to its UUID.
+    /// Repository-search requests sent to resolve `--repo` to its UUID.
     pub repo_lookup: u64,
-    /// The `limit=1` size probe was sent.
+    /// The `limit=1` size probe was answered and stored.
     pub probe: bool,
 }
 
