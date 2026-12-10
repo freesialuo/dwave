@@ -58,7 +58,12 @@ dwave waves --current
 
 # Find a repository, then query it (a single --repo keeps queries to a few requests).
 dwave repos --search wallet --language Rust
+dwave repos --limit 100 --page 2                      # page through every repository
 dwave issues --repo owner/repo --preset untouched --limit 20
+
+# Count open, unassigned, no-PR issues per repository (one 26-request sync, then free).
+dwave sync --scope unassigned
+dwave issues --preset unassigned --group-by repo
 dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
 # Inspect a specific issue with GitHub cross-checking, then watch it.
@@ -80,9 +85,11 @@ Run `dwave <command> --help` for full option details on any subcommand.
 |---|---|
 | `dwave program show [<slug>]` | Show details for `<slug>` or the active program |
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
-| `dwave waves [--current]` | List waves in the selected program (`--current` filters to active waves) |
-| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks] [--limit <n>]` | List the program's repositories (default sort `issues`, default limit `20`, max `100`) |
+| `dwave waves [--current]` | List waves in the selected program with their USD budget (`--current` filters to active waves) |
+| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks] [--limit <n>] [--page <n>]` | List the program's repositories with points multipliers and tags (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
 | `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale) |
+| `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set |
+| `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
 | `dwave sync [--scope <preset>] [filters] [--full] [--explain]` | Populate or refresh the local cache for a scope |
 | `dwave issue show <ref> [--github]` | Inspect one issue (with optional GitHub state, assignees, and timeline PRs) |
 | `dwave watch add <ref>... [--note <text>]` | Add one or more issues to the local watchlist |
@@ -107,6 +114,8 @@ Run `dwave <command> --help` for full option details on any subcommand.
 | `--ndjson` | Stream one `dwave/v1` JSON envelope per record |
 | `--db <path>` | Override the SQLite cache path (`DWAVE_DB` env var, else platform data dir) |
 | `--config <path>` | Override the TOML config path (`DWAVE_CONFIG` env var, else platform config dir) |
+
+To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
 | `-v`, `--verbose` | Print request, retry, `304` unchanged, and byte metrics to `stderr` |
 | `--no-color` | Disable ANSI color in human output (also respects `NO_COLOR`) |
 | `--fresh` | Bypass TTLs and refresh requested data (conflicts with `--offline`) |
@@ -115,14 +124,14 @@ Run `dwave <command> --help` for full option details on any subcommand.
 
 ### Filtering, Presets, and Query Modes
 
-`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--new-since-last`, `--github`, `--full`, and `--explain`.
+`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
 
 **Server-pushed vs. local filters:**
 
 - **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, `--search <text>` (Wave searches issue title, body, and author but not repository names; results are narrowed locally to titles containing the text), and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely, and `--explain` (which makes no requests) shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
 - **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned` (`--unassigned` also narrows the synced scope to issues with no Wave applicant assigned; the local check also counts GitHub assignees), `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|created`.
 
-**Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query and the `local` filters applied to cached rows):**
+**Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query, the `local` filters applied to cached rows, the estimated requests, whether the cache is fresh, what the next run would fetch, and the request budget):**
 
 - **Passthrough**: When every active filter and sort is server-pushable (and `--full` / `--new-since-last` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`.
 - **Scoped sync**: When any predicate or sort requires local evaluation, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. If a scope's full sync cannot fit the remaining budget, the error suggests a concrete value: rerun once with `--max-requests N` (later runs sync incrementally), or narrow with `--repo OWNER/REPO`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
@@ -154,7 +163,19 @@ dwave watch add 'owner/name#123'                   # track one issue, or poll th
 dwave issues --repo owner/name --preset untouched --new-since-last
 ```
 
-`dwave repos` shows each repository's open issue count, points remaining, and languages; it supports `--json` / `--ndjson`, is cached for `listing_ttl`, and honors `--fresh`, `--offline`, and `--max-requests`.
+`dwave repos` shows each repository's open issue count, points remaining, points multiplier, languages, and tags; it supports `--json` / `--ndjson`, is cached for `listing_ttl` per page, and honors `--fresh`, `--offline`, and `--max-requests`. Each page costs one request (at most `--limit 100` repositories); the footer and the JSON `page` object (`pages`, `next_page`) say which `--page` to request next.
+
+**Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
+
+```sh
+dwave issues --preset unassigned --group-by repo --explain  # cost, cache state, and budget; no requests
+dwave sync --scope unassigned                               # ~26 requests on a fresh cache
+dwave issues --preset unassigned --group-by repo            # 0 requests: issues, points, weighted points per repo
+dwave issues --preset unassigned --repo owner/name          # 0 requests: drill into one repository
+dwave --ndjson issues --preset unassigned --all             # every matching issue, one envelope per line
+```
+
+Groups are ordered by issue count; `--limit` / `--page` page the groups (default: all of them). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
 
 ## JSON Output, Watch Events, and Automation
 
@@ -179,10 +200,14 @@ Passing `--json` outputs a single JSON document; `--ndjson` emits one envelope p
   "page": {
     "page": 1,
     "limit": 20,
-    "total": 42
+    "total": 42,
+    "pages": 3,
+    "next_page": 2
   }
 }
 ```
+
+`page.next_page` is `null` on the last page. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
 
 Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
 
