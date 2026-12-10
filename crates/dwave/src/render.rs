@@ -1493,6 +1493,20 @@ mod tests {
         assert_eq!(github_part(&free)[0], "GitHub: available on GitHub");
         let closed = rendered(&issue(github("closed", &[], vec![])));
         assert_eq!(github_part(&closed)[0], "GitHub: taken: closed on GitHub");
+        // GitHub did not say whether the open pull request closes the issue.
+        let mut outside = pull(7, "open", false, None);
+        outside.url = "https://github.com/else/where/pull/7".into();
+        let unknown = rendered(&issue(github("open", &[], vec![outside])));
+        assert_eq!(
+            github_part(&unknown)[..4],
+            [
+                "GitHub: unknown: open PR else/where#7 may close this issue",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PR: else/where#7 open  https://github.com/else/where/pull/7",
+            ]
+        );
+        assert!(!unknown.contains("available"), "{unknown}");
 
         let mut failed = issue(Value::Null);
         failed.data["github_as_of"] = Value::Null;
@@ -1562,6 +1576,21 @@ mod tests {
             label(Some(github("closed", &[], vec![]))),
             " [GitHub: taken: closed]"
         );
+        // An open pull request elsewhere that may or may not close the
+        // issue, as a check without a token sees it: no verdict to show.
+        let mut outside = pull(7, "open", false, None);
+        outside.url = "https://github.com/else/where/pull/7".into();
+        let unsettled = github("open", &[], vec![outside]);
+        assert_eq!(unsettled["available"], Value::Null);
+        assert_eq!(
+            label(Some(unsettled.clone())),
+            " [GitHub: unknown: open PR else/where#7 may close this issue]"
+        );
+        // A check that did not complete keeps its facts without a verdict.
+        let mut incomplete = github("open", &["al"], vec![]);
+        incomplete["available"] = Value::Null;
+        incomplete["taken_by"] = Value::Null;
+        assert_eq!(label(Some(incomplete)), " [GitHub: unknown (see warnings)]");
         assert_eq!(
             label(Some(
                 json!({"state": "open", "assignees": [], "linked_prs": ["u"]})

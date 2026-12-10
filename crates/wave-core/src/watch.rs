@@ -849,7 +849,8 @@ mod tests {
         cache_status(&store, "o/r", 2, Some(&taken), time)?;
 
         let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
-        let github = GitHubClient::new(Arc::clone(&gateway), Duration::from_secs(1800));
+        let github =
+            GitHubClient::with_token(Arc::clone(&gateway), Duration::from_secs(1800), None);
         let check = Watcher::new(&mut store, &source, time, TTL, Freshness::Offline)
             .check(Some(&github))?;
         assert_eq!(gateway.metrics().requests, 0);
