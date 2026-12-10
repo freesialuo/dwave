@@ -535,9 +535,14 @@ fn next_run(next: &str, plan: &Value) -> String {
         "incremental" => "incremental sync of recently updated issues".into(),
         "full" => match estimate {
             Some(pages) => {
-                let fits = plan["max_requests"]
-                    .as_u64()
-                    .is_none_or(|budget| pages < budget);
+                // The engine compares the estimate with what is left after
+                // the program refresh, any repo lookup, and the probe.
+                let fits = match plan["page_budget"].as_u64() {
+                    Some(budget) => pages <= budget,
+                    None => plan["max_requests"]
+                        .as_u64()
+                        .is_none_or(|budget| pages < budget),
+                };
                 format!(
                     "full sync (1 probe + ~{pages} page requests){}",
                     if fits {
@@ -769,6 +774,24 @@ mod tests {
         assert_eq!(Page::new(2, 100, 930).next_hint(), " · next: --page 3");
         assert_eq!(Page::new(10, 100, 930).next_hint(), "");
         assert_eq!(Page::new(1, 20, 0).label(), "Page 1");
+    }
+
+    #[test]
+    fn full_sync_hint_compares_pages_with_the_budget_left_after_the_probe() {
+        let plan = |pages: u64, page_budget: Option<u64>| {
+            let mut plan = json!({ "estimated_requests": pages, "max_requests": 50 });
+            if let Some(budget) = page_budget {
+                plan["page_budget"] = json!(budget);
+            }
+            plan
+        };
+        let exceeds = "; exceeds the request budget, raise --max-requests";
+        // A stale program costs one request before the probe: 48 pages remain.
+        assert!(next_run("full", &plan(49, Some(48))).ends_with(exceeds));
+        assert!(!next_run("full", &plan(48, Some(48))).ends_with(exceeds));
+        // Without the engine's figure, only the probe is set aside.
+        assert!(!next_run("full", &plan(49, None)).ends_with(exceeds));
+        assert!(next_run("full", &plan(50, None)).ends_with(exceeds));
     }
 
     #[test]

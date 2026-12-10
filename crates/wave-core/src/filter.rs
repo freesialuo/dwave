@@ -105,6 +105,10 @@ pub struct Plan {
     /// Explain only: what this run would fetch for the scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_sync: Option<NextSync>,
+    /// Explain only, for a full sync: the requests left for listing pages
+    /// after any program refresh, `--repo` lookup, and the probe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_budget: Option<u64>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -170,6 +174,7 @@ impl Filter {
             cached: None,
             fresh: None,
             next_sync: None,
+            page_budget: None,
         }
     }
 

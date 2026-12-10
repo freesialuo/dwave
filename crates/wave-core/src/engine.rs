@@ -4,7 +4,7 @@ use crate::filter::{
 use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
 use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -629,11 +629,30 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     self.config.program_ttl,
                     now,
                 );
-                let remaining = self
+                let mut remaining = self
                     .config
                     .max_requests
                     .saturating_sub(u64::from(program_request));
-                self.next_scope_sync(&state, options, remaining, now)
+                // Mirror `resolve_repo`: a single `--repo` without a cached
+                // UUID spends at least one search request when affordable.
+                let mut repos = filter.repos.iter();
+                let repo_lookup = repos.next().is_some_and(|first| {
+                    repos.all(|name| name.eq_ignore_ascii_case(first))
+                        && remaining >= REPO_LOOKUP_MIN_BUDGET
+                });
+                if repo_lookup
+                    && self
+                        .store
+                        .repo_id(program_id.unwrap_or(&slug), &filter.repos[0])?
+                        .is_none()
+                {
+                    remaining -= 1;
+                }
+                let next = self.next_scope_sync(&state, options, remaining, now);
+                if next == NextSync::Full {
+                    plan.page_budget = Some(remaining.saturating_sub(1));
+                }
+                next
             }
         });
         Ok(plan)
@@ -704,6 +723,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut partial = program.partial;
         let mut warnings = program.warnings;
         warnings.extend(resolution);
+        let mut budget_reached = false;
         let now = Utc::now();
 
         if options.freshness != Freshness::Offline
@@ -731,6 +751,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         }
                     };
                     if partial {
+                        budget_reached = true;
                         warnings.push("request budget reached; the next run can continue from the cached cursor".into());
                     }
                 }
@@ -757,12 +778,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             warnings.push("only part of a compatible listing is cached".into());
         }
         if options.all {
-            if as_of.is_none() && options.freshness != Freshness::Offline {
+            // Only a spent budget leaves a cold scope empty; a scope lock held
+            // elsewhere already says so with its own warning.
+            if as_of.is_none() && budget_reached {
                 warnings.push(
                     "no part of this scope is cached yet, so results are empty; rerun with a larger --max-requests".into(),
                 );
             } else if as_of.is_some() {
-                warnings.extend(self.unfinished_scope_warning(&key, &state)?);
+                warnings.extend(self.unfinished_scope_warning(&key, &state, reused_cache)?);
             }
         }
         partial |= as_of.is_none()
@@ -849,20 +872,42 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     }
 
     /// Whole-set results from an unfinished scope sync are incomplete; say how
-    /// much of the scope they cover.
-    fn unfinished_scope_warning(&self, key: &str, state: &ScopeState) -> Result<Option<String>> {
+    /// much of the scope they cover. `broader` marks an offline fallback to a
+    /// compatible listing, which rerunning offline cannot continue.
+    fn unfinished_scope_warning(
+        &self,
+        key: &str,
+        state: &ScopeState,
+        broader: bool,
+    ) -> Result<Option<String>> {
         let Some(run) = &state.run else {
             return Ok(None);
         };
-        if run.kind == ScanKind::Incremental {
+        if !broader && run.kind == ScanKind::Incremental {
             return Ok(Some(
                 "the incremental refresh of this scope is unfinished, so recent changes may be missing; rerun to continue the sync".into(),
             ));
+        }
+        // A new scan that has fetched no page yet still shows the previous
+        // complete generation: stale, but not a fragment.
+        if let (false, None, Some(as_of)) = (broader, run.fetched_at, state.as_of) {
+            return Ok(Some(format!(
+                "a full resync of this scope is pending; showing the previous complete sync from {}",
+                as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
+            )));
         }
         let cached = self
             .store
             .scope_issues(key, state.visible_generation())?
             .len();
+        if broader {
+            let of_total = state
+                .total
+                .map_or_else(String::new, |total| format!(" of ~{total}"));
+            return Ok(Some(format!(
+                "results come from a partly cached broader listing ({cached}{of_total} issues); an online run will sync this scope instead"
+            )));
+        }
         Ok(Some(match state.total {
             Some(total) => format!(
                 "results cover only the {cached} of ~{total} scope issues cached so far; rerun to continue the sync"
