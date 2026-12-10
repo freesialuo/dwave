@@ -121,9 +121,13 @@ pub struct IssuesArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
 
-    /// Sort by updated time, creation time, or points, descending.
-    #[arg(long, value_enum, default_value = "updated")]
-    pub sort: SortArg,
+    /// Sort issues by updated time, creation time, or points, descending;
+    /// ties fall back to the other timestamp, then repository and issue number
+    /// [default: updated]. With --group-by, orders the groups instead: points
+    /// by total points, updated/created by each group's newest issue; without
+    /// --sort, groups are ordered by issue count.
+    #[arg(long, value_enum)]
+    pub sort: Option<SortArg>,
 
     /// Number of issues per page [default: 20]. With --group-by, the number
     /// of groups per page [default: all].
@@ -135,7 +139,8 @@ pub struct IssuesArgs {
     pub page: u32,
 
     /// Count matches per group over the whole matching set (synced like
-    /// `dwave sync`), one row per group.
+    /// `dwave sync`), one row per group, ordered by issue count, weighted
+    /// points, then name unless --sort is given.
     #[arg(long, value_enum, value_name = "KEY", conflicts_with_all = ["new_since_last", "github"])]
     pub group_by: Option<GroupByArg>,
 
@@ -165,6 +170,11 @@ pub struct IssuesArgs {
 
 impl IssuesArgs {
     pub const DEFAULT_LIMIT: u32 = 20;
+
+    /// The issue sort, defaulting to updated time.
+    pub fn sort(&self) -> Sort {
+        self.sort.map_or(Sort::Updated, Sort::from)
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]

@@ -1049,6 +1049,21 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
 
 /// Seeds the cache the way `dwave sync --scope unassigned` would.
 fn synced_unassigned_scope(name: &str) -> Fixture {
+    synced_unassigned_scope_with(name, Vec::new())
+}
+
+fn unassigned_row(id: &str, repo: &str, points: u32, multiplier: Value) -> Value {
+    json!({
+        "id": id, "state": "open", "title": format!("Issue {id}"),
+        "waveProgramId": "stellar-id", "updatedAt": "2026-02-20T00:00:00Z",
+        "points": points, "pointsMultiplier": multiplier,
+        "prLink": null, "assignedApplicant": null, "assignees": [],
+        "gitHubIssueNumber": 1, "repo": { "id": format!("{repo}-id"), "gitHubRepoFullName": repo },
+    })
+}
+
+/// The unassigned scope of [`synced_unassigned_scope`] plus `extra` rows.
+fn synced_unassigned_scope_with(name: &str, extra: Vec<Value>) -> Fixture {
     use wave_core::{
         engine::{Engine, EngineConfig, ListingOptions},
         filter::Filter,
@@ -1091,48 +1106,38 @@ fn synced_unassigned_scope(name: &str) -> Fixture {
         }
     }
 
-    let issue = |id: &str, repo: &str, points: u32, multiplier: Value| {
-        json!({
-            "id": id, "state": "open", "title": format!("Issue {id}"),
-            "waveProgramId": "stellar-id", "updatedAt": "2026-02-20T00:00:00Z",
-            "points": points, "pointsMultiplier": multiplier,
-            "prLink": null, "assignedApplicant": null, "assignees": [],
-            "gitHubIssueNumber": 1, "repo": { "id": format!("{repo}-id"), "gitHubRepoFullName": repo },
-        })
-    };
+    let issue = unassigned_row;
     let mut with_pr = issue("with-pr", "org/project", 900, json!(1));
     with_pr["prLink"] = json!("https://github.com/org/project/pull/1");
     let fixture = Fixture::new(name);
     let mut store = fixture.store();
-    Engine::new(
-        &mut store,
-        &Source(vec![
-            issue("one", "org/project", 500, json!(1)),
-            issue("two", "org/project", 100, json!(2)),
-            issue(
-                "three",
-                "org/other-project-with-a-name-longer-than-forty",
-                300,
-                json!(1.5),
-            ),
-            with_pr,
-        ]),
-        EngineConfig::default(),
-    )
-    .list(
-        "stellar",
-        &Filter {
-            assigned: Some(false),
-            has_pr: Some(false),
-            ..Filter::default()
-        },
-        ListingOptions {
-            sync: true,
-            limit: 1,
-            ..ListingOptions::default()
-        },
-    )
-    .unwrap();
+    let mut rows = vec![
+        issue("one", "org/project", 500, json!(1)),
+        issue("two", "org/project", 100, json!(2)),
+        issue(
+            "three",
+            "org/other-project-with-a-name-longer-than-forty",
+            300,
+            json!(1.5),
+        ),
+        with_pr,
+    ];
+    rows.extend(extra);
+    Engine::new(&mut store, &Source(rows), EngineConfig::default())
+        .list(
+            "stellar",
+            &Filter {
+                assigned: Some(false),
+                has_pr: Some(false),
+                ..Filter::default()
+            },
+            ListingOptions {
+                sync: true,
+                limit: 1,
+                ..ListingOptions::default()
+            },
+        )
+        .unwrap();
     fixture
 }
 
@@ -1201,6 +1206,84 @@ fn group_by_repo_rolls_up_the_whole_synced_scope_offline() {
     assert!(String::from_utf8_lossy(&paged.stdout).ends_with(
         "Page 2 of 2 · 1 of 2 repositories · 3 issues · drill in with: dwave issues --repo OWNER/REPO\n"
     ));
+}
+
+#[test]
+fn group_by_repo_orders_groups_by_an_explicit_sort() {
+    const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
+    // One 1000-point issue: fewer issues than org/project but more points.
+    let mut big = unassigned_row("big", "org/big", 1000, json!(1));
+    big["updatedAt"] = json!("2026-01-01T00:00:00Z");
+    big["createdAt"] = json!("2026-02-01T00:00:00Z");
+    let fixture = synced_unassigned_scope_with("group-by-sort", vec![big]);
+    let order = |sort: Option<&str>| {
+        let mut args = vec![
+            "issues",
+            "--preset",
+            "unassigned",
+            "--group-by",
+            "repo",
+            "--offline",
+            "--json",
+        ];
+        if let Some(sort) = sort {
+            args.extend(["--sort", sort]);
+        }
+        let rollup = envelope(&fixture.run(&args), 0);
+        rollup["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group["repo"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Without --sort: issue count, then weighted points (1000 > 450).
+    assert_eq!(order(None), ["org/project", "org/big", LONG]);
+    assert_eq!(order(Some("points")), ["org/big", "org/project", LONG]);
+    // org/big's only issue is the oldest update; the others tie, so the
+    // default order breaks the tie.
+    assert_eq!(order(Some("updated")), ["org/project", LONG, "org/big"]);
+    // Only org/big has a createdAt; groups without one sort last.
+    assert_eq!(order(Some("created")), ["org/big", "org/project", LONG]);
+
+    // Paging windows the sorted groups.
+    let paged = envelope(
+        &fixture.run(&[
+            "issues",
+            "--preset",
+            "unassigned",
+            "--group-by",
+            "repo",
+            "--sort",
+            "points",
+            "--limit",
+            "1",
+            "--page",
+            "2",
+            "--offline",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(paged["data"][0]["repo"], "org/project");
+    assert_eq!(paged["data"][0]["points"], 600);
+
+    let human = fixture.run(&[
+        "issues",
+        "--preset",
+        "unassigned",
+        "--group-by",
+        "repo",
+        "--sort",
+        "points",
+        "--offline",
+    ]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[1].starts_with("org/big "), "{stdout}");
+    assert!(lines[2].starts_with("org/project "), "{stdout}");
 }
 
 #[test]

@@ -562,8 +562,10 @@ fn points_sort_applies_after_all_pages_and_deduplicates() -> Result<()> {
             101,
             vec![
                 a,
+                // Equal points: the more recently updated issue comes first,
+                // whatever the IDs.
                 issue("z", 500, false, RECENT),
-                issue("c", 500, false, RECENT),
+                issue("c", 500, false, "2026-11-20T16:00:00Z"),
             ],
         ),
     ]);
@@ -576,11 +578,11 @@ fn points_sort_applies_after_all_pages_and_deduplicates() -> Result<()> {
     let result = engine.list("stellar", &Filter::default(), options)?;
     assert_eq!(result.plan.mode, Mode::ScopedSync);
     assert_eq!(result.total, 3);
-    assert_eq!(ids(&result), ["c"]);
+    assert_eq!(ids(&result), ["z"]);
     options.page = 2;
     assert_eq!(
         ids(&engine.list("stellar", &Filter::default(), options)?),
-        ["z"]
+        ["c"]
     );
     source.complete();
     Ok(())

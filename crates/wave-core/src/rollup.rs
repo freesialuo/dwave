@@ -1,10 +1,11 @@
 //! Local aggregation over a whole matching issue set. Wave's `/issues` API has
 //! no grouping, so rollups are computed from cached issue records.
 
-use crate::filter::repo_name;
+use crate::filter::{issue_time, repo_name, Sort};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{cmp::Ordering, collections::HashMap};
 
 /// Group name for issues whose record carries no repository name. Keeping
 /// them (instead of skipping) makes the group totals add up to the listing.
@@ -32,10 +33,7 @@ pub fn group_by_repo(issues: &[Value]) -> Vec<RepoGroup> {
     let mut groups: Vec<RepoGroup> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for issue in issues {
-        let name = repo_name(issue)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(UNKNOWN_REPO);
+        let name = group_name(issue);
         let slot = *index.entry(name.to_ascii_lowercase()).or_insert_with(|| {
             groups.push(RepoGroup {
                 repo: name.to_owned(),
@@ -60,15 +58,68 @@ pub fn group_by_repo(issues: &[Value]) -> Vec<RepoGroup> {
             .weighted_points
             .saturating_add(weighted(&issue["points"], &issue["pointsMultiplier"]));
     }
-    groups.sort_by(|left, right| {
-        right
-            .issues
-            .cmp(&left.issues)
-            .then_with(|| right.weighted_points.cmp(&left.weighted_points))
-            .then_with(|| left.repo.to_lowercase().cmp(&right.repo.to_lowercase()))
-            .then_with(|| left.repo.cmp(&right.repo))
-    });
+    groups.sort_by(default_order);
     groups
+}
+
+/// Reorders groups built by [`group_by_repo`] from the same `issues` by an
+/// explicit issue sort key, descending; ties keep the default order:
+///
+/// - [`Sort::Points`]: total points, then weighted points, then issue count;
+/// - [`Sort::Updated`] / [`Sort::Created`]: the newest `updatedAt` /
+///   `createdAt` among the group's issues (groups without one sort last).
+pub fn sort_groups(groups: &mut [RepoGroup], issues: &[Value], sort: Sort) {
+    match sort {
+        Sort::Points => groups.sort_by(|left, right| {
+            right
+                .points
+                .cmp(&left.points)
+                .then_with(|| right.weighted_points.cmp(&left.weighted_points))
+                .then_with(|| default_order(left, right))
+        }),
+        Sort::Updated | Sort::Created => {
+            let field = if sort == Sort::Updated {
+                "updatedAt"
+            } else {
+                "createdAt"
+            };
+            let mut newest: HashMap<String, DateTime<Utc>> = HashMap::new();
+            for issue in issues {
+                if let Some(time) = issue_time(issue, field) {
+                    newest
+                        .entry(group_name(issue).to_ascii_lowercase())
+                        .and_modify(|seen| *seen = (*seen).max(time))
+                        .or_insert(time);
+                }
+            }
+            let newest = |group: &RepoGroup| newest.get(&group.repo.to_ascii_lowercase()).copied();
+            // `None < Some`, so comparing right to left puts None last.
+            groups.sort_by(|left, right| {
+                newest(right)
+                    .cmp(&newest(left))
+                    .then_with(|| default_order(left, right))
+            });
+        }
+    }
+}
+
+/// The group an issue belongs to: its trimmed repository name, or
+/// [`UNKNOWN_REPO`]. Groups are keyed by its ASCII lowercase form.
+fn group_name(issue: &Value) -> &str {
+    repo_name(issue)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(UNKNOWN_REPO)
+}
+
+/// Issue count, then weighted points, descending, then name.
+fn default_order(left: &RepoGroup, right: &RepoGroup) -> Ordering {
+    right
+        .issues
+        .cmp(&left.issues)
+        .then_with(|| right.weighted_points.cmp(&left.weighted_points))
+        .then_with(|| left.repo.to_lowercase().cmp(&right.repo.to_lowercase()))
+        .then_with(|| left.repo.cmp(&right.repo))
 }
 
 /// A non-negative JSON number, rounded to the nearest integer.
@@ -180,6 +231,92 @@ mod tests {
         let names: Vec<_> = groups.iter().map(|group| group.repo.as_str()).collect();
         assert_eq!(names, ["many/issues", "m/heavy", "a/tie", "b/tie", "z/low"]);
         assert_eq!(groups[0].issues, 2);
+    }
+
+    fn dated(repo: &str, points: u64, updated: &str, created: &str) -> Value {
+        let mut issue = issue(Some(repo), json!(points), None);
+        issue["updatedAt"] = json!(updated);
+        issue["createdAt"] = json!(created);
+        issue
+    }
+
+    fn sorted(issues: &[Value], sort: Sort) -> Vec<String> {
+        let mut groups = group_by_repo(issues);
+        sort_groups(&mut groups, issues, sort);
+        groups.into_iter().map(|group| group.repo).collect()
+    }
+
+    const OLD: &str = "2026-01-01T00:00:00Z";
+    const MID: &str = "2026-02-01T00:00:00Z";
+    const NEW: &str = "2026-03-01T00:00:00Z";
+
+    #[test]
+    fn points_sort_orders_groups_by_points_then_weighted_then_issues_then_name() {
+        let mut heavy = issue(Some("w/heavy"), json!(100), Some(json!(3)));
+        heavy["updatedAt"] = json!(OLD);
+        let issues = [
+            dated("many/small", 40, OLD, OLD),
+            dated("many/small", 40, OLD, OLD),
+            dated("many/small", 40, OLD, OLD),
+            dated("one/big", 500, OLD, OLD),
+            heavy,
+            dated("b/plain", 100, OLD, OLD),
+            dated("a/split", 50, OLD, OLD),
+            dated("a/split", 50, OLD, OLD),
+            dated("a/plain", 100, OLD, OLD),
+        ];
+        // Default order is by issue count first.
+        assert_eq!(
+            group_by_repo(&issues)
+                .into_iter()
+                .map(|group| group.repo)
+                .collect::<Vec<_>>(),
+            [
+                "many/small",
+                "a/split",
+                "one/big",
+                "w/heavy",
+                "a/plain",
+                "b/plain"
+            ]
+        );
+        // 500, then 120, then four groups with 100 points: weighted 300 first,
+        // then two issues before one, then by name.
+        assert_eq!(
+            sorted(&issues, Sort::Points),
+            [
+                "one/big",
+                "many/small",
+                "w/heavy",
+                "a/split",
+                "a/plain",
+                "b/plain"
+            ]
+        );
+    }
+
+    #[test]
+    fn updated_and_created_sorts_order_groups_by_their_newest_issue() {
+        let mut undated = issue(Some("no/dates"), json!(900), None);
+        undated["updatedAt"] = json!("not a timestamp");
+        let issues = [
+            dated("busy/repo", 10, OLD, NEW),
+            dated("busy/repo", 10, OLD, OLD),
+            dated("Fresh/Repo", 10, OLD, OLD),
+            dated("fresh/repo", 10, NEW, OLD),
+            dated("mid/b", 10, MID, MID),
+            dated("mid/a", 10, MID, MID),
+            undated,
+        ];
+        assert_eq!(
+            sorted(&issues, Sort::Updated),
+            // Ties on the newest time keep the default order (count, then name).
+            ["Fresh/Repo", "mid/a", "mid/b", "busy/repo", "no/dates"]
+        );
+        assert_eq!(
+            sorted(&issues, Sort::Created),
+            ["busy/repo", "mid/a", "mid/b", "Fresh/Repo", "no/dates"]
+        );
     }
 
     #[test]
