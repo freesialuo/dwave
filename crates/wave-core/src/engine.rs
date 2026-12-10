@@ -1196,8 +1196,16 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
             Mode::Passthrough => {
-                // A local recheck can drop a row and cost one more page.
-                next_run.pages = plan.estimated_requests;
+                // Only the pages still missing for the requested window: a
+                // resumable listing continues after the rows it holds. A
+                // local recheck can drop a row and cost one more page.
+                let held = self.passthrough_held(&key, &state, filter, options, now)?;
+                next_run.pages = plan.estimated_requests.map(|_| {
+                    options
+                        .target(filter)
+                        .saturating_sub(held)
+                        .div_ceil(u64::from(PAGE_LIMIT))
+                });
                 next_run.bound = Bound::About;
                 NextSync::Pages
             }
@@ -1790,6 +1798,48 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(issues)
     }
 
+    /// The page listing a run continues instead of restarting it.
+    fn resumable_pass(state: &ScopeState, options: ListingOptions, stale: bool) -> Option<&Scan> {
+        state
+            .run
+            .as_ref()
+            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused))
+    }
+
+    /// The matching rows a page listing's next run starts from, as
+    /// [`Self::passthrough`] decides: those of a scan it resumes, else none.
+    fn passthrough_held(
+        &self,
+        key: &str,
+        state: &ScopeState,
+        filter: &Filter,
+        options: ListingOptions,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let stale =
+            options
+                .freshness
+                .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
+        let Some(run) = Self::resumable_pass(state, options, stale) else {
+            return Ok(0);
+        };
+        let held: HashSet<String> = self
+            .store
+            .scope_issues(key, run.generation)?
+            .iter()
+            .filter(|issue| filter.matches(issue, now))
+            .map(record_id)
+            .map(|id| id.map(str::to_owned))
+            .collect::<Result<_>>()?;
+        let held = held.len() as u64;
+        // A stale scan that already holds the window restarts.
+        Ok(if stale && held >= options.target(filter) {
+            0
+        } else {
+            held
+        })
+    }
+
     fn passthrough(
         &mut self,
         key: &str,
@@ -1812,11 +1862,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let mut data_version = self.store.data_version()?;
         let mut matched = HashSet::new();
-        let resumable = state
-            .run
-            .as_ref()
-            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused));
-        let restart = if let Some(run) = resumable {
+        let restart = if let Some(run) = Self::resumable_pass(state, options, stale) {
             add_matches(&mut matched, self.store.scope_issues(key, run.generation)?)?;
             // Resume a budget-limited search across TTL expiry only if it needs more rows.
             stale && matched.len() as u64 >= target

@@ -3777,6 +3777,44 @@ fn explain_reports_result_pages_for_a_passthrough_listing() -> Result<()> {
 }
 
 #[test]
+fn explain_counts_only_the_missing_pages_of_a_resumable_page_listing() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = |page: usize| {
+        (0..100)
+            .map(|row| issue(&format!("i{page}-{row}"), 1, false, RECENT))
+            .collect::<Vec<_>>()
+    };
+    let source = Fixture::new([
+        Reply::Program,
+        // Page 2 of 100-row pages reads two Wave pages and keeps the cursor.
+        page(100, None, Some("c1"), 1000, rows(1)),
+        page(100, Some("c1"), Some("c2"), 1000, rows(2)),
+        // Page 3 then needs just the next one.
+        page(100, Some("c2"), Some("c3"), 1000, rows(3)),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let at = |page| ListingOptions {
+        limit: 100,
+        page,
+        ..ListingOptions::default()
+    };
+    let filter = Filter::default();
+    engine.list("stellar", &filter, at(2))?;
+    let plan = engine.explain("stellar", &filter, at(3))?;
+    assert_eq!(plan.mode, Mode::Passthrough);
+    // The cold cost of the window stays what it is.
+    assert_eq!(plan.estimated_requests, Some(3));
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.pages, next.requests), (Some(1), Some(1)));
+    let before = source.queries().len();
+    let listing = engine.list("stellar", &filter, at(3))?;
+    assert_eq!(source.queries().len() - before, 1);
+    assert_eq!(listing.data.len(), 100);
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn unfinished_incremental_refresh_warns_and_a_full_explain_replaces_it() -> Result<()> {
     let mut store = Store::memory()?;
     let a = issue("a", 1, false, RECENT);
