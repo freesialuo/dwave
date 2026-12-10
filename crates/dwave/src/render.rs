@@ -236,13 +236,10 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             writeln!(out, "Mode: {}", cell(&plan["mode"]))?;
             writeln!(out, "Remote query: {}", cell(&plan["remote"]))?;
             writeln!(out, "Local filters: {}", cell(&plan["local"]))?;
-            writeln!(
-                out,
-                "Estimated requests: {}",
-                plan["estimated_requests"]
-                    .as_u64()
-                    .map_or_else(|| "unknown".to_owned(), |estimate| estimate.to_string())
-            )?;
+            writeln!(out, "{}", plan_size(plan))?;
+            if let Some(line) = measured(plan) {
+                writeln!(out, "{line}")?;
+            }
             if let Some(total) = data["total"].as_u64() {
                 writeln!(out, "Matching issues: {total}")?;
             }
@@ -547,37 +544,129 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
     writeln!(out)
 }
 
-/// How the next run fills the plan's scope, with its listing request cost.
-fn next_run(next: &str, plan: &Value) -> String {
-    let estimate = plan["estimated_requests"].as_u64();
-    match next {
-        "none" => "makes no listing requests".into(),
-        "pages" => "fetches result pages".into(),
-        "resume" => "continues the unfinished sync from its cursor".into(),
-        "incremental" => "incremental sync of recently updated issues".into(),
-        "full" => match estimate {
-            Some(pages) => {
-                // The engine compares the estimate with what is left after
-                // the program refresh, any repo lookup, and the probe.
-                let fits = match plan["page_budget"].as_u64() {
-                    Some(budget) => pages <= budget,
-                    None => plan["max_requests"]
-                        .as_u64()
-                        .is_none_or(|budget| pages < budget),
-                };
-                format!(
-                    "full sync (1 probe + ~{pages} page requests){}",
-                    if fits {
-                        ""
-                    } else {
-                        "; exceeds the request budget, raise --max-requests"
-                    }
-                )
-            }
-            None => "full sync (1 probe + pages; the probe reveals the count)".into(),
-        },
-        other => clean(other),
+fn count(number: u64, noun: &str) -> String {
+    format!("{number} {noun}{}", if number == 1 { "" } else { "s" })
+}
+
+/// How big a plan's scope is: the pages of a full sync, or of an uncached
+/// page listing. The next run can cost far less; `next_run` says how much.
+fn plan_size(plan: &Value) -> String {
+    let pages = plan["estimated_requests"].as_u64();
+    if plan["mode"] != "scoped_sync" {
+        return match pages {
+            Some(pages) => format!("Uncached fetch size: {}", count(pages, "page")),
+            None => "Uncached fetch size: unknown (a title search reads pages until it has enough matches)".into(),
+        };
     }
+    let Some(pages) = pages else {
+        return "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)".into();
+    };
+    let (at_most, source) = match plan["estimate_basis"].as_str() {
+        Some("upper_bound") => (
+            "at most ",
+            Some("bound from a broader scope's cached total"),
+        ),
+        Some("listing") => ("", Some("from the cached listing total")),
+        Some("scope") => ("", Some("from this scope's last probe")),
+        _ => ("", None),
+    };
+    let notes: Vec<_> = plan["estimated_issues"]
+        .as_u64()
+        .map(|issues| format!("{} in scope", count(issues, "issue")))
+        .into_iter()
+        .chain(source.map(str::to_owned))
+        .collect();
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    };
+    format!("Full sync size: {at_most}{}{notes}", count(pages, "page"))
+}
+
+/// The requests an explain itself spent to measure the scope, if any.
+fn measured(plan: &Value) -> Option<String> {
+    let measured = &plan["measured"];
+    let requests = measured["requests"].as_u64().filter(|spent| *spent > 0)?;
+    let mut parts = Vec::new();
+    if measured["program"].as_bool() == Some(true) {
+        parts.push("program record");
+    }
+    if measured["repo_lookup"]
+        .as_u64()
+        .is_some_and(|spent| spent > 0)
+    {
+        parts.push("repository lookup");
+    }
+    if measured["probe"].as_bool() == Some(true) {
+        parts.push("size probe");
+    }
+    // A failed request is counted too, but leaves nothing to reuse.
+    let stored = if parts.is_empty() {
+        "nothing stored, see the warnings".to_owned()
+    } else {
+        format!("stored for the next run: {}", parts.join(" + "))
+    };
+    Some(format!(
+        "Measured with: {} ({stored})",
+        count(requests, "request")
+    ))
+}
+
+/// What the next run fetches and how many requests that takes in all.
+fn next_run(next: &str, plan: &Value) -> String {
+    let run = &plan["next_run"];
+    let bound = run["bound"].as_str();
+    let what = match next {
+        "none" if plan["fresh"].as_bool() == Some(false) => "offline: only the cache is read",
+        "none" => "cache is fresh",
+        "pages" => "fetches result pages",
+        "resume" => "continues the unfinished sync from its cursor",
+        "incremental" => "incremental sync of recently updated issues",
+        "full" => "full sync",
+        other => return clean(other),
+    };
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("program", "program record"),
+        ("repo_lookup", "repository lookup"),
+        ("probe", "probe"),
+    ] {
+        if let Some(spent) = run[key].as_u64().filter(|spent| *spent > 0) {
+            parts.push(format!("{spent} {label}"));
+        }
+    }
+    match run["pages"].as_u64() {
+        Some(0) => {}
+        Some(pages) if bound == Some("at_least") => parts.push(format!("{pages} or more pages")),
+        Some(pages) => parts.push(count(pages, "page")),
+        None => parts.push("an unmeasured number of pages".into()),
+    }
+    let amount = match (run["requests"].as_u64(), bound) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), Some("at_least")) => format!("{requests} or more requests"),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let detail = if parts.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{}; {what}", parts.join(" + "))
+    };
+    let budget = match (plan["suggested_max_requests"].as_u64(), next, bound) {
+        (None, ..) => String::new(),
+        (Some(enough), "full", Some("at_most")) => {
+            format!("; may exceed the request budget, --max-requests {enough} is enough")
+        }
+        (Some(enough), "full", _) => {
+            format!("; exceeds the request budget, rerun with --max-requests {enough}")
+        }
+        (Some(enough), ..) => format!(
+            "; more than the request budget: rerun to continue, or use --max-requests {enough}"
+        ),
+    };
+    format!("{amount} ({detail}){budget}")
 }
 
 fn assignee(issue: &Value) -> String {
@@ -968,21 +1057,144 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_hint_compares_pages_with_the_budget_left_after_the_probe() {
-        let plan = |pages: u64, page_budget: Option<u64>| {
-            let mut plan = json!({ "estimated_requests": pages, "max_requests": 50 });
-            if let Some(budget) = page_budget {
-                plan["page_budget"] = json!(budget);
-            }
-            plan
-        };
-        let exceeds = "; exceeds the request budget, raise --max-requests";
-        // A stale program costs one request before the probe: 48 pages remain.
-        assert!(next_run("full", &plan(49, Some(48))).ends_with(exceeds));
-        assert!(!next_run("full", &plan(48, Some(48))).ends_with(exceeds));
-        // Without the engine's figure, only the probe is set aside.
-        assert!(!next_run("full", &plan(49, None)).ends_with(exceeds));
-        assert!(next_run("full", &plan(50, None)).ends_with(exceeds));
+    fn plan_keeps_the_full_sync_size_apart_from_the_next_run_cost() {
+        // A fresh cache: the scope is 25 pages, the next run costs nothing.
+        let fresh = json!({
+            "mode": "scoped_sync", "estimated_requests": 25, "estimated_issues": 2412,
+            "estimate_basis": "scope", "fresh": true, "max_requests": 50,
+            "next_run": { "requests": 0, "bound": "exact", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 0 },
+        });
+        assert_eq!(
+            plan_size(&fresh),
+            "Full sync size: 25 pages (2412 issues in scope; from this scope's last probe)"
+        );
+        assert_eq!(next_run("none", &fresh), "0 requests (cache is fresh)");
+        assert_eq!(measured(&fresh), None);
+
+        let mut stale_program = fresh.clone();
+        stale_program["next_run"] = json!({ "requests": 1, "bound": "exact", "program": 1, "repo_lookup": 0, "probe": 0, "pages": 0 });
+        assert_eq!(
+            next_run("none", &stale_program),
+            "1 request (1 program record; cache is fresh)"
+        );
+        let mut offline = fresh.clone();
+        offline["fresh"] = json!(false);
+        assert_eq!(
+            next_run("none", &offline),
+            "0 requests (offline: only the cache is read)"
+        );
+    }
+
+    #[test]
+    fn plan_says_what_an_explain_measured_and_what_the_run_then_needs() {
+        let measured_plan = json!({
+            "mode": "scoped_sync", "estimated_requests": 81, "estimated_issues": 8063,
+            "estimate_basis": "probe", "fresh": false, "max_requests": 50,
+            "measured": { "requests": 2, "program": true, "repo_lookup": 0, "probe": true },
+            "next_run": { "requests": 81, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 81 },
+            "suggested_max_requests": 90,
+        });
+        assert_eq!(
+            plan_size(&measured_plan),
+            "Full sync size: 81 pages (8063 issues in scope)"
+        );
+        assert_eq!(
+            measured(&measured_plan).as_deref(),
+            Some(
+                "Measured with: 2 requests (stored for the next run: program record + size probe)"
+            )
+        );
+        assert_eq!(
+            next_run("full", &measured_plan),
+            "~81 requests (81 pages; full sync); exceeds the request budget, rerun with --max-requests 90"
+        );
+
+        // One probe request, and a sync that fits the budget.
+        let small = json!({
+            "mode": "scoped_sync", "estimated_requests": 1, "estimated_issues": 7,
+            "estimate_basis": "listing",
+            "measured": { "requests": 1, "program": false, "repo_lookup": 0, "probe": true },
+            "next_run": { "requests": 3, "bound": "about", "program": 1, "repo_lookup": 0, "probe": 1, "pages": 1 },
+        });
+        assert_eq!(
+            plan_size(&small),
+            "Full sync size: 1 page (7 issues in scope; from the cached listing total)"
+        );
+        assert_eq!(
+            measured(&small).as_deref(),
+            Some("Measured with: 1 request (stored for the next run: size probe)")
+        );
+        // A probe that failed was still spent, but there is nothing to reuse.
+        let failed = json!({
+            "measured": { "requests": 1, "program": false, "repo_lookup": 0, "probe": false },
+        });
+        assert_eq!(
+            measured(&failed).as_deref(),
+            Some("Measured with: 1 request (nothing stored, see the warnings)")
+        );
+        assert_eq!(
+            next_run("full", &small),
+            "~3 requests (1 program record + 1 probe + 1 page; full sync)"
+        );
+    }
+
+    #[test]
+    fn plan_labels_bounds_and_unknown_sizes_honestly() {
+        let bounded = json!({
+            "mode": "scoped_sync", "estimated_requests": 81, "estimated_issues": 8063,
+            "estimate_basis": "upper_bound",
+            "next_run": { "requests": 82, "bound": "at_most", "program": 0, "repo_lookup": 0, "probe": 1, "pages": 81 },
+            "suggested_max_requests": 90,
+        });
+        assert_eq!(
+            plan_size(&bounded),
+            "Full sync size: at most 81 pages (8063 issues in scope; bound from a broader scope's cached total)"
+        );
+        assert_eq!(
+            next_run("full", &bounded),
+            "at most 82 requests (1 probe + 81 pages; full sync); may exceed the request budget, --max-requests 90 is enough"
+        );
+
+        let unknown = json!({
+            "mode": "scoped_sync", "estimated_requests": null,
+            "next_run": { "requests": null, "bound": "unknown", "program": 1, "repo_lookup": 0, "probe": 1, "pages": null },
+        });
+        assert_eq!(
+            plan_size(&unknown),
+            "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)"
+        );
+        assert_eq!(
+            next_run("full", &unknown),
+            "unknown (1 program record + 1 probe + an unmeasured number of pages; full sync)"
+        );
+
+        let incremental = json!({
+            "mode": "scoped_sync", "estimated_requests": 25,
+            "next_run": { "requests": 1, "bound": "at_least", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 1 },
+        });
+        assert_eq!(
+            next_run("incremental", &incremental),
+            "1 or more requests (1 or more pages; incremental sync of recently updated issues)"
+        );
+        let resume = json!({
+            "mode": "scoped_sync", "estimated_requests": 81,
+            "next_run": { "requests": 60, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 60 },
+            "suggested_max_requests": 70,
+        });
+        assert_eq!(
+            next_run("resume", &resume),
+            "~60 requests (60 pages; continues the unfinished sync from its cursor); more than the request budget: rerun to continue, or use --max-requests 70"
+        );
+
+        let passthrough = json!({
+            "mode": "passthrough", "estimated_requests": 1,
+            "next_run": { "requests": 1, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 1 },
+        });
+        assert_eq!(plan_size(&passthrough), "Uncached fetch size: 1 page");
+        assert_eq!(
+            next_run("pages", &passthrough),
+            "~1 request (1 page; fetches result pages)"
+        );
     }
 
     #[test]

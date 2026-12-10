@@ -1,5 +1,6 @@
 use crate::filter::{
-    github_issue_number, issue_time, repo_name, Filter, Mode, NextSync, Plan, Sort,
+    github_issue_number, issue_time, repo_name, Bound, EstimateBasis, Filter, Measured, Mode,
+    NextRun, NextSync, Plan, Sort,
 };
 use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
 use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
@@ -586,11 +587,153 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok((None, false))
     }
 
+    /// The plan of a listing and what its next run would cost, from the cache
+    /// alone: this never makes a request.
     pub fn explain(
         &self,
         program_slug: &str,
         filter: &Filter,
         options: ListingOptions,
+    ) -> Result<Plan> {
+        self.explain_within(program_slug, filter, options, self.remaining())
+    }
+
+    /// [`Self::explain`] for `--explain`: a scoped sync whose size the cache
+    /// does not know is measured with the `limit=1` probe its full sync would
+    /// send anyway, after the program record and `--repo` lookup that scope
+    /// needs when they are not cached. All of it is stored, so the next run
+    /// does not repeat these requests; for an empty scope the probe already
+    /// is the sync. Returns the plan and any warnings.
+    pub fn explain_measured(
+        &mut self,
+        program_slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<(Plan, Vec<String>)> {
+        // The explained run starts with this budget, whatever is spent here.
+        let budget = self.remaining();
+        let spent_before = (self.calls, self.source.remaining_requests());
+        let mut measured = Measured::default();
+        let mut warnings = Vec::new();
+        let mut plan = self.explain_within(program_slug, filter, options, budget)?;
+        // A bound from a broader scope can be far above the real size.
+        let unsized_full = |plan: &Plan| {
+            options.freshness != Freshness::Offline
+                && plan.mode == Mode::ScopedSync
+                && plan.next_sync == Some(NextSync::Full)
+                && matches!(plan.estimate_basis, None | Some(EstimateBasis::UpperBound))
+        };
+        if unsized_full(&plan) {
+            let slug = program_slug.trim().to_ascii_lowercase();
+            let resolved =
+                self.resolve_scope(&slug, filter, options, &mut measured, &mut warnings)?;
+            // The program or repository may select a scope that is already
+            // cached or sized.
+            plan = self.explain_within(program_slug, filter, options, budget)?;
+            // A budget too small for the lookup here may still afford it in
+            // the run, which would then sync another scope.
+            let lookup_deferred =
+                measured.repo_lookup == 0 && plan.next_run.is_some_and(|run| run.repo_lookup > 0);
+            if resolved && unsized_full(&plan) && !lookup_deferred {
+                self.measure_scope(&plan, &mut measured, &mut warnings)?;
+                plan = self.explain_within(program_slug, filter, options, budget)?;
+                if measured.probe && unsized_full(&plan) {
+                    warnings.push("Wave did not report the size of this scope".into());
+                }
+            }
+            measured.requests = match (spent_before.1, self.source.remaining_requests()) {
+                (Some(before), Some(after)) => before.saturating_sub(after),
+                _ => self.calls - spent_before.0,
+            };
+        }
+        plan.measured = (measured.requests > 0).then_some(measured);
+        Ok((plan, warnings))
+    }
+
+    /// Fetch what selects a never-synced scope, as a listing run does first:
+    /// the program record when none is cached, then the `--repo` UUID. A
+    /// failed program fetch becomes a warning; `false` then says the scope is
+    /// still unknown and cannot be probed.
+    fn resolve_scope(
+        &mut self,
+        slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+        measured: &mut Measured,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool> {
+        if self.store.cached_program(slug)?.is_none() {
+            match self.program(slug, Freshness::Default) {
+                Ok(program) if program.data.is_null() => warnings.push(
+                    "request budget reached before the program record; the scope was not measured"
+                        .into(),
+                ),
+                Ok(_) => measured.program = true,
+                Err(error) => warnings.push(format!("could not measure this scope: {error:#}")),
+            }
+        }
+        let Some(program) = self.store.cached_program(slug)? else {
+            return Ok(false);
+        };
+        let program_id = record_id(&program.data)?.to_owned();
+        let calls = self.calls;
+        let resolution = self.resolve_repo(&program_id, slug, filter, options.freshness);
+        measured.repo_lookup = self.calls - calls;
+        warnings.extend(resolution?);
+        Ok(true)
+    }
+
+    /// Send the size probe of the explained scope and store its result, under
+    /// the scope lock like the sync that will reuse it.
+    fn measure_scope(
+        &mut self,
+        plan: &Plan,
+        measured: &mut Measured,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let key = scope_key(plan)?;
+        let Some(_guard) = self.store.lock_scope(&key, SCOPE_LOCK_WAIT)? else {
+            warnings
+                .push("another process is syncing this scope; its size was not measured".into());
+            return Ok(());
+        };
+        let mut state = self.store.scope_state(&key)?.unwrap_or_default();
+        let now = Utc::now();
+        // Another process may have probed or started the sync meanwhile.
+        if state.run.is_some() || !is_stale(state.probed_at, self.config.listing_ttl, now) {
+            return Ok(());
+        }
+        match self.probe_scope(&plan.remote, &mut state) {
+            Some(Ok(page)) => {
+                measured.probe = true;
+                if empty_scope(&page) && state.as_of.is_none() {
+                    // As in `sync_scope`, this probe is the whole sync of an
+                    // empty, never-synced scope; the run would otherwise
+                    // fetch it again. Explain never replaces synced rows.
+                    state.probed_at = None;
+                    state.run = Some(Scan::new(ScanKind::Full, &state));
+                    self.apply_page(&key, &plan.remote, page, &mut state, None, now)?;
+                } else {
+                    self.store.save_scope_state(&key, &state, now)?;
+                }
+            }
+            Some(Err(error)) => {
+                warnings.push(format!("could not measure this scope: {error:#}"));
+            }
+            None => warnings.push(
+                "request budget reached before the size probe; the scope was not measured".into(),
+            ),
+        }
+        Ok(())
+    }
+
+    /// `budget` is what the explained run may spend.
+    fn explain_within(
+        &self,
+        program_slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+        budget: u64,
     ) -> Result<Plan> {
         options.validate()?;
         let snapshot = self.store.read_snapshot()?;
@@ -604,8 +747,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut plan = self.plan(program_key, repo_id.clone(), filter, options)?;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
+        let now = Utc::now();
         match plan.mode {
-            Mode::ScopedSync => plan.estimated_requests = initial.estimated_requests,
+            Mode::ScopedSync => {
+                if let Some((pages, issues, basis)) = self.scope_size(&key, &plan, &initial, now)? {
+                    plan.estimated_requests = Some(pages);
+                    plan.estimated_issues = issues;
+                    plan.estimate_basis = Some(basis);
+                }
+            }
             Mode::Passthrough => options.describe_passthrough(filter, &mut plan),
         }
         plan.all = options.all;
@@ -613,7 +763,6 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
         // Mirror `list` without requests: which cache would answer, and
         // whether this run would have to fetch listing pages first.
-        let now = Utc::now();
         let (key, state) = self
             .offline_listing(&plan, &initial, options.freshness)?
             .unwrap_or((key, initial));
@@ -639,42 +788,144 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     now,
                 )?,
         );
-        let fetches = options.freshness != Freshness::Offline
-            && self.needs_sync(&key, &plan, &state, filter, options, now)?;
+        let online = options.freshness != Freshness::Offline;
+        let fetches = online && self.needs_sync(&key, &plan, &state, filter, options, now)?;
+        // Mirror `list`: the program record comes first, then `resolve_repo`
+        // spends at least one search request on a single `--repo` without a
+        // cached UUID when that is affordable.
+        let program_request = options.freshness.allows_fetch(
+            program.as_ref().map(|cached| cached.fetched_at),
+            self.config.program_ttl,
+            now,
+        );
+        let mut remaining = budget.saturating_sub(u64::from(program_request));
+        let mut repos = filter.repos.iter();
+        let repo_lookup = online
+            && repos.next().is_some_and(|first| {
+                repos.all(|name| name.eq_ignore_ascii_case(first))
+                    && remaining >= REPO_LOOKUP_MIN_BUDGET
+            })
+            && self
+                .store
+                .repo_id(program_id.unwrap_or(&slug), &filter.repos[0])?
+                .is_none();
+        remaining -= u64::from(repo_lookup);
+        let mut next_run = NextRun {
+            requests: None,
+            bound: if repo_lookup {
+                Bound::About
+            } else {
+                Bound::Exact
+            },
+            program: u64::from(program_request),
+            repo_lookup: u64::from(repo_lookup),
+            probe: 0,
+            pages: Some(0),
+        };
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
-            Mode::Passthrough => NextSync::Pages,
+            Mode::Passthrough => {
+                // A local recheck can drop a row and cost one more page.
+                next_run.pages = plan.estimated_requests;
+                next_run.bound = Bound::About;
+                NextSync::Pages
+            }
             Mode::ScopedSync => {
-                let program_request = options.freshness.allows_fetch(
-                    program.as_ref().map(|cached| cached.fetched_at),
-                    self.config.program_ttl,
-                    now,
-                );
-                let mut remaining = self.remaining().saturating_sub(u64::from(program_request));
-                // Mirror `resolve_repo`: a single `--repo` without a cached
-                // UUID spends at least one search request when affordable.
-                let mut repos = filter.repos.iter();
-                let repo_lookup = repos.next().is_some_and(|first| {
-                    repos.all(|name| name.eq_ignore_ascii_case(first))
-                        && remaining >= REPO_LOOKUP_MIN_BUDGET
-                });
-                if repo_lookup
-                    && self
-                        .store
-                        .repo_id(program_id.unwrap_or(&slug), &filter.repos[0])?
-                        .is_none()
-                {
-                    remaining -= 1;
-                }
                 let next = self.next_scope_sync(&state, options, remaining, now);
-                if next == NextSync::Full {
-                    plan.page_budget = Some(remaining.saturating_sub(1));
+                // Recently updated pages only: usually one or two.
+                let recent_pages = (Some(1), Bound::AtLeast);
+                let (pages, bound) = match next {
+                    NextSync::Full => {
+                        let probe = is_stale(state.probed_at, self.config.listing_ttl, now);
+                        next_run.probe = u64::from(probe);
+                        remaining = remaining.saturating_sub(u64::from(probe));
+                        plan.page_budget = Some(remaining);
+                        let bound = match plan.estimate_basis {
+                            Some(EstimateBasis::UpperBound) => Bound::AtMost,
+                            _ => Bound::About,
+                        };
+                        (plan.estimated_requests, bound)
+                    }
+                    NextSync::Resume => match &state.run {
+                        Some(run) if run.kind != ScanKind::Incremental => {
+                            let fetched = run.position.max(0) as u64;
+                            let pages = state.total.map(|total| {
+                                total
+                                    .saturating_sub(fetched)
+                                    .div_ceil(u64::from(PAGE_LIMIT))
+                            });
+                            (pages, Bound::About)
+                        }
+                        _ => recent_pages,
+                    },
+                    _ => recent_pages,
+                };
+                next_run.bound = bound;
+                // A probe that finds the scope empty completes the sync;
+                // without one, even the last rows take a page request.
+                next_run.pages = pages.map(|pages| pages.max(u64::from(next_run.probe == 0)));
+                if let Some(pages) =
+                    pages.filter(|pages| bound != Bound::AtLeast && *pages > remaining)
+                {
+                    // Like the hint in `sync_scope`'s budget error: what
+                    // precedes the pages, with a probe, and 5% spare.
+                    let before =
+                        next_run.program + next_run.repo_lookup + u64::from(next == NextSync::Full);
+                    plan.suggested_max_requests =
+                        Some((before + pages + pages.div_ceil(20)).next_multiple_of(10));
                 }
                 next
             }
         });
+        match next_run.pages {
+            Some(pages) => {
+                next_run.requests =
+                    Some(next_run.program + next_run.repo_lookup + next_run.probe + pages);
+            }
+            None => next_run.bound = Bound::Unknown,
+        }
+        plan.next_run = Some(next_run);
         snapshot.commit()?;
         Ok(plan)
+    }
+
+    /// The pages and issue total of a scope's full sync as far as the cache
+    /// knows them without a request: from its own probe, from the total a
+    /// page listing of the same query recorded, or else bounded by the
+    /// smallest total among broader cached scopes.
+    fn scope_size(
+        &self,
+        key: &str,
+        plan: &Plan,
+        state: &ScopeState,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(u64, Option<u64>, EstimateBasis)>> {
+        if let Some(pages) = state.estimated_requests {
+            let basis = if is_stale(state.probed_at, self.config.listing_ttl, now) {
+                EstimateBasis::Scope
+            } else {
+                EstimateBasis::Probe
+            };
+            return Ok(Some((pages, state.total, basis)));
+        }
+        let twin = serde_json::to_string(&(Mode::Passthrough, &plan.remote))?;
+        let mut size = self
+            .store
+            .scope_state(&twin)?
+            .and_then(|twin| twin.total)
+            .map(|total| (total, EstimateBasis::Listing));
+        if size.is_none() {
+            for (other, cached) in self.store.listing_scopes()? {
+                let Some(total) = cached.total.filter(|_| other != key) else {
+                    continue;
+                };
+                let (_, query): (Mode, RemoteQuery) = serde_json::from_str(&other)?;
+                if query.covers(&plan.remote) && size.is_none_or(|(least, _)| total < least) {
+                    size = Some((total, EstimateBasis::UpperBound));
+                }
+            }
+        }
+        Ok(size.map(|(total, basis)| (total.div_ceil(u64::from(PAGE_LIMIT)), Some(total), basis)))
     }
 
     /// The scan `sync_scope` would start or continue, before its probe.
@@ -1267,36 +1518,45 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .is_none_or(|estimate| estimate < self.remaining());
             let mut kind = ScanKind::Incremental;
             if mandatory_full || auto_full {
-                let probe = RemoteQuery {
-                    limit: 1,
-                    ..remote.clone()
+                // The probe only sizes the scan. One that `--explain` or a
+                // run the budget stopped has stored, and no scan has used, is
+                // not repeated while it is as current as a cached listing.
+                let probed = if is_stale(state.probed_at, self.config.listing_ttl, now) {
+                    let Some(result) = self.probe_scope(remote, state) else {
+                        return Ok(false);
+                    };
+                    Some(result?)
+                } else {
+                    None
                 };
-                let Some(result) = self.request(|source| source.issues_page(&probe, None)) else {
-                    return Ok(false);
-                };
-                let page = result?;
-                state.total = page.total;
-                state.estimated_requests = page
-                    .total
-                    .map(|total| total.div_ceil(u64::from(PAGE_LIMIT)));
                 let remaining = self.remaining();
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
-                        let spent = self.config.max_requests.saturating_sub(remaining);
+                        // Leave room for a probe again in case the rerun
+                        // comes after the stored one has expired.
+                        let before = self.config.max_requests.saturating_sub(remaining)
+                            + u64::from(probed.is_none());
                         let suggested =
-                            (spent + estimate + estimate.div_ceil(20)).next_multiple_of(10);
+                            (before + estimate + estimate.div_ceil(20)).next_multiple_of(10);
+                        let after = if probed.is_some() {
+                            " after the probe"
+                        } else {
+                            ""
+                        };
                         bail!(
-                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
+                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
                         );
                     }
                     Some(estimate) if estimate > remaining => {}
-                    _ => kind = ScanKind::Full,
+                    _ => {
+                        kind = ScanKind::Full;
+                        // A later full sync measures the scope again.
+                        state.probed_at = None;
+                    }
                 }
-                if kind == ScanKind::Full
-                    && page.total == Some(0)
-                    && page.data.is_empty()
-                    && page.next_cursor.is_none()
+                if let Some(page) =
+                    probed.filter(|page| kind == ScanKind::Full && empty_scope(page))
                 {
                     state.run = Some(Scan::new(kind, state));
                     self.apply_page(key, remote, page, state, None, now)?;
@@ -1337,6 +1597,28 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             self.apply_page(key, remote, result?, state, cutoff, request_started_at)?;
         }
         Ok(true)
+    }
+
+    /// Send the `limit=1` request that sizes a scope before its full sync and
+    /// record the result in `state`. `None` when the budget is spent.
+    fn probe_scope(
+        &mut self,
+        remote: &RemoteQuery,
+        state: &mut ScopeState,
+    ) -> Option<Result<Page<Value>>> {
+        let probe = RemoteQuery {
+            limit: 1,
+            ..remote.clone()
+        };
+        let result = self.request(|source| source.issues_page(&probe, None))?;
+        if let Ok(page) = &result {
+            state.total = page.total;
+            state.estimated_requests = page
+                .total
+                .map(|total| total.div_ceil(u64::from(PAGE_LIMIT)));
+            state.probed_at = Some(Utc::now());
+        }
+        Some(result)
     }
 
     fn apply_page(
@@ -1441,6 +1723,11 @@ fn lookup_refresh(data: Option<Value>, program: Refresh<Value>) -> Refresh<Optio
         partial: program.partial,
         warnings: program.warnings,
     }
+}
+
+/// A probe that found nothing is already the complete scan of its scope.
+fn empty_scope(page: &Page<Value>) -> bool {
+    page.total == Some(0) && page.data.is_empty() && page.next_cursor.is_none()
 }
 
 fn scope_key(plan: &Plan) -> Result<String> {

@@ -447,8 +447,10 @@ impl<'a> App<'a> {
         filter: &Filter,
         options: ListingOptions,
     ) -> Result<Report> {
-        let plan = self.engine().explain(program, filter, options)?;
-        Ok(Report::new(View::Plan, to_json(plan)?, Some(self.now)).program(program))
+        let (plan, warnings) = self.engine().explain_measured(program, filter, options)?;
+        let mut report = Report::new(View::Plan, to_json(plan)?, Some(self.now)).program(program);
+        report.meta.warnings = warnings;
+        Ok(report)
     }
 
     fn issue(&mut self, program: &str, reference: &str, github: bool) -> Result<Report> {

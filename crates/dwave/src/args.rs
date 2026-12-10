@@ -163,7 +163,11 @@ pub struct IssuesArgs {
     #[arg(long, conflicts_with = "offline")]
     pub full: bool,
 
-    /// Show the query plan using cached estimates.
+    /// Show the plan and its request cost instead of running it.
+    ///
+    /// A scoped sync of unknown size is measured with one probe request, plus
+    /// the program record and --repo lookup when those are not cached. The
+    /// next run reuses them. With --offline, --explain makes no requests.
     #[arg(long)]
     pub explain: bool,
 }
@@ -237,7 +241,11 @@ pub struct SyncArgs {
     #[arg(long, conflicts_with = "offline")]
     pub full: bool,
 
-    /// Show the query plan using cached estimates.
+    /// Show the plan and its request cost instead of running it.
+    ///
+    /// A scoped sync of unknown size is measured with one probe request, plus
+    /// the program record and --repo lookup when those are not cached. The
+    /// next run reuses them. With --offline, --explain makes no requests.
     #[arg(long)]
     pub explain: bool,
 }

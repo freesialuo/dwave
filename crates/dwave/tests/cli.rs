@@ -1358,10 +1358,19 @@ fn explain_group_by_reports_whole_set_cost_and_cache_state() {
     let plan = &warm["data"];
     assert_eq!(plan["mode"], "scoped_sync");
     assert_eq!(plan["all"], true);
+    // The size of a full sync and the cost of the next run are separate.
     assert_eq!(plan["estimated_requests"], 1);
+    assert_eq!(plan["estimated_issues"], 4);
+    assert_eq!(plan["estimate_basis"], "scope");
     assert_eq!(plan["cached"], true);
     assert_eq!(plan["fresh"], true);
     assert_eq!(plan["next_sync"], "none");
+    assert_eq!(
+        plan["next_run"],
+        json!({ "requests": 0, "bound": "exact", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 0 })
+    );
+    assert!(plan.get("measured").is_none());
+    assert!(plan.get("suggested_max_requests").is_none());
     assert_eq!(plan["max_requests"], 50);
 
     let human = fixture.run(&[
@@ -1376,10 +1385,10 @@ fn explain_group_by_reports_whole_set_cost_and_cache_state() {
     let stdout = String::from_utf8_lossy(&human.stdout);
     for line in [
         "Mode: scoped_sync",
-        "Estimated requests: 1",
+        "Full sync size: 1 page (4 issues in scope; from this scope's last probe)",
         "Whole matching set: yes",
         "Cache: fresh",
-        "Next run: makes no listing requests",
+        "Next run: 0 requests (cache is fresh)",
         "Request budget: 50 per run (--max-requests)",
     ] {
         assert!(
@@ -1388,25 +1397,45 @@ fn explain_group_by_reports_whole_set_cost_and_cache_state() {
         );
     }
 
-    // A scope that was never synced needs a full sync of unknown size.
-    let cold = envelope(
-        &fixture.run(&[
-            "issues",
-            "--group-by",
-            "repo",
-            "--explain",
-            "--max-requests",
-            "7",
-            "--json",
-        ]),
-        0,
-    );
+    assert!(!stdout.contains("Estimated requests"), "{stdout}");
+    assert!(!stdout.contains("Measured with"), "{stdout}");
+
+    // A scope that was never synced has an unknown size. Offline, --explain
+    // does not measure it (online it would send the probe) and says how to.
+    let cold_args = [
+        "issues",
+        "--group-by",
+        "repo",
+        "--explain",
+        "--offline",
+        "--max-requests",
+        "7",
+    ];
+    let mut cold_json = cold_args.to_vec();
+    cold_json.push("--json");
+    let cold = envelope(&fixture.run(&cold_json), 0);
     assert_eq!(cold["data"]["all"], true);
     assert_eq!(cold["data"]["cached"], false);
     assert_eq!(cold["data"]["fresh"], false);
-    assert_eq!(cold["data"]["next_sync"], "full");
+    assert_eq!(cold["data"]["next_sync"], "none");
     assert_eq!(cold["data"]["max_requests"], 7);
     assert!(cold["data"]["estimated_requests"].is_null());
+    assert!(cold["data"].get("estimate_basis").is_none());
+    assert!(cold["data"].get("measured").is_none());
+    assert_eq!(cold["data"]["next_run"]["requests"], 0);
+    let human = fixture.run(&cold_args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    for line in [
+        "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)",
+        "Cache: empty",
+        "Next run: 0 requests (offline: only the cache is read)",
+    ] {
+        assert!(
+            stdout.lines().any(|actual| actual == line),
+            "{line}: {stdout}"
+        );
+    }
     let sync = envelope(
         &fixture.run(&["sync", "--scope", "unassigned", "--explain", "--json"]),
         0,
