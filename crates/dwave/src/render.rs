@@ -1,5 +1,5 @@
 use crate::args::Cli;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Offset, TimeDelta, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -23,7 +23,10 @@ pub enum View {
         issues: u64,
     },
     Issue,
-    Waves,
+    /// `now` places each wave on the timeline (`starts in`, `ends in`, `ended ... ago`).
+    Waves {
+        now: DateTime<Utc>,
+    },
     Repos,
     WatchList,
     WatchRemoved,
@@ -409,31 +412,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
-        View::Waves => {
-            heading(
-                out,
-                color,
-                &format!(
-                    "{:<7} {:<14} {:>12}  {:<25} END",
-                    "WAVE", "STATUS", "BUDGET", "START"
-                ),
-            )?;
-            for row in rows {
-                writeln!(
-                    out,
-                    "{:<7} {:<14} {:>12}  {:<25} {}",
-                    cell(&row["waveNumber"]),
-                    cell(&row["status"]),
-                    usd(&row["budgetUSD"]),
-                    cell(&row["startDate"]),
-                    cell(&row["endDate"])
-                )?;
-            }
-            if rows.is_empty() {
-                writeln!(out, "No matching waves")?;
-            }
-            Ok(())
-        }
+        View::Waves { now } => waves(out, color, rows, now, &Local),
         View::Repos => {
             heading(
                 out,
@@ -688,6 +667,99 @@ fn tags(value: &Value) -> String {
     }
 }
 
+/// The waves table in time zone `tz`. Every date carries its UTC offset, and
+/// `WHEN` says where `now` falls, so a start date cannot be misread as UTC.
+fn waves<Tz: TimeZone>(
+    out: &mut impl Write,
+    color: bool,
+    rows: &[Value],
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> io::Result<()>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    heading(
+        out,
+        color,
+        &format!(
+            "{:<7} {:<14} {:>12}  {:<27}  {:<27}  WHEN",
+            "WAVE", "STATUS", "BUDGET", "START", "END"
+        ),
+    )?;
+    for row in rows {
+        let start = wave_time(&row["startDate"]);
+        let end = wave_time(&row["endDate"]);
+        writeln!(
+            out,
+            "{:<7} {:<14} {:>12}  {:<27}  {:<27}  {}",
+            cell(&row["waveNumber"]),
+            cell(&row["status"]),
+            usd(&row["budgetUSD"]),
+            start.map_or_else(|| cell(&row["startDate"]), |time| local_time(time, tz)),
+            end.map_or_else(|| cell(&row["endDate"]), |time| local_time(time, tz)),
+            wave_when(start, end, now)
+        )?;
+    }
+    if rows.is_empty() {
+        writeln!(out, "No matching waves")?;
+    } else {
+        writeln!(
+            out,
+            "Times are local (UTC{} now); --json and --ndjson keep Wave's UTC timestamps",
+            tz.offset_from_utc_datetime(&now.naive_utc()).fix()
+        )?;
+    }
+    Ok(())
+}
+
+fn wave_time(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// `2026-12-16 Wed 22:00 +08:00`: the weekday and offset make the day unambiguous.
+fn local_time<Tz: TimeZone>(time: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    time.with_timezone(tz)
+        .format("%Y-%m-%d %a %H:%M %:z")
+        .to_string()
+}
+
+/// Where `now` falls relative to a wave: `starts in 5d 22h`, `ends in 3d 4h`,
+/// `ended 12d 1h ago`; `-` when neither date is known.
+fn wave_when(
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> String {
+    match (start, end) {
+        (Some(start), _) if now < start => format!("starts in {}", span(start - now)),
+        (_, Some(end)) if now >= end => format!("ended {} ago", span(now - end)),
+        (_, Some(end)) => format!("ends in {}", span(end - now)),
+        (Some(start), None) => format!("started {} ago", span(now - start)),
+        (None, None) => "-".into(),
+    }
+}
+
+/// Whole units, rounded down: `5d 22h`, `3h 7m`, `42m`, or `<1m`.
+fn span(delta: TimeDelta) -> String {
+    let minutes = delta.num_minutes();
+    let (days, hours, minutes) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        "<1m".into()
+    }
+}
+
 /// Wave sends budgets as decimal strings such as `"75000.00"`; show `$75,000`.
 fn usd(value: &Value) -> String {
     let raw = match value {
@@ -784,6 +856,7 @@ fn heading(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
     use serde_json::json;
 
     #[test]
@@ -935,6 +1008,100 @@ mod tests {
         assert_eq!(tags(&json!(["plain"])), "plain");
         assert_eq!(tags(&json!([])), "-");
         assert_eq!(tags(&Value::Null), "-");
+    }
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn wave_dates_show_the_local_calendar_day_with_its_offset() {
+        let pacific = FixedOffset::west_opt(8 * 3600).unwrap();
+        let kiribati = FixedOffset::east_opt(14 * 3600).unwrap();
+        // Dec 16 in UTC is still Dec 15 west of Greenwich...
+        let time = utc("2026-12-16T02:00:35.145Z");
+        assert_eq!(local_time(time, &pacific), "2026-12-15 Tue 18:00 -08:00");
+        assert_eq!(local_time(time, &Utc), "2026-12-16 Wed 02:00 +00:00");
+        // ...and Dec 15 in UTC is already Dec 16 far east of it.
+        let time = utc("2026-12-15T12:00:00Z");
+        assert_eq!(local_time(time, &kiribati), "2026-12-16 Wed 02:00 +14:00");
+        let half_hour = FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        assert_eq!(local_time(time, &half_hour), "2026-12-15 Tue 17:30 +05:30");
+    }
+
+    #[test]
+    fn wave_countdown_places_now_on_the_timeline() {
+        let start = Some(utc("2026-12-16T14:00:00Z"));
+        let end = Some(utc("2026-12-30T14:00:00Z"));
+        let when = |now: &str| wave_when(start, end, utc(now));
+        assert_eq!(when("2026-12-10T16:00:00Z"), "starts in 5d 22h");
+        assert_eq!(when("2026-12-16T13:00:00Z"), "starts in 1h 0m");
+        assert_eq!(when("2026-12-16T13:59:00Z"), "starts in 1m");
+        assert_eq!(when("2026-12-16T13:59:30Z"), "starts in <1m");
+        assert_eq!(when("2026-12-16T14:00:00Z"), "ends in 14d 0h");
+        assert_eq!(when("2026-12-27T09:53:00Z"), "ends in 3d 4h");
+        assert_eq!(when("2026-12-30T13:17:00Z"), "ends in 43m");
+        assert_eq!(when("2026-12-30T14:00:00Z"), "ended <1m ago");
+        assert_eq!(when("2027-01-11T15:30:00Z"), "ended 12d 1h ago");
+        let now = utc("2026-12-20T00:00:00Z");
+        assert_eq!(wave_when(start, None, now), "started 3d 10h ago");
+        assert_eq!(wave_when(None, end, now), "ends in 10d 14h");
+        assert_eq!(wave_when(None, None, now), "-");
+    }
+
+    #[test]
+    fn wave_table_shows_local_times_countdowns_and_raw_unparseable_dates() {
+        let rows = [
+            json!({ "waveNumber": 11, "status": "closed", "budgetUSD": "50000.00",
+                    "startDate": "2026-11-18T14:00:35.145Z", "endDate": "2026-12-02T14:00:00.000Z" }),
+            json!({ "waveNumber": 12, "status": "upcoming", "budgetUSD": "75000.00",
+                    "startDate": "2026-12-16T02:00:00.000Z", "endDate": "2026-12-30T02:00:00.000Z" }),
+            json!({ "waveNumber": 13, "status": null, "budgetUSD": null,
+                    "startDate": "soon", "endDate": null }),
+        ];
+        let pacific = FixedOffset::west_opt(8 * 3600).unwrap();
+        let mut out = Vec::new();
+        waves(
+            &mut out,
+            false,
+            &rows,
+            utc("2026-12-10T16:00:00Z"),
+            &pacific,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(
+            lines[0].starts_with("WAVE    STATUS               BUDGET  START "),
+            "{text}"
+        );
+        assert!(lines[0].ends_with(" WHEN"), "{text}");
+        assert_eq!(lines[1].split_whitespace().nth(2), Some("$50,000"));
+        assert!(
+            lines[1].contains(
+                "2026-11-18 Wed 06:00 -08:00  2026-12-02 Wed 06:00 -08:00  ended 8d 2h ago"
+            ),
+            "{text}"
+        );
+        assert!(
+            lines[2].contains(
+                "2026-12-15 Tue 18:00 -08:00  2026-12-29 Tue 18:00 -08:00  starts in 5d 10h"
+            ),
+            "{text}"
+        );
+        assert!(lines[3].contains("soon"), "{text}");
+        assert!(lines[3].ends_with(" -"), "{text}");
+        assert_eq!(
+            lines[4],
+            "Times are local (UTC-08:00 now); --json and --ndjson keep Wave's UTC timestamps"
+        );
+
+        let mut out = Vec::new();
+        waves(&mut out, false, &[], utc("2026-12-10T16:00:00Z"), &Utc).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .ends_with("No matching waves\n"));
     }
 
     #[test]

@@ -259,13 +259,13 @@ impl<'a> App<'a> {
         let resolved = engine.program(program, freshness)?;
         let id = issue_id(&resolved.data).context("program response missing its ID")?;
         let mut refresh = engine.waves(id, freshness)?;
+        let now = self.now;
         if current {
-            let now = self.now;
             refresh.data.retain(|wave| active_wave(wave, now));
         }
         refresh.warnings.extend(resolved.warnings);
         refresh.partial |= resolved.partial;
-        Ok(report_for(View::Waves, refresh)?.program(program))
+        Ok(report_for(View::Waves { now }, refresh)?.program(program))
     }
 
     fn repos(&mut self, program: &str, args: &ReposArgs) -> Result<Report> {
