@@ -44,13 +44,7 @@ fn usage(error: anyhow::Error) -> anyhow::Error {
 fn main() -> ExitCode {
     match run() {
         Ok(exit) => exit,
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            ExitCode::SUCCESS
-        }
+        Err(error) if is_broken_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {}", render::clean(&format!("{error:#}")));
             if error.is::<UsageError>() {
@@ -60,6 +54,15 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// A reader such as `head` closed stdout. JSON output wraps the I/O error.
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    let kind = error
+        .downcast_ref::<io::Error>()
+        .map(io::Error::kind)
+        .or_else(|| error.downcast_ref::<serde_json::Error>()?.io_error_kind());
+    kind == Some(io::ErrorKind::BrokenPipe)
 }
 
 fn run() -> Result<ExitCode> {
@@ -632,4 +635,20 @@ fn report_for<T: Serialize>(view: View, refresh: Refresh<T>) -> Result<Report> {
 
 fn to_json(value: impl Serialize) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_pipes_are_recognized_inside_json_errors() {
+        let pipe = || io::Error::from(io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(&pipe().into()));
+        assert!(is_broken_pipe(&serde_json::Error::io(pipe()).into()));
+        assert!(!is_broken_pipe(
+            &serde_json::Error::io(io::Error::from(io::ErrorKind::Other)).into()
+        ));
+        assert!(!is_broken_pipe(&anyhow!("unrelated")));
+    }
 }
