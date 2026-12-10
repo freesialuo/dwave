@@ -1954,6 +1954,13 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
             true,
             vec![repo_record("new/repo", "new-id", 20, 0)],
         ),
+        catalogue_page(
+            None,
+            2,
+            2,
+            false,
+            vec![repo_record("other/repo", "other-id", 3, 0)],
+        ),
     ]);
     let config = EngineConfig {
         max_requests: 2,
@@ -1962,7 +1969,7 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
     let complete = Engine::new(&mut store, &source, config.clone())
         .repos("stellar", &RepoOptions::default())?;
     assert!(!complete.partial);
-    let refreshed = Engine::new(&mut store, &source, config).repos(
+    let refreshed = Engine::new(&mut store, &source, config.clone()).repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Fresh,
@@ -1971,38 +1978,109 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
     )?;
     assert_eq!(repo_names(&refreshed), [REPO]);
     assert!(refreshed.partial);
-    assert!(refreshed
-        .warnings
-        .contains(&"request budget reached before refreshing repository listing".to_owned()));
+    assert_eq!(
+        refreshed.warnings[..2],
+        [
+            "request budget reached before refreshing repository listing",
+            "the unfinished refresh: request budget reached after listing 1 of 2 repositories; rerun without --fresh to continue, or raise --max-requests",
+        ]
+    );
+    // Offline keeps serving the previous complete catalogue.
+    let offline = Engine::new(&mut store, &source, config.clone()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        },
+    )?;
+    assert_eq!(repo_names(&offline), [REPO]);
+    // The advised rerun continues the refresh instead of serving that older
+    // catalogue, which is still within its TTL.
+    let continued =
+        Engine::new(&mut store, &source, config).repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&continued), ["new/repo", "other/repo"]);
+    assert!(!continued.partial, "{:?}", continued.warnings);
     source.complete();
     Ok(())
 }
 
-#[test]
-fn repo_catalogue_ends_when_wave_keeps_reporting_another_page() -> Result<()> {
-    let mut store = Store::memory()?;
-    let endless = |page_number: u32, data: Vec<Value>| Reply::Repos {
+/// A catalogue page without Wave's count that still advertises the next one.
+fn uncounted_page(page_number: u32, has_next: bool, data: Vec<Value>) -> Reply {
+    Reply::Repos {
         search: None,
         page_number,
         limit: 100,
         page: Page {
             data,
             total: None,
-            next_cursor: Some((page_number + 1).to_string()),
+            next_cursor: has_next.then(|| (page_number + 1).to_string()),
         },
-    };
+    }
+}
+
+#[test]
+fn repo_catalogue_follows_pages_of_duplicates_to_later_repositories() -> Result<()> {
+    let mut store = Store::memory()?;
     let both = || {
         vec![
             repo_record(REPO, REPO_UUID, 9, 0),
             repo_record("mid/repo", "mid-id", 4, 0),
         ]
     };
-    let source = Fixture::new([Reply::Program, endless(1, both()), endless(2, both())]);
+    // Without a count, a page of repositories that moved is not the end.
+    let source = Fixture::new([
+        Reply::Program,
+        uncounted_page(1, true, both()),
+        uncounted_page(2, true, both()),
+        uncounted_page(3, false, vec![repo_record("late/repo", "late-id", 1, 0)]),
+    ]);
+    let listing = Engine::new(&mut store, &source, EngineConfig::default())
+        .repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&listing), [REPO, "mid/repo", "late/repo"]);
+    assert!(!listing.partial, "{:?}", listing.warnings);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_catalogue_stops_as_unfinished_when_wave_keeps_reporting_another_page() -> Result<()> {
+    let mut store = Store::memory()?;
+    let both = || {
+        vec![
+            repo_record(REPO, REPO_UUID, 9, 0),
+            repo_record("mid/repo", "mid-id", 4, 0),
+        ]
+    };
+    let source = Fixture::new([
+        Reply::Program,
+        uncounted_page(1, true, both()),
+        uncounted_page(2, true, both()),
+        uncounted_page(3, true, both()),
+        uncounted_page(4, true, both()),
+        // A rerun continues after the last page it fetched.
+        uncounted_page(5, false, vec![repo_record("late/repo", "late-id", 1, 0)]),
+    ]);
     let listing = Engine::new(&mut store, &source, EngineConfig::default())
         .repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&listing), [REPO, "mid/repo"]);
     assert_eq!(listing.total, 2);
-    assert!(!listing.partial);
+    assert!(listing.partial);
+    assert_eq!(
+        listing.warnings[..1],
+        ["Wave listed 3 pages in a row without a new repository but reports more after listing 2 repositories; sorting and paging cover only those 2; rerun to continue"]
+    );
+    let offline = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        },
+    )?;
+    assert!(offline.partial);
+    let resumed = Engine::new(&mut store, &source, EngineConfig::default())
+        .repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "late/repo"]);
+    assert!(!resumed.partial, "{:?}", resumed.warnings);
     source.complete();
     Ok(())
 }
@@ -3694,6 +3772,44 @@ fn explain_reports_result_pages_for_a_passthrough_listing() -> Result<()> {
     );
     let next = warm.next_run.expect("explain forecasts the next run");
     assert_eq!((next.requests, next.bound), (Some(0), Bound::Exact));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_counts_only_the_missing_pages_of_a_resumable_page_listing() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = |page: usize| {
+        (0..100)
+            .map(|row| issue(&format!("i{page}-{row}"), 1, false, RECENT))
+            .collect::<Vec<_>>()
+    };
+    let source = Fixture::new([
+        Reply::Program,
+        // Page 2 of 100-row pages reads two Wave pages and keeps the cursor.
+        page(100, None, Some("c1"), 1000, rows(1)),
+        page(100, Some("c1"), Some("c2"), 1000, rows(2)),
+        // Page 3 then needs just the next one.
+        page(100, Some("c2"), Some("c3"), 1000, rows(3)),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let at = |page| ListingOptions {
+        limit: 100,
+        page,
+        ..ListingOptions::default()
+    };
+    let filter = Filter::default();
+    engine.list("stellar", &filter, at(2))?;
+    let plan = engine.explain("stellar", &filter, at(3))?;
+    assert_eq!(plan.mode, Mode::Passthrough);
+    // The cold cost of the window stays what it is.
+    assert_eq!(plan.estimated_requests, Some(3));
+    let next = plan.next_run.expect("explain forecasts the next run");
+    assert_eq!((next.pages, next.requests), (Some(1), Some(1)));
+    let before = source.queries().len();
+    let listing = engine.list("stellar", &filter, at(3))?;
+    assert_eq!(source.queries().len() - before, 1);
+    assert_eq!(listing.data.len(), 100);
     source.complete();
     Ok(())
 }

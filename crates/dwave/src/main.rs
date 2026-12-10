@@ -288,7 +288,9 @@ impl<'a> App<'a> {
         let listing = self.engine().repos(program, &options)?;
         let mut report =
             Report::new(View::Repos, Value::Array(listing.data), listing.as_of).program(program);
-        report.page = Some(render::Page::new(args.page, args.limit, listing.total));
+        let mut page = render::Page::new(args.page, args.limit, listing.total);
+        page.total_exact = listing.total_exact;
+        report.page = Some(page);
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         Ok(report)

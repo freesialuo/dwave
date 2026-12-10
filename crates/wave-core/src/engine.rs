@@ -3,7 +3,6 @@ use crate::filter::{
     NextRun, NextSync, Plan, Sort,
 };
 use crate::repos::{self, available_filter, Availability, RepoOrder};
-use crate::rollup::group_by_repo;
 use crate::source::{
     BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource, PAGE_LIMIT,
 };
@@ -191,7 +190,8 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
-    /// False when a title search has only counted matches in a prefix.
+    /// False when only a prefix of the scope was read: a partial listing or
+    /// a title search that has only counted matches in a prefix.
     pub total_exact: bool,
     pub plan: Plan,
 }
@@ -252,7 +252,15 @@ pub struct RepoListing {
     pub warnings: Vec<String>,
     /// Repositories that were sorted, across every page.
     pub total: u64,
+    /// False unless the catalogue is complete, so `total` counts every
+    /// matching repository.
+    pub total_exact: bool,
 }
+
+/// Upstream repository pages in a row without a new repository, while Wave
+/// reports no count and still advertises another page, after which a fetch
+/// stops as unfinished.
+const REPO_IDLE_PAGES: u32 = 3;
 
 /// A program's repositories for one search and language set, in fetch order.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -262,6 +270,9 @@ struct RepoCatalogue {
     total: Option<u64>,
     /// Upstream pages fetched so far; an unfinished fetch resumes after them.
     pages: u32,
+    /// Whether this is the progress of a fetch that has not finished.
+    #[serde(skip)]
+    unfinished: bool,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -353,6 +364,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .to_owned();
         let catalogue = self.repo_catalogue(&program_id, options)?;
         let mut partial = program.partial || catalogue.partial;
+        // Only a complete catalogue counts every matching repository.
+        let mut total_exact = catalogue.as_of.is_some() && !catalogue.data.unfinished;
         let mut warnings = program.warnings;
         warnings.extend(catalogue.warnings);
         let mut data = catalogue.data.data;
@@ -360,6 +373,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let listed = data.len() as u64;
             if listed < total {
                 partial = true;
+                total_exact = false;
                 warnings.push(format!(
                     "Wave counts {total} matching repositories but listed {listed}; its pages may have shifted during the fetch, so rerun with --fresh to list them again"
                 ));
@@ -402,7 +416,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let rollup = available
             .as_of
             .filter(|_| !available.partial)
-            .map(|as_of| Availability::new(&group_by_repo(&available.data), as_of));
+            .map(|as_of| Availability::from_issues(&available.data, as_of));
         // A ranked online run has just synced the scope or found it fresh.
         let read_only = !ranked || options.freshness == Freshness::Offline;
         match &rollup {
@@ -482,6 +496,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
+            total_exact,
         })
     }
 
@@ -521,22 +536,30 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let now = Utc::now();
         let ttl = self.config.listing_ttl;
         let mut budget = false;
+        // Whether Wave kept listing pages without a new repository.
+        let mut stalled = false;
         // Whether a rerun continues the unfinished fetch instead of restarting.
         let mut resumable = false;
         let as_of = cached.as_ref().map(|value| value.fetched_at);
-        if options.freshness.allows_fetch(as_of, ttl, now) {
-            // Pages fetched within one TTL belong to the same listing, so a
-            // budget-limited fetch continues instead of starting over.
+        // Pages fetched within one TTL belong to the same listing, so a
+        // budget-limited fetch continues instead of starting over.
+        let continues = |progress: &Cached<RepoCatalogue>| {
+            options.freshness != Freshness::Fresh && !is_stale(Some(progress.fetched_at), ttl, now)
+        };
+        // An online run finishes a refresh newer than the complete catalogue.
+        let unfinished_refresh = options.freshness != Freshness::Offline
+            && unfinished.as_ref().is_some_and(|progress| {
+                continues(progress) && as_of.is_none_or(|as_of| progress.fetched_at > as_of)
+            });
+        if options.freshness.allows_fetch(as_of, ttl, now) || unfinished_refresh {
             let resumed = unfinished
-                .take_if(|progress| {
-                    options.freshness != Freshness::Fresh
-                        && !is_stale(Some(progress.fetched_at), ttl, now)
-                })
+                .take_if(|progress| continues(progress))
                 .map(|progress| (progress.data, progress.fetched_at));
             let (mut catalogue, started_at) =
                 resumed.unwrap_or_else(|| (RepoCatalogue::default(), now));
             let mut seen: HashSet<String> =
                 catalogue.data.iter().filter_map(repo_identity).collect();
+            let mut idle_pages = 0;
             let finished = loop {
                 query.page = catalogue.pages + 1;
                 let Some(result) = self.request(|source| source.program_repos(program_id, &query))
@@ -558,15 +581,29 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 }
                 catalogue.total = page.total.or(catalogue.total);
                 catalogue.pages += 1;
-                // A page without a new repository also ends a listing that
-                // never reports its last page.
-                if page.next_cursor.is_none() || catalogue.data.len() == listed {
+                if page.next_cursor.is_none() {
                     break Ok(true);
+                }
+                if catalogue.data.len() > listed {
+                    idle_pages = 0;
+                } else if catalogue.total.is_some() {
+                    // Wave's count tells whether repositories are missing.
+                    break Ok(true);
+                } else {
+                    // Without a count, later pages may still hold new
+                    // repositories, but a listing that never ends must stop.
+                    idle_pages += 1;
+                    if idle_pages == REPO_IDLE_PAGES {
+                        stalled = true;
+                        break Ok(false);
+                    }
                 }
             };
             if matches!(finished, Ok(true)) {
                 self.store.save_repo_listing(&key, &catalogue, started_at)?;
-                self.store.delete_repo_listing(&unfinished_key)?;
+                // Keep the progress of a fetch that started after this one.
+                self.store
+                    .delete_repo_listing(&unfinished_key, started_at)?;
                 return Ok(Refresh::fetched(catalogue, started_at));
             }
             if catalogue.pages > 0 {
@@ -579,11 +616,40 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 resumable = true;
             }
             finished?;
-            budget = true;
+            budget = !stalled;
         }
+        let progress = unfinished.filter(|progress| !progress.data.data.is_empty());
+        // --fresh always starts over, so only a plain rerun resumes.
+        let rerun = if options.freshness == Freshness::Fresh {
+            "rerun without --fresh"
+        } else {
+            "rerun"
+        };
+        // Why the fetch stopped; `covered` says the listing holds only these.
+        let stopped = |progress: &Cached<RepoCatalogue>, covered: bool| {
+            let listed = progress.data.data.len();
+            let of_total = progress
+                .data
+                .total
+                .map_or_else(String::new, |total| format!(" of {total}"));
+            let covered = if covered {
+                format!("; sorting and paging cover only those {listed}")
+            } else {
+                String::new()
+            };
+            if stalled {
+                format!(
+                    "Wave listed {REPO_IDLE_PAGES} pages in a row without a new repository but reports more after listing {listed} repositories{covered}; {rerun} to continue"
+                )
+            } else {
+                format!(
+                    "request budget reached after listing {listed}{of_total} repositories{covered}; {rerun} to continue, or raise --max-requests"
+                )
+            }
+        };
         // A complete catalogue, even a stale one, beats an unfinished fetch.
         if cached.is_none() {
-            if let Some(progress) = unfinished.filter(|progress| !progress.data.data.is_empty()) {
+            if let Some(progress) = progress {
                 let listed = progress.data.data.len();
                 let of_total = progress
                     .data
@@ -591,15 +657,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .map_or_else(String::new, |total| format!(" of {total}"));
                 let mut warnings = Vec::new();
                 if resumable {
-                    // --fresh always starts over, so only a plain rerun resumes.
-                    let rerun = if options.freshness == Freshness::Fresh {
-                        "rerun without --fresh"
-                    } else {
-                        "rerun"
-                    };
-                    warnings.push(format!(
-                        "request budget reached after listing {listed}{of_total} repositories; sorting and paging cover only those {listed}; {rerun} to continue, or raise --max-requests"
-                    ));
+                    warnings.push(stopped(&progress, true));
                 } else {
                     if budget {
                         warnings.push(
@@ -611,21 +669,39 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     ));
                 }
                 return Ok(Refresh {
-                    data: progress.data,
+                    data: RepoCatalogue {
+                        unfinished: true,
+                        ..progress.data
+                    },
                     as_of: Some(progress.fetched_at),
                     partial: true,
                     warnings,
                 });
             }
         }
-        Ok(cached_value(
+        let mut listing = cached_value(
             cached,
             RepoCatalogue::default(),
             budget,
             "repository listing",
             ttl,
             now,
-        ))
+        );
+        if let Some(progress) = progress.filter(|_| resumable) {
+            // The older complete catalogue stands in until the refresh ends.
+            listing.partial = true;
+            if stalled {
+                listing.warnings.push(
+                    "the repository listing refresh did not finish; serving the previous listing"
+                        .into(),
+                );
+            }
+            listing.warnings.push(format!(
+                "the unfinished refresh: {}",
+                stopped(&progress, false)
+            ));
+        }
+        Ok(listing)
     }
 
     /// Learn the UUID of a single `--repo` so the listing can push `repoId`
@@ -1120,8 +1196,16 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
             Mode::Passthrough => {
-                // A local recheck can drop a row and cost one more page.
-                next_run.pages = plan.estimated_requests;
+                // Only the pages still missing for the requested window: a
+                // resumable listing continues after the rows it holds. A
+                // local recheck can drop a row and cost one more page.
+                let held = self.passthrough_held(&key, &state, filter, options, now)?;
+                next_run.pages = plan.estimated_requests.map(|_| {
+                    options
+                        .target(filter)
+                        .saturating_sub(held)
+                        .div_ceil(u64::from(PAGE_LIMIT))
+                });
                 next_run.bound = Bound::About;
                 NextSync::Pages
             }
@@ -1276,7 +1360,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 partial: true,
                 warnings: program.warnings,
                 total: 0,
-                total_exact: filter.search.is_none(),
+                total_exact: false,
                 plan: self.explain(program_slug, filter, options)?,
             });
         }
@@ -1464,7 +1548,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
-            total_exact: filter.search.is_none() || (!partial && state.run.is_none()),
+            // A partial listing read only part of its scope, so its count is
+            // a lower bound; so is an unfinished title search.
+            total_exact: !partial && (filter.search.is_none() || state.run.is_none()),
             plan,
         })
     }
@@ -1712,6 +1798,48 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(issues)
     }
 
+    /// The page listing a run continues instead of restarting it.
+    fn resumable_pass(state: &ScopeState, options: ListingOptions, stale: bool) -> Option<&Scan> {
+        state
+            .run
+            .as_ref()
+            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused))
+    }
+
+    /// The matching rows a page listing's next run starts from, as
+    /// [`Self::passthrough`] decides: those of a scan it resumes, else none.
+    fn passthrough_held(
+        &self,
+        key: &str,
+        state: &ScopeState,
+        filter: &Filter,
+        options: ListingOptions,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let stale =
+            options
+                .freshness
+                .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
+        let Some(run) = Self::resumable_pass(state, options, stale) else {
+            return Ok(0);
+        };
+        let held: HashSet<String> = self
+            .store
+            .scope_issues(key, run.generation)?
+            .iter()
+            .filter(|issue| filter.matches(issue, now))
+            .map(record_id)
+            .map(|id| id.map(str::to_owned))
+            .collect::<Result<_>>()?;
+        let held = held.len() as u64;
+        // A stale scan that already holds the window restarts.
+        Ok(if stale && held >= options.target(filter) {
+            0
+        } else {
+            held
+        })
+    }
+
     fn passthrough(
         &mut self,
         key: &str,
@@ -1734,11 +1862,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let mut data_version = self.store.data_version()?;
         let mut matched = HashSet::new();
-        let resumable = state
-            .run
-            .as_ref()
-            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused));
-        let restart = if let Some(run) = resumable {
+        let restart = if let Some(run) = Self::resumable_pass(state, options, stale) {
             add_matches(&mut matched, self.store.scope_issues(key, run.generation)?)?;
             // Resume a budget-limited search across TTL expiry only if it needs more rows.
             stale && matched.len() as u64 >= target
