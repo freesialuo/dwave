@@ -734,18 +734,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         warnings.extend(resolution);
         let mut budget_reached = false;
 
-        let pending = if options.freshness == Freshness::Offline {
-            None
-        } else {
-            let snapshot = self.store.read_snapshot()?;
-            let plan = self.plan(program_id, repo_id.clone(), filter, options)?;
-            let key = scope_key(&plan)?;
-            let initial = self.store.scope_state(&key)?.unwrap_or_default();
-            let needed = self.needs_sync(&key, &plan, &initial, filter, options, now)?;
+        // On a cache hit, keep the selection and its rows in one snapshot.
+        let mut snapshot = self.store.read_snapshot()?;
+        let (mut plan, mut key, mut initial) =
+            self.listing_plan(program_id, repo_id.clone(), filter, options)?;
+        if options.freshness != Freshness::Offline
+            && self.needs_sync(&key, &plan, &initial, filter, options, now)?
+        {
             snapshot.commit()?;
-            needed.then_some((plan, key, initial))
-        };
-        if let Some((plan, key, initial)) = pending {
+            let mut lock_busy = false;
             if let Some(_guard) = self.store.lock_scope(&key, SCOPE_LOCK_WAIT)? {
                 let mut state = self.store.scope_state(&key)?.unwrap_or_default();
                 let changed_while_waiting = state != initial;
@@ -759,7 +756,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     options
                 };
                 if self.needs_sync(&key, &plan, &state, filter, effective, now)? {
-                    partial |= match plan.mode {
+                    budget_reached = match plan.mode {
                         Mode::Passthrough => {
                             !self.passthrough(&key, &plan.remote, &mut state, filter, effective)?
                         }
@@ -767,25 +764,37 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                             !self.sync_scope(&key, &plan.remote, &mut state, effective)?
                         }
                     };
-                    if partial {
-                        budget_reached = true;
-                        warnings.push("request budget reached; the next run can continue from the cached cursor".into());
-                    }
                 }
             } else {
+                lock_busy = true;
+            }
+
+            // Work outside the snapshot may advance either the original
+            // prefix or a compatible listing. Select the result again.
+            snapshot = self.store.read_snapshot()?;
+            let (next_plan, next_key, next_state) =
+                self.listing_plan(program_id, repo_id, filter, options)?;
+            let completed_since_selection = next_state.as_of.is_some()
+                && next_state.run.is_none()
+                && (next_key != key
+                    || next_state.generation != initial.generation
+                    || next_state.as_of != initial.as_of
+                    || initial.run.is_some());
+            if completed_since_selection {
+                budget_reached = false;
+            } else if budget_reached {
+                partial = true;
+                warnings.push(
+                    "request budget reached; the next run can continue from the cached cursor"
+                        .into(),
+                );
+            } else if lock_busy {
                 partial = true;
                 warnings
                     .push("another process is syncing this scope; serving cached results".into());
             }
+            (plan, key, initial) = (next_plan, next_key, next_state);
         }
-
-        // A concurrent sync can advance the requested prefix, complete a
-        // broader listing, or replace its membership. Replan from the original
-        // filter and read its rows together after any network work.
-        let snapshot = self.store.read_snapshot()?;
-        let mut plan = self.plan(program_id, repo_id, filter, options)?;
-        let key = scope_key(&plan)?;
-        let initial = self.store.scope_state(&key)?.unwrap_or_default();
         plan.estimated_requests = initial.estimated_requests;
         let alternate = self.offline_listing(&plan, &initial, options.freshness)?;
         let reused_cache = alternate.is_some();
@@ -1005,6 +1014,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             _ => Ok(None),
         }
+    }
+
+    fn listing_plan(
+        &self,
+        program_id: &str,
+        repo_id: Option<String>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<(Plan, String, ScopeState)> {
+        let plan = self.plan(program_id, repo_id, filter, options)?;
+        let key = scope_key(&plan)?;
+        let state = self.store.scope_state(&key)?.unwrap_or_default();
+        Ok((plan, key, state))
     }
 
     fn plan(
@@ -1525,22 +1547,149 @@ mod listing_snapshot_tests {
     use super::*;
     use crate::gateway::Gateway;
     use crate::source::HttpWaveSource;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use serde_json::json;
     use std::sync::Arc;
 
-    #[test]
-    fn title_search_compares_the_prefix_and_completed_scope_in_one_snapshot() -> Result<()> {
+    fn snapshot_fixture() -> Result<(Store, Store, Filter, HttpWaveSource)> {
         let path = std::env::current_exe()?
-            .with_file_name(format!("listing-planning-{}.db", rand::random::<u64>()));
-        let mut reader = Store::open(&path)?;
-        let mut writer = Store::open(&path)?;
-        let now = Utc::now();
-        reader.save_program("stellar", &json!({"id":"program"}), now)?;
+            .with_file_name(format!("listing-refresh-{}.db", rand::random::<u64>()));
+        let reader = Store::open(&path)?;
+        reader.save_program("stellar", &json!({"id":"program"}), Utc::now())?;
         let filter = Filter {
             search: Some("needle".into()),
             ..Filter::default()
         };
+        let source = HttpWaveSource::new(Arc::new(Gateway::new(0, Default::default())?));
+        Ok((reader, Store::open(path)?, filter, source))
+    }
+
+    #[test]
+    fn cached_title_search_keeps_its_snapshot_when_a_full_refresh_starts() -> Result<()> {
+        let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+        let broad = scope_key(&filter.plan("program".into(), None, Sort::Updated, true))?;
+        let now = Utc::now();
+        let mut state = ScopeState {
+            generation: 1,
+            as_of: Some(now),
+            ..ScopeState::default()
+        };
+        let row = json!({"id":"match","title":"needle","state":"open"});
+        writer.commit_page(
+            &broad,
+            "program",
+            std::slice::from_ref(&row),
+            (1, 0),
+            &state,
+            now,
+        )?;
+        let writer_key = broad.clone();
+        let mut reads = 0;
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "sync_state",
+                    column_name: "state_json"
+                }
+            ) {
+                reads += 1;
+                if reads == 3 {
+                    state.run = Some(Scan::new(ScanKind::Full, &state));
+                    writer.save_scope_state(&writer_key, &state, now).unwrap();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let result = Engine::new(&mut reader, &source, EngineConfig::default()).list(
+            "stellar",
+            &filter,
+            ListingOptions::default(),
+        )?;
+        assert!(reader.scope_state(&broad)?.unwrap().run.is_some());
+        assert_eq!(result.data, [row]);
+        assert_eq!(result.total, 1);
+        assert!(result.total_exact && !result.partial);
+        Ok(())
+    }
+
+    #[test]
+    fn completed_title_search_drops_obsolete_budget_and_lock_warnings() -> Result<()> {
+        for (lock_busy, stale_program) in [(false, false), (true, false), (false, true)] {
+            let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+            let key = scope_key(&filter.plan("program".into(), None, Sort::Updated, true))?;
+            let mut guard = if lock_busy {
+                writer.lock_scope(&key, Duration::ZERO)?
+            } else {
+                None
+            };
+            assert_eq!(guard.is_some(), lock_busy);
+            let row = json!({"id":"finished","title":"needle","state":"open"});
+            let fetched = row.clone();
+            let mut begins = 0;
+            reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    begins += 1;
+                    if begins == 2 {
+                        let now = Utc::now();
+                        let state = ScopeState {
+                            generation: 1,
+                            as_of: Some(now),
+                            ..ScopeState::default()
+                        };
+                        writer
+                            .commit_page(
+                                &key,
+                                "program",
+                                std::slice::from_ref(&fetched),
+                                (1, 0),
+                                &state,
+                                now,
+                            )
+                            .unwrap();
+                        drop(guard.take());
+                    }
+                }
+                Authorization::Allow
+            }))?;
+            let options = ListingOptions {
+                sync: true,
+                ..ListingOptions::default()
+            };
+            let mut config = EngineConfig::default();
+            if stale_program {
+                config.program_ttl = Duration::ZERO;
+            }
+            let result =
+                Engine::new(&mut reader, &source, config).list("stellar", &filter, options)?;
+            assert_eq!(result.data, [row]);
+            assert_eq!(result.partial, stale_program, "{:?}", result.warnings);
+            assert_eq!(result.total_exact, !stale_program);
+            if stale_program {
+                assert!(result
+                    .warnings
+                    .iter()
+                    .any(|message| message.contains("before refreshing program")));
+                assert!(result
+                    .warnings
+                    .iter()
+                    .all(|message| message.contains("program")));
+            } else {
+                assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn title_search_compares_the_prefix_and_completed_scope_in_one_snapshot() -> Result<()> {
+        let (mut reader, mut writer, filter, source) = snapshot_fixture()?;
+        let now = Utc::now();
         let key = |forced| scope_key(&filter.plan("program".into(), None, Sort::Updated, forced));
         let prefix_key = key(false)?;
         let broad_key = key(true)?;
@@ -1563,26 +1712,13 @@ mod listing_snapshot_tests {
         // up the broad scope. Its scan started before the newest prefix row.
         let start = now + TimeDelta::milliseconds(1);
         let observed = start + TimeDelta::milliseconds(1);
-        let mut checked_cached_matches = false;
         let mut state_reads = 0;
         reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if matches!(
-                ctx.action,
-                AuthAction::Read {
-                    table_name: "scope_membership",
-                    ..
-                }
-            ) {
-                checked_cached_matches = true;
-            }
             if let AuthAction::Read {
                 table_name: "sync_state",
                 column_name: "state_json",
             } = ctx.action
             {
-                if !checked_cached_matches {
-                    return Authorization::Allow;
-                }
                 state_reads += 1;
                 if state_reads == 2 {
                     prefix.last_page_at = Some(observed);
@@ -1609,7 +1745,6 @@ mod listing_snapshot_tests {
             }
             Authorization::Allow
         }))?;
-        let source = HttpWaveSource::new(Arc::new(Gateway::new(0, Default::default())?));
         let listing = Engine::new(&mut reader, &source, EngineConfig::default()).list(
             "stellar",
             &filter,
