@@ -666,8 +666,8 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
 #[test]
 fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     use wave_core::{
-        engine::{Engine, EngineConfig, Freshness},
-        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+        engine::{Engine, EngineConfig, Freshness, RepoOptions},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
     };
 
     struct Source;
@@ -696,7 +696,8 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
             assert_eq!(program_id, "stellar-id");
             assert_eq!(query.search.as_deref(), Some("project"));
             assert_eq!(query.languages, ["rust"]);
-            assert_eq!(query.sort, Some(RepoSort::Issues));
+            // The whole matching catalogue is fetched, whatever the page size.
+            assert_eq!((query.limit, query.page), (100, 1));
             let record = |id: &str, name: &str, issues: u64, languages: Value| {
                 json!({
                     "id": format!("program-repo-{id}"),
@@ -721,8 +722,8 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
                         json!({ "CSS": 5, "Rust": 900, "TypeScript": 100 }),
                     ),
                 ],
-                total: Some(7),
-                next_cursor: Some("2".into()),
+                total: Some(2),
+                next_cursor: None,
             })
         }
     }
@@ -731,18 +732,15 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     {
         let mut store = fixture.store();
         let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
-        engine.program("stellar", Freshness::Fresh).unwrap();
         engine
             .repos(
-                "stellar-id",
-                &RepoQuery {
+                "stellar",
+                &RepoOptions {
+                    freshness: Freshness::Fresh,
                     search: Some("project".into()),
                     languages: vec!["Rust".into()],
-                    sort: Some(RepoSort::Issues),
-                    limit: 20,
-                    page: 1,
+                    ..RepoOptions::default()
                 },
-                Freshness::Fresh,
             )
             .unwrap();
     }
@@ -760,12 +758,19 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     let stdout = String::from_utf8_lossy(&human.stdout);
     let lines: Vec<_> = stdout.lines().collect();
     assert!(lines[0].starts_with("REPO"), "{stdout}");
-    assert!(lines[0].contains("OPEN") && lines[0].contains("POINTS LEFT"));
+    assert!(
+        lines[0].contains(" ALL OPEN AVAILABLE WEIGHTED PTS POINTS LEFT "),
+        "{stdout}"
+    );
     assert!(lines[0].contains(" MULT  LANGUAGES "));
     assert!(lines[0].ends_with("TAGS"));
     assert!(lines[1].starts_with("org/project "), "{stdout}");
-    assert!(lines[1].contains(" 19 "));
-    assert!(lines[1].contains("24400"));
+    // Wave's count and budget, with placeholders for the available issues
+    // that no synced scope has counted yet.
+    assert_eq!(
+        lines[1].split_whitespace().take(5).collect::<Vec<_>>(),
+        ["org/project", "19", "-", "-", "24400"]
+    );
     assert!(lines[1].contains("  Rust, TypeScript, CSS "), "{stdout}");
     // Records without a multiplier or tags show placeholders.
     assert!(lines[1].ends_with(" -"), "{stdout}");
@@ -776,20 +781,32 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     );
     assert_eq!(
         lines[3],
-        "Page 1 of 1 · 2 of 7 repositories · use one with: dwave issues --repo OWNER/REPO"
+        "Page 1 of 1 · 2 of 2 repositories · use one with: dwave issues --repo OWNER/REPO"
     );
+    // One hint says which command fills the placeholders, and its cost.
+    const HINT: &str = "available-issue counts are unknown until that scope is synced; run: dwave sync --unassigned --no-pr --program stellar (1 request per 100 available issues)";
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(stderr.matches("Warning: ").count(), 1, "{stderr}");
+    assert!(stderr.contains(&format!("Warning: {HINT}\n")), "{stderr}");
+    assert!(!stderr.contains("Partial results"), "{stderr}");
 
     let mut json_args = args.to_vec();
     json_args.push("--json");
     let listing = envelope(&fixture.run(&json_args), 0);
     assert_eq!(listing["meta"]["program"], "stellar");
     assert_eq!(listing["meta"]["partial"], false);
+    assert_eq!(listing["meta"]["warnings"], json!([HINT]));
     assert_eq!(
         listing["page"],
-        json!({ "page": 1, "limit": 20, "total": 7, "pages": 1, "next_page": null })
+        json!({ "page": 1, "limit": 20, "total": 2, "pages": 1, "next_page": null })
     );
     assert_eq!(listing["data"][0]["repo"]["id"], "project-id");
     assert_eq!(listing["data"][0]["futureField"], "preserved");
+    // Unknown availability is an explicit null, not a missing field or a zero.
+    assert_eq!(
+        listing["data"][0].get("dwave_available"),
+        Some(&Value::Null)
+    );
     assert_eq!(
         listing["data"][1]["repo"]["gitHubRepoFullName"],
         "org/project-docs-with-a-name-longer-than-forty-characters"
@@ -806,11 +823,16 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[1]["data"][0]["repo"]["id"], "small-id");
 
+    // The cached catalogue serves any sort key and page size.
+    let mut resorted = args.to_vec();
+    resorted.extend(["--sort", "stars", "--limit", "1", "--json"]);
+    let resorted = envelope(&fixture.run(&resorted), 0);
+    assert_eq!(resorted["meta"]["partial"], false);
+    assert_eq!(resorted["page"]["total"], 2);
+    assert_eq!(resorted["page"]["next_page"], 2);
+
     // A different query is not cached; offline reports that instead of guessing.
-    let uncached = envelope(
-        &fixture.run(&["repos", "--sort", "stars", "--offline", "--json"]),
-        0,
-    );
+    let uncached = envelope(&fixture.run(&["repos", "--offline", "--json"]), 0);
     assert_eq!(uncached["data"], json!([]));
     assert_eq!(uncached["meta"]["partial"], true);
 
@@ -820,10 +842,10 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
 }
 
 #[test]
-fn repos_without_a_wave_total_keep_paging_while_wave_reports_more() {
+fn repos_without_a_wave_total_page_over_the_whole_fetched_catalogue() {
     use wave_core::{
-        engine::{Engine, EngineConfig, Freshness},
-        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+        engine::{Engine, EngineConfig, Freshness, RepoOptions},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
     };
 
     struct Source;
@@ -845,12 +867,14 @@ fn repos_without_a_wave_total_keep_paging_while_wave_reports_more() {
         }
 
         fn program_repos(&self, _: &str, query: &RepoQuery) -> anyhow::Result<Page<Value>> {
-            // A full first page with no total; Wave still reports a next page.
-            let data = (0..query.limit)
-                .map(|index| {
+            // Three pages with no total; Wave only reports whether more follow.
+            assert!(query.page <= 3, "the catalogue ends at Wave's last page");
+            let data = (0..2)
+                .map(|slot| {
+                    let index = (query.page - 1) * 2 + slot;
                     json!({
                         "id": format!("program-repo-{index}"),
-                        "issueCount": 10,
+                        "issueCount": index,
                         "repo": { "gitHubRepoFullName": format!("org/repo-{index}") },
                     })
                 })
@@ -858,7 +882,7 @@ fn repos_without_a_wave_total_keep_paging_while_wave_reports_more() {
             Ok(Page {
                 data,
                 total: None,
-                next_cursor: Some("2".to_owned()),
+                next_cursor: (query.page < 3).then(|| (query.page + 1).to_string()),
             })
         }
     }
@@ -867,44 +891,57 @@ fn repos_without_a_wave_total_keep_paging_while_wave_reports_more() {
     {
         let mut store = fixture.store();
         let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
-        engine.program("stellar", Freshness::Fresh).unwrap();
-        engine
-            .repos(
-                "stellar-id",
-                &RepoQuery {
-                    sort: Some(RepoSort::Issues),
-                    limit: 2,
-                    page: 1,
-                    ..RepoQuery::default()
-                },
-                Freshness::Fresh,
-            )
-            .unwrap();
+        let options = RepoOptions {
+            freshness: Freshness::Fresh,
+            ..RepoOptions::default()
+        };
+        engine.repos("stellar", &options).unwrap();
     }
     let first = envelope(
-        &fixture.run(&[
-            "repos",
-            "--limit",
-            "2",
-            "--sort",
-            "issues",
-            "--offline",
-            "--json",
-        ]),
+        &fixture.run(&["repos", "--limit", "2", "--offline", "--json"]),
         0,
     );
-    assert_eq!(first["page"]["next_page"], 2);
-    assert_eq!(first["page"]["pages"], 2);
+    assert_eq!(
+        first["page"],
+        json!({ "page": 1, "limit": 2, "total": 6, "pages": 3, "next_page": 2 })
+    );
+    // The busiest repositories came last from Wave and are listed first.
+    assert_eq!(first["data"][0]["repo"]["gitHubRepoFullName"], "org/repo-5");
+    assert_eq!(first["meta"]["partial"], false);
 }
 
 #[test]
 fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
     use wave_core::{
-        engine::{Engine, EngineConfig, Freshness},
-        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+        engine::{Engine, EngineConfig, Freshness, RepoOptions},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
     };
 
-    const TOTAL: u64 = 5;
+    // Wave pins a repository ahead of its sort key, so its pages are not the
+    // globally sorted ones: the busiest repository arrives on the last page.
+    const WAVE_ORDER: [u64; 5] = [3, 1, 4, 2, 0];
+    fn record(index: u64) -> Value {
+        json!({
+            "id": format!("program-repo-{index}"),
+            "issueCount": 10 - index,
+            "pointsRemaining": 1000,
+            "pointsMultiplier": if index == 2 { json!(2) } else { json!(null) },
+            "repo": {
+                "id": format!("repo-{index}"),
+                "gitHubRepoFullName": format!("org/repo-{index}"),
+                "languages": { "Rust": 10 },
+                "tags": if index == 2 {
+                    json!([
+                        { "id": "t1", "name": "Build On Stellar Hackathon - IBW 2026", "color": "#000", "imageUrl": null },
+                        { "id": "t2", "name": "DeFi", "color": "#fff", "imageUrl": null },
+                    ])
+                } else {
+                    json!([])
+                },
+            },
+        })
+    }
+
     struct Source;
     impl WaveSource for Source {
         fn program(&self, slug: &str) -> anyhow::Result<Program> {
@@ -929,36 +966,18 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
             query: &RepoQuery,
         ) -> anyhow::Result<Page<Value>> {
             assert_eq!(program_id, "stellar-id");
-            assert_eq!(query.limit, 2);
-            let first = u64::from(query.page - 1) * 2;
-            let data = (first..(first + 2).min(TOTAL))
-                .map(|index| {
-                    json!({
-                        "id": format!("program-repo-{index}"),
-                        "issueCount": 10 - index,
-                        "pointsRemaining": 1000,
-                        "pointsMultiplier": if index == 2 { json!(2) } else { json!(null) },
-                        "repo": {
-                            "id": format!("repo-{index}"),
-                            "gitHubRepoFullName": format!("org/repo-{index}"),
-                            "languages": { "Rust": 10 },
-                            "tags": if index == 2 {
-                                json!([
-                                    { "id": "t1", "name": "Build On Stellar Hackathon - IBW 2026", "color": "#000", "imageUrl": null },
-                                    { "id": "t2", "name": "DeFi", "color": "#fff", "imageUrl": null },
-                                ])
-                            } else {
-                                json!([])
-                            },
-                        },
-                    })
-                })
-                .collect::<Vec<_>>();
+            // This Wave serves two repositories per page.
+            let first = (query.page as usize - 1) * 2;
+            let data: Vec<_> = WAVE_ORDER
+                .iter()
+                .skip(first)
+                .take(2)
+                .map(|index| record(*index))
+                .collect();
             Ok(Page {
                 data,
-                total: Some(TOTAL),
-                next_cursor: (u64::from(query.page) * 2 < TOTAL)
-                    .then(|| (query.page + 1).to_string()),
+                total: Some(WAVE_ORDER.len() as u64),
+                next_cursor: (first + 2 < WAVE_ORDER.len()).then(|| (query.page + 1).to_string()),
             })
         }
     }
@@ -967,21 +986,11 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
     {
         let mut store = fixture.store();
         let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
-        engine.program("stellar", Freshness::Fresh).unwrap();
-        for page in [2, 3, 4] {
-            engine
-                .repos(
-                    "stellar-id",
-                    &RepoQuery {
-                        sort: Some(RepoSort::Issues),
-                        limit: 2,
-                        page,
-                        ..RepoQuery::default()
-                    },
-                    Freshness::Fresh,
-                )
-                .unwrap();
-        }
+        let options = RepoOptions {
+            freshness: Freshness::Fresh,
+            ..RepoOptions::default()
+        };
+        engine.repos("stellar", &options).unwrap();
     }
     let run = |page: &str, json: bool| {
         let mut args = vec!["repos", "--limit", "2", "--page", page, "--offline"];
@@ -991,6 +1000,14 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         fixture.run(&args)
     };
 
+    // Page 2 continues exactly where page 1 stopped.
+    let first = envelope(&run("1", true), 0);
+    assert_eq!(first["data"][0], {
+        let mut top = record(0);
+        top["dwave_available"] = Value::Null;
+        top
+    });
+    assert_eq!(first["data"][1]["repo"]["gitHubRepoFullName"], "org/repo-1");
     let second = envelope(&run("2", true), 0);
     assert_eq!(
         second["page"],
@@ -1004,9 +1021,16 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["org/repo-2", "org/repo-3"]);
-    // JSON keeps Wave's record untouched.
-    assert_eq!(second["data"][0]["pointsMultiplier"], 2);
-    assert_eq!(second["data"][0]["repo"]["tags"][1]["name"], "DeFi");
+    // JSON keeps Wave's record and adds exactly one field to it.
+    let mut wave_record = second["data"][0].clone();
+    assert_eq!(
+        wave_record
+            .as_object_mut()
+            .unwrap()
+            .remove("dwave_available"),
+        Some(Value::Null)
+    );
+    assert_eq!(wave_record, record(2));
 
     let human = run("2", false);
     assert_status(&human, 0);
@@ -1043,6 +1067,136 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
     );
 
     assert_status(&run("0", false), 2);
+}
+
+#[test]
+fn repos_show_and_sort_by_available_issues_from_the_synced_scope() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, RepoOptions},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
+    };
+
+    const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, _: &str) -> anyhow::Result<Program> {
+            anyhow::bail!("the program is already cached")
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            anyhow::bail!("a plain repository listing never syncs issues")
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+
+        fn program_repos(&self, _: &str, _: &RepoQuery) -> anyhow::Result<Page<Value>> {
+            let record = |name: &str, id: Value, open: u64| {
+                json!({
+                    "id": format!("program-repo-{name}"),
+                    "issueCount": open,
+                    "pointsRemaining": 5000,
+                    "repo": { "id": id, "gitHubRepoFullName": name },
+                })
+            };
+            Ok(Page {
+                data: vec![
+                    // Wave counts every open issue, taken or not.
+                    record("org/idle", json!("org/idle-id"), 90),
+                    record("org/project", json!("org/project-id"), 40),
+                    // Without a UUID the repository still joins by its name.
+                    record(&LONG.to_uppercase(), Value::Null, 7),
+                ],
+                total: Some(3),
+                next_cursor: None,
+            })
+        }
+    }
+
+    let fixture = synced_unassigned_scope("repos-available");
+    {
+        let mut store = fixture.store();
+        let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
+        engine.repos("stellar", &RepoOptions::default()).unwrap();
+    }
+
+    let human = fixture.run(&["repos", "--offline"]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    let cells = |line: &str| {
+        line.split_whitespace()
+            .take(5)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // REPO, ALL OPEN, AVAILABLE, WEIGHTED PTS, POINTS LEFT.
+    assert_eq!(cells(lines[1]), ["org/idle", "90", "0", "0", "5000"]);
+    assert_eq!(cells(lines[2]), ["org/project", "40", "2", "700", "5000"]);
+    assert_eq!(
+        cells(lines[3]),
+        [LONG.to_uppercase().as_str(), "7", "1", "450", "5000"]
+    );
+    // A name over 40 characters widens the column for the header and all rows.
+    for line in &lines[1..4] {
+        assert_eq!(line.find(" 5000 "), lines[1].find(" 5000 "), "{stdout}");
+    }
+    assert_eq!(
+        lines[0].find("POINTS LEFT").map(|start| start + 11),
+        lines[1].find(" 5000 ").map(|start| start + 5),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(!stderr.contains("Warning"), "{stderr}");
+
+    let ranked = envelope(
+        &fixture.run(&["repos", "--sort", "available", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(ranked["meta"]["partial"], false);
+    assert_eq!(ranked["meta"]["warnings"], json!([]));
+    let names: Vec<_> = ranked["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["org/project", &LONG.to_uppercase(), "org/idle"]);
+    let available = &ranked["data"][0]["dwave_available"];
+    assert_eq!(available["issues"], 2);
+    assert_eq!(available["points"], 600);
+    assert_eq!(available["weighted_points"], 700);
+    assert!(available["as_of"].is_string());
+    assert_eq!(available.as_object().unwrap().len(), 4);
+    assert_eq!(ranked["data"][2]["dwave_available"]["issues"], 0);
+
+    let weighted = envelope(
+        &fixture.run(&[
+            "repos",
+            "--sort",
+            "weighted",
+            "--limit",
+            "1",
+            "--page",
+            "2",
+            "--offline",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(
+        weighted["data"][0]["dwave_available"]["weighted_points"],
+        450
+    );
+    assert_eq!(
+        weighted["page"],
+        json!({ "page": 2, "limit": 1, "total": 3, "pages": 3, "next_page": 3 })
+    );
 }
 
 /// Seeds the cache the way `dwave sync --scope unassigned` would.

@@ -1,7 +1,11 @@
 use crate::filter::{
     github_issue_number, issue_time, repo_name, Filter, Mode, NextSync, Plan, Sort,
 };
-use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
+use crate::repos::{self, available_filter, Availability, RepoOrder};
+use crate::rollup::group_by_repo;
+use crate::source::{
+    BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource, PAGE_LIMIT,
+};
 use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -178,15 +182,54 @@ pub struct Listing {
     pub plan: Plan,
 }
 
-/// One page of Wave program-repository records, kept verbatim.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RepoPage {
+/// What [`Engine::repos`] lists: one locally sorted page of every repository
+/// matching `search` and `languages`.
+#[derive(Debug, Clone)]
+pub struct RepoOptions {
+    pub freshness: Freshness,
+    /// Wave's fuzzy match over repository names and descriptions.
+    pub search: Option<String>,
+    /// Primary languages; Wave matches any of them.
+    pub languages: Vec<String>,
+    pub sort: RepoOrder,
+    pub limit: u32,
+    /// One-based page of the sorted catalogue.
+    pub page: u32,
+}
+
+impl Default for RepoOptions {
+    fn default() -> Self {
+        Self {
+            freshness: Freshness::Default,
+            search: None,
+            languages: Vec::new(),
+            sort: RepoOrder::default(),
+            limit: 20,
+            page: 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RepoListing {
+    /// Wave program-repository records, verbatim apart from the added
+    /// [`repos::AVAILABLE_FIELD`].
     pub data: Vec<Value>,
-    pub total: Option<u64>,
-    /// Wave reported another page; the only continuation signal when it
-    /// omits the total.
-    #[serde(default)]
-    pub has_next: bool,
+    pub as_of: Option<DateTime<Utc>>,
+    pub partial: bool,
+    pub warnings: Vec<String>,
+    /// Repositories that were sorted, across every page.
+    pub total: u64,
+}
+
+/// A program's repositories for one search and language set, in fetch order.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RepoCatalogue {
+    data: Vec<Value>,
+    /// Wave's own count of matching repositories.
+    total: Option<u64>,
+    /// Upstream pages fetched so far; an unfinished fetch resumes after them.
+    pages: u32,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -256,19 +299,116 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(cached_value(cached, Vec::new(), false, "waves", ttl, now))
     }
 
-    /// One page of a program's repositories, cached for the listing TTL.
-    /// Every returned repository also teaches the store its UUID for `--repo`.
-    pub fn repos(
-        &mut self,
-        program_id: &str,
-        query: &RepoQuery,
-        freshness: Freshness,
-    ) -> Result<Refresh<RepoPage>> {
+    /// One page of a program's repositories, sorted over the whole matching
+    /// catalogue. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
+    /// available-issue scope; only an availability sort key may sync that
+    /// scope, so every other listing costs the catalogue requests alone.
+    pub fn repos(&mut self, program_slug: &str, options: &RepoOptions) -> Result<RepoListing> {
         ensure!(
-            (1..=PAGE_LIMIT).contains(&query.limit) && query.page > 0,
+            (1..=PAGE_LIMIT).contains(&options.limit) && options.page > 0,
             "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
         );
-        let mut languages: Vec<_> = query
+        let program = self.program(program_slug, options.freshness)?;
+        let program_id = program.data["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Wave response is missing an ID")
+            .context("program response missing its ID")?
+            .to_owned();
+        let catalogue = self.repo_catalogue(&program_id, options)?;
+        let mut partial = program.partial || catalogue.partial;
+        let mut warnings = program.warnings;
+        warnings.extend(catalogue.warnings);
+        let mut data = catalogue.data.data;
+        if let Some(total) = catalogue.data.total.filter(|_| !catalogue.partial) {
+            let listed = data.len() as u64;
+            if listed < total {
+                warnings.push(format!(
+                    "Wave counts {total} matching repositories but listed {listed}; its pages may have shifted during the fetch, so rerun with --fresh to list them again"
+                ));
+            }
+        }
+
+        let ranked = options.sort.needs_availability();
+        let scope = ListingOptions {
+            freshness: if ranked {
+                options.freshness
+            } else {
+                Freshness::Offline
+            },
+            all: true,
+            ..ListingOptions::default()
+        };
+        let available = self
+            .list(program_slug, &available_filter(), scope)
+            .context("could not sync the available issues that rank the repositories")?;
+        let slug = program_slug.trim().to_ascii_lowercase();
+        let sync = format!("dwave sync --unassigned --no-pr --program {slug}");
+        // An unfinished scope undercounts, so only a complete one is joined.
+        let rollup = available
+            .as_of
+            .filter(|_| !available.partial)
+            .map(|as_of| Availability::new(&group_by_repo(&available.data), as_of));
+        match &rollup {
+            Some(_) if is_stale(available.as_of, self.config.listing_ttl, Utc::now()) => {
+                let as_of = available.as_of.map_or_else(String::new, |as_of| {
+                    as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
+                });
+                warnings.push(format!(
+                    "available-issue counts are as of {as_of}; refresh them with: {sync}"
+                ));
+            }
+            Some(_) => {}
+            None if ranked => {
+                partial = true;
+                warnings.extend(
+                    available
+                        .warnings
+                        .iter()
+                        .map(|warning| format!("available issues: {warning}")),
+                );
+                warnings.push(format!(
+                    "repositories are not ranked by available issues because that scope is not completely synced; rerun to continue, or run: {sync}"
+                ));
+            }
+            None => {
+                let cost = available.plan.estimated_requests.map_or_else(
+                    || "1 request per 100 available issues".to_owned(),
+                    |pages| format!("about {} requests", pages + 1),
+                );
+                warnings.push(format!(
+                    "available-issue counts are unknown until that scope is synced; run: {sync} ({cost})"
+                ));
+            }
+        }
+        Availability::annotate(rollup.as_ref(), &mut data);
+        repos::sort(&mut data, options.sort);
+        let total = data.len() as u64;
+        let offset = usize::try_from(u64::from(options.page - 1) * u64::from(options.limit))
+            .unwrap_or(usize::MAX);
+        Ok(RepoListing {
+            data: data
+                .into_iter()
+                .skip(offset)
+                .take(options.limit as usize)
+                .collect(),
+            as_of: catalogue.as_of,
+            partial,
+            warnings,
+            total,
+        })
+    }
+
+    /// Every repository matching the options' search and languages. Wave pins
+    /// some repositories ahead of its `sortBy` key, so no upstream page is a
+    /// globally sorted one: all of them are fetched and cached together for
+    /// the listing TTL, independent of sort, limit, and page.
+    fn repo_catalogue(
+        &mut self,
+        program_id: &str,
+        options: &RepoOptions,
+    ) -> Result<Refresh<RepoCatalogue>> {
+        let mut languages: Vec<_> = options
             .languages
             .iter()
             .map(|language| language.trim().to_lowercase())
@@ -276,57 +416,116 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .collect();
         languages.sort_unstable();
         languages.dedup();
-        let query = RepoQuery {
-            search: query
+        let mut query = RepoQuery {
+            search: options
                 .search
                 .as_deref()
                 .map(str::trim)
                 .filter(|search| !search.is_empty())
                 .map(str::to_owned),
             languages,
-            ..query.clone()
+            // The key only fixes the fetch order: the busiest repositories
+            // come first, should the budget run out before the last page.
+            sort: Some(RepoSort::Issues),
+            limit: PAGE_LIMIT,
+            page: 1,
         };
-        let key = serde_json::to_string(&(program_id, &query))?;
-        let cached: Option<Cached<RepoPage>> = self.store.cached_repo_listing(&key)?;
+        let key = |kind: &str| {
+            serde_json::to_string(&(kind, program_id, &query.search, &query.languages))
+        };
+        let (key, unfinished_key) = (key("catalogue")?, key("unfinished-catalogue")?);
+        let cached: Option<Cached<RepoCatalogue>> = self.store.cached_repo_listing(&key)?;
+        let mut unfinished: Option<Cached<RepoCatalogue>> =
+            self.store.cached_repo_listing(&unfinished_key)?;
         let now = Utc::now();
         let ttl = self.config.listing_ttl;
+        let mut budget = false;
         let as_of = cached.as_ref().map(|value| value.fetched_at);
-        if freshness.allows_fetch(as_of, ttl, now) {
-            match self.request(|source| source.program_repos(program_id, &query)) {
-                Some(result) => {
-                    let page = result?;
-                    let mut data = page.data;
-                    // Wave ignores sortBy=issueCount while searching; order the
-                    // page locally so every sort key behaves the same way.
-                    if let Some(sort) = query.sort {
-                        data.sort_by_key(|record| std::cmp::Reverse(sort.value(record)));
+        if options.freshness.allows_fetch(as_of, ttl, now) {
+            // Pages fetched within one TTL belong to the same listing, so a
+            // budget-limited fetch continues instead of starting over.
+            let resumed = unfinished
+                .take_if(|progress| {
+                    options.freshness != Freshness::Fresh
+                        && !is_stale(Some(progress.fetched_at), ttl, now)
+                })
+                .map(|progress| (progress.data, progress.fetched_at));
+            let (mut catalogue, started_at) =
+                resumed.unwrap_or_else(|| (RepoCatalogue::default(), now));
+            let mut seen: HashSet<String> =
+                catalogue.data.iter().filter_map(repo_identity).collect();
+            let finished = loop {
+                query.page = catalogue.pages + 1;
+                let Some(result) = self.request(|source| source.program_repos(program_id, &query))
+                else {
+                    break Ok(false);
+                };
+                let page = match result {
+                    Ok(page) => page,
+                    Err(error) => break Err(error),
+                };
+                self.store
+                    .save_repo_ids(program_id, &page.data, Utc::now())?;
+                let listed = catalogue.data.len();
+                // Wave can move a repository to a later page between requests.
+                for record in page.data {
+                    if repo_identity(&record).is_none_or(|id| seen.insert(id)) {
+                        catalogue.data.push(record);
                     }
-                    let data = RepoPage {
-                        data,
-                        total: page.total,
-                        has_next: page.next_cursor.is_some(),
-                    };
-                    let now = Utc::now();
-                    self.store.save_repo_ids(program_id, &data.data, now)?;
-                    self.store.save_repo_listing(&key, &data, now)?;
-                    return Ok(Refresh::fetched(data, now));
                 }
-                None => {
-                    return Ok(cached_value(
-                        cached,
-                        RepoPage::default(),
-                        true,
-                        "repository listing",
-                        ttl,
-                        now,
-                    ))
+                catalogue.total = page.total.or(catalogue.total);
+                catalogue.pages += 1;
+                // A page without a new repository also ends a listing that
+                // never reports its last page.
+                if page.next_cursor.is_none() || catalogue.data.len() == listed {
+                    break Ok(true);
                 }
+            };
+            if matches!(finished, Ok(true)) {
+                self.store.save_repo_listing(&key, &catalogue, started_at)?;
+                self.store.delete_repo_listing(&unfinished_key)?;
+                return Ok(Refresh::fetched(catalogue, started_at));
+            }
+            if catalogue.pages > 0 {
+                self.store
+                    .save_repo_listing(&unfinished_key, &catalogue, started_at)?;
+                unfinished = Some(Cached {
+                    data: catalogue,
+                    fetched_at: started_at,
+                });
+            }
+            finished?;
+            budget = true;
+        }
+        // A complete catalogue, even a stale one, beats an unfinished fetch.
+        if cached.is_none() {
+            if let Some(progress) = unfinished.filter(|progress| !progress.data.data.is_empty()) {
+                let listed = progress.data.data.len();
+                let of_total = progress
+                    .data
+                    .total
+                    .map_or_else(String::new, |total| format!(" of {total}"));
+                let warning = if budget {
+                    format!(
+                        "request budget reached after listing {listed}{of_total} repositories; sorting and paging cover only those {listed}; rerun to continue, or raise --max-requests"
+                    )
+                } else {
+                    format!(
+                        "only {listed}{of_total} repositories of an unfinished listing are cached; sorting and paging cover only those {listed}"
+                    )
+                };
+                return Ok(Refresh {
+                    data: progress.data,
+                    as_of: Some(progress.fetched_at),
+                    partial: true,
+                    warnings: vec![warning],
+                });
             }
         }
         Ok(cached_value(
             cached,
-            RepoPage::default(),
-            false,
+            RepoCatalogue::default(),
+            budget,
             "repository listing",
             ttl,
             now,
@@ -1432,6 +1631,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             result => Some(result),
         }
     }
+}
+
+/// A program repository's identity across upstream pages.
+fn repo_identity(record: &Value) -> Option<String> {
+    [&record["repo"]["id"], &record["id"]]
+        .into_iter()
+        .find_map(|id| id.as_str().filter(|id| !id.is_empty()))
+        .map(str::to_owned)
 }
 
 fn lookup_refresh(data: Option<Value>, program: Refresh<Value>) -> Refresh<Option<Value>> {

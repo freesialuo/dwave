@@ -16,12 +16,14 @@ use wave_core::{
     config::{
         default_config_path, default_db_path, parse_duration, validate_slug, Config, ConfigFile,
     },
-    engine::{Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh},
+    engine::{
+        Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
+    },
     filter::Filter,
     gateway::{Gateway, HostPolicy},
     github::{GitHubClient, GitHubResult},
     rollup::group_by_repo,
-    source::{HttpWaveSource, RepoQuery},
+    source::HttpWaveSource,
     store::Store,
     watch::{WatchEntry, Watcher},
 };
@@ -269,39 +271,20 @@ impl<'a> App<'a> {
     }
 
     fn repos(&mut self, program: &str, args: &ReposArgs) -> Result<Report> {
-        let freshness = self.freshness;
-        let mut engine = self.engine();
-        let resolved = engine.program(program, freshness)?;
-        let id = issue_id(&resolved.data).context("program response missing its ID")?;
-        let query = RepoQuery {
+        let options = RepoOptions {
+            freshness: self.freshness,
             search: args.search.clone(),
             languages: args.languages.clone(),
-            sort: Some(args.sort.into()),
+            sort: args.sort.into(),
             limit: args.limit,
             page: args.page,
         };
-        let refresh = engine.repos(id, &query, freshness)?;
-        let count = refresh.data.data.len() as u64;
-        // Rows on a later page also prove the earlier pages were full.
-        let seen = if count == 0 {
-            0
-        } else {
-            u64::from(args.page - 1) * u64::from(args.limit) + count
-        };
-        let total = refresh.data.total.unwrap_or(seen).max(seen);
-        let mut report = Report::new(View::Repos, Value::Array(refresh.data.data), refresh.as_of)
-            .program(program);
-        let mut page = render::Page::new(args.page, args.limit, total);
-        // Without a total the seen rows are only a lower bound, so keep
-        // Wave's own continuation flag instead of stopping here.
-        if refresh.data.total.is_none() && refresh.data.has_next {
-            page.next_page = args.page.checked_add(1);
-            page.pages = page.pages.max(u64::from(args.page) + 1);
-        }
-        report.page = Some(page);
-        report.meta.partial = refresh.partial || resolved.partial;
-        report.meta.warnings = refresh.warnings;
-        report.meta.warnings.extend(resolved.warnings);
+        let listing = self.engine().repos(program, &options)?;
+        let mut report =
+            Report::new(View::Repos, Value::Array(listing.data), listing.as_of).program(program);
+        report.page = Some(render::Page::new(args.page, args.limit, listing.total));
+        report.meta.partial = listing.partial;
+        report.meta.warnings = listing.warnings;
         Ok(report)
     }
 

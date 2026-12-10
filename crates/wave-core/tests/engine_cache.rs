@@ -4,9 +4,12 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Duration;
-use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions};
+use wave_core::engine::{
+    Engine, EngineConfig, Freshness, Listing, ListingOptions, RepoListing, RepoOptions,
+};
 use wave_core::filter::{Bounds, Filter, Mode, NextSync, Sort};
-use wave_core::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource};
+use wave_core::repos::{available_filter, RepoOrder, AVAILABLE_FIELD};
+use wave_core::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource};
 use wave_core::store::Store;
 
 const PROGRAM: &str = "program";
@@ -1544,75 +1547,151 @@ fn offline_explain_and_multi_repo_filters_do_not_resolve_remotely() -> Result<()
     Ok(())
 }
 
-#[test]
-fn repo_listing_is_cached_sorted_and_teaches_repo_ids() -> Result<()> {
-    let mut store = Store::memory()?;
-    let listed = vec![
-        repo_record("small/repo", "small-id", 1, 50),
-        repo_record(REPO, REPO_UUID, 9, 5),
-        repo_record("mid/repo", "mid-id", 4, 0),
-    ];
-    let source = Fixture::new([
-        Reply::Repos {
-            search: Some("repo"),
-            page_number: 1,
-            limit: 3,
-            page: Page {
-                data: listed,
-                total: Some(12),
-                next_cursor: Some("2".into()),
-            },
+fn catalogue_page(
+    search: Option<&'static str>,
+    page_number: u32,
+    total: u64,
+    has_next: bool,
+    data: Vec<Value>,
+) -> Reply {
+    Reply::Repos {
+        search,
+        page_number,
+        limit: 100,
+        page: Page {
+            data,
+            total: Some(total),
+            next_cursor: has_next.then(|| (page_number + 1).to_string()),
         },
-        Reply::Program,
-        page(20, None, None, 1, vec![repo_issue("a", 5)]),
-    ]);
-    let query = RepoQuery {
-        search: Some("  repo ".into()),
-        languages: vec!["Rust".into(), "rust".into()],
-        sort: Some(RepoSort::Issues),
-        limit: 3,
-        page: 1,
-    };
-    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    let fetched = engine.repos(PROGRAM, &query, Freshness::Default)?;
-    let names: Vec<_> = fetched
-        .data
+    }
+}
+
+fn repo_names(listing: &RepoListing) -> Vec<&str> {
+    listing
         .data
         .iter()
         .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, [REPO, "mid/repo", "small/repo"]);
-    assert_eq!(fetched.data.total, Some(12));
-    assert!(!fetched.partial);
+        .collect()
+}
 
-    // Within the TTL, and offline, the listing is served from the cache.
-    let cached = engine.repos(PROGRAM, &query, Freshness::Default)?;
-    assert_eq!(cached.data.data, fetched.data.data);
+fn ranked_by(sort: RepoOrder) -> RepoOptions {
+    RepoOptions {
+        sort,
+        ..RepoOptions::default()
+    }
+}
+
+const SYNC_AVAILABLE: &str = "dwave sync --unassigned --no-pr --program stellar";
+
+#[test]
+fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() -> Result<()> {
+    let mut store = Store::memory()?;
+    // Wave pins a featured repository ahead of its sort key, and a repository
+    // can move to the next page between two requests.
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            Some("repo"),
+            1,
+            4,
+            true,
+            vec![
+                repo_record("featured/repo", "featured-id", 1, 50),
+                repo_record("mid/repo", "mid-id", 4, 0),
+            ],
+        ),
+        catalogue_page(
+            Some("repo"),
+            2,
+            4,
+            true,
+            vec![
+                repo_record("mid/repo", "mid-id", 4, 0),
+                repo_record(REPO, REPO_UUID, 9, 5),
+            ],
+        ),
+        catalogue_page(
+            Some("repo"),
+            3,
+            4,
+            false,
+            vec![repo_record("tied/repo", "tied-id", 4, 7)],
+        ),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let options = RepoOptions {
+        search: Some("  repo ".into()),
+        languages: vec!["Rust".into(), "rust".into()],
+        limit: 2,
+        ..RepoOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let first = engine.repos("stellar", &options)?;
+    assert_eq!(repo_names(&first), [REPO, "mid/repo"]);
+    assert_eq!(first.total, 4);
+    assert!(!first.partial);
+    // A plain listing never requests issues: availability is unknown, and one
+    // hint names the command that fills it in.
+    assert!(first
+        .data
+        .iter()
+        .all(|record| record[AVAILABLE_FIELD].is_null()));
     assert_eq!(
-        cached.as_of.map(|at| at.timestamp_millis()),
-        fetched.as_of.map(|at| at.timestamp_millis())
+        first.warnings,
+        [format!(
+            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (1 request per 100 available issues)"
+        )]
     );
-    let offline = engine.repos(PROGRAM, &query, Freshness::Offline)?;
-    assert_eq!(offline.data.data.len(), 3);
-    let uncached = engine.repos(
-        PROGRAM,
-        &RepoQuery {
-            sort: Some(RepoSort::Stars),
-            ..query.clone()
-        },
-        Freshness::Offline,
-    )?;
-    assert!(uncached.partial && uncached.data.data.is_empty());
-    // Each page is cached separately, so page 2 is not served from page 1.
-    let next_page = engine.repos(
-        PROGRAM,
-        &RepoQuery {
+
+    // The next page continues where the first one stopped, from the cache.
+    let second = engine.repos(
+        "stellar",
+        &RepoOptions {
             page: 2,
-            ..query.clone()
+            ..options.clone()
         },
-        Freshness::Offline,
     )?;
-    assert!(next_page.partial && next_page.data.data.is_empty());
+    assert_eq!(repo_names(&second), ["tied/repo", "featured/repo"]);
+    assert_eq!(second.total, 4);
+    assert_eq!(
+        second.as_of.map(|at| at.timestamp_millis()),
+        first.as_of.map(|at| at.timestamp_millis())
+    );
+    // The cached catalogue serves every sort key, limit, and page, also offline.
+    let stars = engine.repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            sort: RepoOrder::Stars,
+            limit: 100,
+            ..options.clone()
+        },
+    )?;
+    assert_eq!(
+        repo_names(&stars),
+        ["featured/repo", "tied/repo", REPO, "mid/repo"]
+    );
+    assert!(!stars.partial);
+    let beyond = engine.repos(
+        "stellar",
+        &RepoOptions {
+            page: 3,
+            ..options.clone()
+        },
+    )?;
+    assert!(beyond.data.is_empty() && !beyond.partial);
+    assert_eq!(beyond.total, 4);
+    // Another search is another catalogue.
+    let uncached = engine.repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            search: None,
+            ..options.clone()
+        },
+    )?;
+    assert!(uncached.partial && uncached.data.is_empty());
+    assert_eq!(uncached.total, 0);
 
     // Discovery already taught the UUID, so --repo needs no lookup request.
     let filter = Filter {
@@ -1621,6 +1700,366 @@ fn repo_listing_is_cached_sorted_and_teaches_repo_ids() -> Result<()> {
     };
     let listing = engine.list("stellar", &filter, ListingOptions::default())?;
     assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_catalogue_resumes_after_the_request_budget_runs_out() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            None,
+            1,
+            3,
+            true,
+            vec![
+                repo_record("low/repo", "low-id", 1, 0),
+                repo_record("mid/repo", "mid-id", 4, 0),
+            ],
+        ),
+        catalogue_page(None, 2, 3, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+    ]);
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let options = RepoOptions::default();
+    let partial = Engine::new(&mut store, &source, tight.clone()).repos("stellar", &options)?;
+    // A subset is never presented as the globally sorted catalogue.
+    assert!(partial.partial);
+    assert_eq!(repo_names(&partial), ["mid/repo", "low/repo"]);
+    assert_eq!(partial.total, 2);
+    assert!(
+        partial.warnings.contains(
+            &"request budget reached after listing 2 of 3 repositories; sorting and paging cover only those 2; rerun to continue, or raise --max-requests".to_owned()
+        ),
+        "{:?}",
+        partial.warnings
+    );
+    let offline = Engine::new(&mut store, &source, tight.clone()).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..options.clone()
+        },
+    )?;
+    assert!(offline.partial);
+    assert_eq!(repo_names(&offline), ["mid/repo", "low/repo"]);
+    assert!(
+        offline.warnings.contains(
+            &"only 2 of 3 repositories of an unfinished listing are cached; sorting and paging cover only those 2".to_owned()
+        ),
+        "{:?}",
+        offline.warnings
+    );
+
+    // The rerun fetches only the missing page, then serves the cache.
+    let resumed = Engine::new(&mut store, &source, tight.clone()).repos("stellar", &options)?;
+    assert!(!resumed.partial);
+    assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "low/repo"]);
+    assert_eq!(resumed.total, 3);
+    let cached = Engine::new(&mut store, &source, tight).repos("stellar", &options)?;
+    assert_eq!(repo_names(&cached), [REPO, "mid/repo", "low/repo"]);
+    assert!(!cached.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        Reply::Program,
+        catalogue_page(
+            None,
+            1,
+            2,
+            true,
+            vec![repo_record("new/repo", "new-id", 20, 0)],
+        ),
+    ]);
+    let config = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let complete = Engine::new(&mut store, &source, config.clone())
+        .repos("stellar", &RepoOptions::default())?;
+    assert!(!complete.partial);
+    let refreshed = Engine::new(&mut store, &source, config).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Fresh,
+            ..RepoOptions::default()
+        },
+    )?;
+    assert_eq!(repo_names(&refreshed), [REPO]);
+    assert!(refreshed.partial);
+    assert!(refreshed
+        .warnings
+        .contains(&"request budget reached before refreshing repository listing".to_owned()));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_catalogue_ends_when_wave_keeps_reporting_another_page() -> Result<()> {
+    let mut store = Store::memory()?;
+    let endless = |page_number: u32, data: Vec<Value>| Reply::Repos {
+        search: None,
+        page_number,
+        limit: 100,
+        page: Page {
+            data,
+            total: None,
+            next_cursor: Some((page_number + 1).to_string()),
+        },
+    };
+    let both = || {
+        vec![
+            repo_record(REPO, REPO_UUID, 9, 0),
+            repo_record("mid/repo", "mid-id", 4, 0),
+        ]
+    };
+    let source = Fixture::new([Reply::Program, endless(1, both()), endless(2, both())]);
+    let listing = Engine::new(&mut store, &source, EngineConfig::default())
+        .repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&listing), [REPO, "mid/repo"]);
+    assert_eq!(listing.total, 2);
+    assert!(!listing.partial);
+    source.complete();
+    Ok(())
+}
+
+fn available_issue(id: &str, repo: &str, repo_id: Option<&str>, points: u32) -> Value {
+    let mut value = issue(id, points, false, RECENT);
+    value["repo"] = json!({ "gitHubRepoFullName": repo, "id": repo_id });
+    value["pointsMultiplier"] = json!(4);
+    value
+}
+
+#[test]
+fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Result<()> {
+    let mut store = Store::memory()?;
+    let issues = vec![
+        available_issue("a", REPO, Some(REPO_UUID), 100),
+        // Issues without a repository UUID join by name, in any letter case.
+        available_issue("b", "MID/Repo", None, 50),
+        available_issue("c", "mid/repo", None, 50),
+        available_issue("d", "mid/repo", None, 50),
+        // Wave lagging behind a PR does not make the issue available.
+        issue("e", 900, true, RECENT),
+    ];
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            None,
+            1,
+            3,
+            false,
+            vec![
+                repo_record(REPO, REPO_UUID, 9, 0),
+                repo_record("mid/repo", "mid-id", 4, 0),
+                repo_record("idle/repo", "idle-id", 6, 0),
+            ],
+        ),
+        // Only an availability sort key syncs the scope: a probe and its pages.
+        page(1, None, None, 5, vec![issues[0].clone()]),
+        page(100, None, None, 5, issues),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&plain), [REPO, "idle/repo", "mid/repo"]);
+    assert!(plain
+        .data
+        .iter()
+        .all(|record| record[AVAILABLE_FIELD].is_null()));
+    assert!(source.queries().is_empty());
+
+    let ranked = engine.repos("stellar", &ranked_by(RepoOrder::Available))?;
+    assert_eq!(repo_names(&ranked), ["mid/repo", REPO, "idle/repo"]);
+    assert!(!ranked.partial);
+    assert!(ranked.warnings.is_empty(), "{:?}", ranked.warnings);
+    let counts = |listing: &RepoListing, index: usize| {
+        let available = &listing.data[index][AVAILABLE_FIELD];
+        assert!(available["as_of"].is_string());
+        (
+            available["issues"].as_u64().unwrap(),
+            available["points"].as_u64().unwrap(),
+            available["weighted_points"].as_u64().unwrap(),
+        )
+    };
+    assert_eq!(counts(&ranked, 0), (3, 150, 600));
+    assert_eq!(counts(&ranked, 1), (1, 100, 400));
+    // A repository without a group has no available issues, which is known.
+    assert_eq!(counts(&ranked, 2), (0, 0, 0));
+    // The record itself stays as Wave sent it.
+    assert_eq!(ranked.data[0]["issueCount"], 4);
+    assert_eq!(ranked.data[0]["repo"]["id"], "mid-id");
+    let synced = source.queries();
+    assert_eq!(synced.len(), 2);
+    assert_eq!(synced[1].state.as_deref(), Some("open"));
+    assert_eq!(synced[1].has_pr, Some(false));
+    assert_eq!(synced[1].assigned_applicant, Some(false));
+
+    // Every later listing joins the same scope from the cache.
+    let weighted = engine.repos("stellar", &ranked_by(RepoOrder::Weighted))?;
+    assert_eq!(repo_names(&weighted), ["mid/repo", REPO, "idle/repo"]);
+    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&plain), [REPO, "idle/repo", "mid/repo"]);
+    assert_eq!(counts(&plain, 0), (1, 100, 400));
+    assert_eq!(counts(&plain, 2), (3, 150, 600));
+    assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        // The probe reveals more pages than the budget has left.
+        page(
+            1,
+            None,
+            Some("next"),
+            900,
+            vec![available_issue("a", REPO, Some(REPO_UUID), 100)],
+        ),
+    ]);
+    let tight = EngineConfig {
+        max_requests: 5,
+        ..EngineConfig::default()
+    };
+    let ranked = ranked_by(RepoOrder::Weighted);
+    let error = Engine::new(&mut store, &source, tight.clone())
+        .repos("stellar", &ranked)
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("could not sync the available issues that rank the repositories: "),
+        "{message}"
+    );
+    assert!(message.contains("--max-requests"), "{message}");
+
+    // The catalogue stayed cached, and the probe taught the hint its cost.
+    let plain = Engine::new(&mut store, &source, tight.clone())
+        .repos("stellar", &RepoOptions::default())?;
+    assert_eq!(repo_names(&plain), [REPO]);
+    assert_eq!(
+        plain.warnings,
+        [format!(
+            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 10 requests)"
+        )]
+    );
+    // Offline cannot sync: the order falls back to Wave's count, as partial.
+    let offline = Engine::new(&mut store, &source, tight).repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..ranked
+        },
+    )?;
+    assert!(offline.partial);
+    assert!(offline.data[0][AVAILABLE_FIELD].is_null());
+    assert!(
+        offline.warnings.contains(&format!(
+            "repositories are not ranked by available issues because that scope is not completely synced; rerun to continue, or run: {SYNC_AVAILABLE}"
+        )),
+        "{:?}",
+        offline.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        // A scope sync that outgrows its estimate and runs out of budget.
+        page(
+            1,
+            None,
+            None,
+            100,
+            vec![available_issue("a", REPO, Some(REPO_UUID), 100)],
+        ),
+        page(
+            100,
+            None,
+            Some("next"),
+            100,
+            vec![available_issue("a", REPO, Some(REPO_UUID), 100)],
+        ),
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+        // Ranking continues the sync from its cursor.
+        page(
+            100,
+            Some("next"),
+            None,
+            100,
+            vec![available_issue("b", REPO, Some(REPO_UUID), 50)],
+        ),
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 9, 0)]),
+    ]);
+    let unfinished = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 3,
+            ..EngineConfig::default()
+        },
+    )
+    .list(
+        "stellar",
+        &available_filter(),
+        ListingOptions {
+            sync: true,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert!(unfinished.partial);
+
+    // The first page alone would undercount, so nothing is joined yet.
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    assert!(plain.data[0][AVAILABLE_FIELD].is_null());
+    assert!(!plain.partial);
+    assert_eq!(
+        plain.warnings,
+        [format!(
+            "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 2 requests)"
+        )]
+    );
+    let ranked = engine.repos("stellar", &ranked_by(RepoOrder::Available))?;
+    assert_eq!(ranked.data[0][AVAILABLE_FIELD]["issues"], 2);
+    assert_eq!(ranked.data[0][AVAILABLE_FIELD]["weighted_points"], 600);
+    assert!(!ranked.partial && ranked.warnings.is_empty());
+
+    // Past the listing TTL a plain listing keeps the counts and dates them.
+    let expired = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let stale =
+        Engine::new(&mut store, &source, expired).repos("stellar", &RepoOptions::default())?;
+    assert_eq!(stale.data[0][AVAILABLE_FIELD]["issues"], 2);
+    assert!(!stale.partial);
+    let [warning] = stale.warnings.as_slice() else {
+        panic!("{:?}", stale.warnings);
+    };
+    assert!(
+        warning.starts_with("available-issue counts are as of 2")
+            && warning.ends_with(&format!("Z; refresh them with: {SYNC_AVAILABLE}")),
+        "{warning}"
+    );
     source.complete();
     Ok(())
 }

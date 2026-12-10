@@ -10,6 +10,7 @@ use wave_core::{
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
+    repos::AVAILABLE_FIELD,
 };
 
 pub enum View {
@@ -199,10 +200,11 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         View::Fields => fields(out, data),
         View::Setting => writeln!(out, "{}", cell(&data["value"])),
         View::Presets => {
+            let width = name_width(rows.iter().map(|row| &row["name"]), 18);
             heading(
                 out,
                 color,
-                &format!("{:<18} {:<21} FILTER", "PRESET", "COST"),
+                &format!("{:<width$} {:<21} FILTER", "PRESET", "COST"),
             )?;
             for row in rows {
                 let mut filters = Vec::new();
@@ -220,7 +222,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 writeln!(
                     out,
-                    "{:<18} {:<21} {}",
+                    "{:<width$} {:<21} {}",
                     cell(&row["name"]),
                     cell(&row["estimated_cost"]),
                     filters.join(", ")
@@ -326,12 +328,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
             // column widens to the longest one instead.
-            let width = rows
-                .iter()
-                .map(|row| cell(&row["repo"]).chars().count())
-                .max()
-                .unwrap_or(0)
-                .max(40);
+            let width = name_width(rows.iter().map(|row| &row["repo"]), 40);
             heading(
                 out,
                 color,
@@ -435,21 +432,36 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
         View::Repos => {
+            // Never truncate: the name is what `issues --repo` takes, so the
+            // column widens to the longest one instead.
+            let width = name_width(
+                rows.iter().map(|row| &row["repo"]["gitHubRepoFullName"]),
+                40,
+            );
             heading(
                 out,
                 color,
                 &format!(
-                    "{:<40} {:>5} {:>11} {:>5}  {:<28} TAGS",
-                    "REPO", "OPEN", "POINTS LEFT", "MULT", "LANGUAGES"
+                    "{:<width$} {:>8} {:>9} {:>12} {:>11} {:>5}  {:<28} TAGS",
+                    "REPO",
+                    "ALL OPEN",
+                    "AVAILABLE",
+                    "WEIGHTED PTS",
+                    "POINTS LEFT",
+                    "MULT",
+                    "LANGUAGES"
                 ),
             )?;
             for row in rows {
+                // Null until the available-issue scope is synced.
+                let available = &row[AVAILABLE_FIELD];
                 writeln!(
                     out,
-                    "{:<40} {:>5} {:>11} {:>5}  {:<28} {}",
-                    // Never truncate: the name is what `issues --repo` takes.
+                    "{:<width$} {:>8} {:>9} {:>12} {:>11} {:>5}  {:<28} {}",
                     cell(&row["repo"]["gitHubRepoFullName"]),
                     cell(&row["issueCount"]),
+                    cell(&available["issues"]),
+                    cell(&available["weighted_points"]),
                     cell(&row["pointsRemaining"]),
                     multiplier(&row["pointsMultiplier"]),
                     fit(&languages(&row["repo"]["languages"]), 28),
@@ -763,6 +775,15 @@ fn cell(value: &Value) -> String {
     }
 }
 
+/// The width of a name column that fits its longest cell.
+fn name_width<'a>(names: impl Iterator<Item = &'a Value>, min: usize) -> usize {
+    names
+        .map(|name| cell(name).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(min)
+}
+
 fn fit(text: &str, max: usize) -> String {
     let mut chars = text.chars();
     let prefix: String = chars.by_ref().take(max.saturating_sub(1)).collect();
@@ -825,6 +846,94 @@ mod tests {
             assert_eq!(Some(title_column), lines[0].find("TITLE"));
         }
         assert_eq!(lines[2].split_whitespace().nth(5), Some("239d412…"));
+    }
+
+    #[test]
+    fn repo_table_widens_for_long_names_and_keeps_every_column_aligned() {
+        let long_repo = "organization-with-a-long-name/repository-with-a-long-name";
+        assert!(long_repo.len() > 40);
+        let report = Report::new(
+            View::Repos,
+            json!([
+                {
+                    "issueCount": 301,
+                    "pointsRemaining": 24400,
+                    "pointsMultiplier": 2,
+                    "repo": { "gitHubRepoFullName": long_repo, "languages": { "Rust": 1 } },
+                    "dwave_available": { "issues": 18, "weighted_points": 3600 },
+                },
+                {
+                    "issueCount": 7,
+                    "pointsRemaining": 950,
+                    "repo": { "gitHubRepoFullName": "owner/repo", "languages": { "Go": 1 } },
+                    "dwave_available": null,
+                },
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        let end_of =
+            |line: &str, text: &str| line.find(text).map(|start| start + text.chars().count());
+
+        // The name is never cut, so it can be pasted into `issues --repo`.
+        assert!(lines[1].starts_with(&format!("{long_repo} ")), "{output}");
+        for (line, cells, language) in [
+            (lines[1], ["301", "18", "3600", "24400", "2x"], "Rust"),
+            (lines[2], ["7", "-", "-", "950", "-"], "Go"),
+        ] {
+            assert_eq!(
+                line.split_whitespace().skip(1).take(5).collect::<Vec<_>>(),
+                cells
+            );
+            // Numbers end under their right-aligned headers.
+            let headers = [
+                " ALL OPEN ",
+                " AVAILABLE ",
+                " WEIGHTED PTS ",
+                " POINTS LEFT ",
+                " MULT ",
+            ];
+            let mut from = long_repo.len();
+            for (header, value) in headers.into_iter().zip(cells) {
+                let value = format!(" {value} ");
+                let end = from + end_of(&line[from..], &value).unwrap();
+                assert_eq!(Some(end), end_of(lines[0], header), "{header}\n{output}");
+                from = end - 1;
+            }
+            assert_eq!(line.find(language), lines[0].find("LANGUAGES"), "{output}");
+        }
+    }
+
+    #[test]
+    fn preset_table_widens_for_long_preset_names() {
+        let long_name = "a-preset-name-longer-than-eighteen";
+        let report = Report::new(
+            View::Presets,
+            json!([
+                { "name": long_name, "estimated_cost": "scoped", "filter": { "state": "open" } },
+                { "name": "repo", "estimated_cost": "repository-dependent", "filter": {} },
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert!(lines[1].starts_with(&format!("{long_name} ")), "{output}");
+        assert_eq!(lines[1].find("scoped"), lines[0].find("COST"), "{output}");
+        assert_eq!(
+            lines[2].find("repository-dependent"),
+            lines[0].find("COST"),
+            "{output}"
+        );
+        assert_eq!(
+            lines[1].find("state=open"),
+            lines[0].find("FILTER"),
+            "{output}"
+        );
     }
 
     #[test]
