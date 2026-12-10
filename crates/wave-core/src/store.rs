@@ -616,6 +616,32 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn scope_issues_by_id(
+        &self,
+        scope: &str,
+        generation: i64,
+        ids: &HashSet<String>,
+    ) -> Result<Vec<Value>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT issues.raw_json FROM json_each(?3) AS ids
+             CROSS JOIN scope_membership AS member
+             CROSS JOIN issues ON issues.id = member.issue_id
+             WHERE member.scope = ?1 AND member.generation = ?2 AND member.issue_id = ids.value
+               AND member.stale = 0 AND issues.raw_json IS NOT NULL",
+        )?;
+        let rows = statement.query_map(
+            params![scope, generation, serde_json::to_string(ids)?],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     pub(crate) fn discover(
         &mut self,
         name: &str,

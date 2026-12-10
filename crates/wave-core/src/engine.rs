@@ -116,8 +116,26 @@ impl ListingOptions {
         Ok(())
     }
 
-    fn target(self) -> u64 {
-        u64::from(self.page) * u64::from(self.limit)
+    fn target(self, filter: &Filter) -> u64 {
+        // A local title search must find a real match beyond this page before
+        // advertising the next one. The API total counts unfiltered issues.
+        u64::from(self.page) * u64::from(self.limit) + u64::from(filter.search.is_some())
+    }
+
+    fn passthrough_limit(self, filter: &Filter, found: u64) -> u32 {
+        if filter.search.is_some() {
+            PAGE_LIMIT
+        } else {
+            (self.target(filter) - found).min(u64::from(PAGE_LIMIT)) as u32
+        }
+    }
+
+    fn describe_passthrough(self, filter: &Filter, plan: &mut Plan) {
+        plan.remote.limit = self.passthrough_limit(filter, 0);
+        plan.estimated_requests = filter
+            .search
+            .is_none()
+            .then(|| self.target(filter).div_ceil(u64::from(PAGE_LIMIT)));
     }
 
     fn offset(self) -> usize {
@@ -155,6 +173,8 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
+    /// False when a title search has only counted matches in a prefix.
+    pub total_exact: bool,
     pub plan: Plan,
 }
 
@@ -581,12 +601,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut plan = self.plan(program_id.unwrap_or(&slug), filter, options)?;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
-        plan.estimated_requests = match plan.mode {
-            Mode::ScopedSync => initial.estimated_requests,
-            Mode::Passthrough => Some(options.target().div_ceil(u64::from(PAGE_LIMIT))),
-        };
-        if plan.mode == Mode::Passthrough {
-            plan.remote.limit = options.target().min(u64::from(PAGE_LIMIT)) as u32;
+        match plan.mode {
+            Mode::ScopedSync => plan.estimated_requests = initial.estimated_requests,
+            Mode::Passthrough => options.describe_passthrough(filter, &mut plan),
         }
         plan.all = options.all;
         plan.max_requests = self.config.max_requests;
@@ -594,13 +611,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         // Mirror `list` without requests: which cache would answer, and
         // whether this run would have to fetch listing pages first.
         let now = Utc::now();
-        let (key, state) =
-            if options.freshness == Freshness::Offline && initial.visible_as_of().is_none() {
-                self.offline_listing(&plan.remote)?
-                    .unwrap_or((key, initial))
-            } else {
-                (key, initial)
-            };
+        let (key, state) = self
+            .offline_listing(&plan, &initial, options.freshness)?
+            .unwrap_or((key, initial));
         plan.cached = Some(state.visible_as_of().is_some());
         // Freshness describes the scope a default run would use, which never
         // falls back to an offline superset and may pick another scope.
@@ -702,6 +715,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 partial: true,
                 warnings: program.warnings,
                 total: 0,
+                total_exact: filter.search.is_none(),
                 plan: self.explain(program_slug, filter, options)?,
             });
         }
@@ -713,12 +727,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
         plan.estimated_requests = initial.estimated_requests;
-        let alternate =
-            if options.freshness == Freshness::Offline && initial.visible_as_of().is_none() {
-                self.offline_listing(&plan.remote)?
-            } else {
-                None
-            };
+        let now = Utc::now();
+        let alternate = self.offline_listing(&plan, &initial, options.freshness)?;
         let reused_cache = alternate.is_some();
         let (key, initial) = alternate.unwrap_or((key, initial));
         let mut state = initial.clone();
@@ -726,7 +736,6 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut warnings = program.warnings;
         warnings.extend(resolution);
         let mut budget_reached = false;
-        let now = Utc::now();
 
         if options.freshness != Freshness::Offline
             && self.needs_sync(&key, &plan, &state, filter, options, now)?
@@ -794,9 +803,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             || match plan.mode {
                 Mode::ScopedSync => state.run.is_some(),
                 Mode::Passthrough => {
-                    state.run.is_some() && (matches.len() as u64) < options.target()
+                    state.run.is_some() && (matches.len() as u64) < options.target(filter)
                 }
             };
+
+        if partial
+            && filter.search.is_some()
+            && options.freshness == Freshness::Offline
+            && !options.all
+            && state.run.is_some()
+        {
+            warnings.push(
+                "the cached scan is incomplete; rerun online to continue the title search".into(),
+            );
+        }
 
         if plan.mode == Mode::ScopedSync || reused_cache {
             matches.sort_by(|left, right| options.sort.compare(left, right));
@@ -806,8 +826,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 plan.estimated_requests = state.estimated_requests;
             }
         } else {
-            plan.estimated_requests = Some(options.target().div_ceil(u64::from(PAGE_LIMIT)));
-            plan.remote.limit = options.target().min(u64::from(PAGE_LIMIT)) as u32;
+            options.describe_passthrough(filter, &mut plan);
         }
 
         let (data, total) = if options.new_since_last {
@@ -828,7 +847,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         } else {
             let count = matches.len() as u64;
-            let total = if plan.mode == Mode::Passthrough && !reused_cache && state.run.is_some() {
+            let total = if plan.mode == Mode::Passthrough
+                && filter.search.is_none()
+                && !reused_cache
+                && state.run.is_some()
+            {
                 state.total.unwrap_or(count).max(count)
             } else {
                 count
@@ -850,19 +873,35 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
+            total_exact: filter.search.is_none() || (!partial && state.run.is_none()),
             plan,
         })
     }
 
-    fn offline_listing(&self, query: &RemoteQuery) -> Result<Option<(String, ScopeState)>> {
+    fn offline_listing(
+        &self,
+        plan: &Plan,
+        initial: &ScopeState,
+        freshness: Freshness,
+    ) -> Result<Option<(String, ScopeState)>> {
+        let current_as_of = initial.visible_as_of();
+        if freshness != Freshness::Offline
+            || (current_as_of.is_some() && (initial.run.is_none() || plan.local.search.is_none()))
+        {
+            return Ok(None);
+        }
         let mut best = None;
         for (key, state) in self.store.listing_scopes()? {
             let Some(as_of) = state.visible_as_of() else {
                 continue;
             };
+            // An older complete snapshot can predate matches in this prefix.
+            if current_as_of.is_some_and(|current| state.run.is_some() || as_of < current) {
+                continue;
+            }
             let (_, cached): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
             let score = (state.run.is_none(), as_of);
-            if cached.covers(query)
+            if cached.covers(&plan.remote)
                 && best
                     .as_ref()
                     .is_none_or(|(previous, _, _)| score > *previous)
@@ -936,10 +975,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.forced_scope(),
         );
         let current = self.store.scope_state(&scope_key(&planned)?)?;
+        // A paged title search can use a fresh, complete scope even when
+        // ordinary pagination has already cached a prefix of the program.
+        let search_prefix = planned.mode == Mode::Passthrough
+            && filter.search.is_some()
+            && options.freshness == Freshness::Default
+            && current.as_ref().is_some_and(|state| state.run.is_some());
         if options.full
-            || current
-                .as_ref()
-                .is_some_and(|state| state.run.is_some() || state.as_of.is_some())
+            || (!search_prefix
+                && current
+                    .as_ref()
+                    .is_some_and(|state| state.run.is_some() || state.as_of.is_some()))
         {
             return Ok(planned);
         }
@@ -965,6 +1011,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             })
             .into_iter()
             .filter(|_| planned.remote.assigned_applicant.is_some());
+        let current_as_of = current.as_ref().and_then(ScopeState::visible_as_of);
         for candidate in supersets.into_iter().chain(unassigned_supersets) {
             if candidate.mode == planned.mode && candidate.remote == planned.remote {
                 continue;
@@ -972,6 +1019,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let Some(state) = self.store.scope_state(&scope_key(&candidate)?)? else {
                 continue;
             };
+            // A partial program scan can cost far more to resume than an
+            // available repo scope. A complete snapshot can also predate a
+            // match in the current prefix, even within the listing TTL.
+            if filter.search.is_some() && (state.run.is_some() || state.as_of < current_as_of) {
+                continue;
+            }
             let resuming_repo_scope = !filter.repos.is_empty()
                 && candidate.remote.repo_id.is_none()
                 && state.run.is_some();
@@ -1007,9 +1060,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             Mode::ScopedSync => options.full || is_old || state.run.is_some(),
             Mode::Passthrough => {
                 is_old
-                    || state.run.as_ref().is_some_and(|run| run.paused)
                     || (state.run.is_some()
-                        && (self.matches(key, state, filter, now)?.len() as u64) < options.target())
+                        && (self.matches(key, state, filter, now)?.len() as u64)
+                            < options.target(filter))
             }
         })
     }
@@ -1039,44 +1092,81 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options
                 .freshness
                 .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
-        let had_budget_pause = state.run.as_ref().is_some_and(|run| run.paused);
-        if state.run.is_none() || (stale && !had_budget_pause) {
-            state.run = Some(Scan::new(ScanKind::Pass, state));
-            state.total = None;
-        }
-        loop {
-            let generation = state
-                .run
-                .as_ref()
-                .map_or(state.generation, |run| run.generation);
-            let found = self
-                .store
-                .scope_issues(key, generation)?
-                .iter()
-                .filter(|issue| filter.matches(issue, now))
-                .count() as u64;
-            if found >= options.target() || state.run.is_none() {
-                if let Some(run) = &mut state.run {
-                    run.paused = false;
-                    self.store.save_scope_state(key, state, Utc::now())?;
-                }
-                return Ok(true);
+        let target = options.target(filter);
+        let add_matches = |ids: &mut HashSet<String>, rows: Vec<Value>| -> Result<()> {
+            for issue in rows.iter().filter(|issue| filter.matches(issue, now)) {
+                ids.insert(record_id(issue)?.to_owned());
             }
-            let run = state.run.as_ref().expect("passthrough scan");
+            Ok(())
+        };
+        let mut data_version = self.store.data_version()?;
+        let mut matched = HashSet::new();
+        let resumable = state
+            .run
+            .as_ref()
+            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused));
+        let restart = if let Some(run) = resumable {
+            add_matches(&mut matched, self.store.scope_issues(key, run.generation)?)?;
+            // Resume a budget-limited search across TTL expiry only if it needs more rows.
+            stale && matched.len() as u64 >= target
+        } else {
+            true
+        };
+        let mut previous = None;
+        if restart {
+            let scan = Scan::new(ScanKind::Pass, state);
+            previous = state.run.replace(scan).map(|old| (old, state.total));
+            state.total = None;
+            matched.clear();
+        }
+        let generation = state.run.as_ref().expect("passthrough scan").generation;
+        while (matched.len() as u64) < target {
+            let run = state.run.as_mut().expect("passthrough scan");
             let q = RemoteQuery {
-                limit: (options.target() - found).min(u64::from(PAGE_LIMIT)) as u32,
+                limit: options.passthrough_limit(filter, matched.len() as u64),
                 ..remote.clone()
             };
             let Some(result) = self.request(|source| source.issues_page(&q, run.cursor.as_deref()))
             else {
+                // Retain the visible prefix if a refresh could not fetch even its first page.
+                if let Some((old, total)) = previous {
+                    state.run = Some(old);
+                    state.total = total;
+                }
                 if let Some(run) = &mut state.run {
                     run.paused = true;
                 }
                 self.store.save_scope_state(key, state, Utc::now())?;
                 return Ok(false);
             };
-            self.apply_page(key, remote, result?, state, None)?;
+            let page = result?;
+            let touched: HashSet<_> = page
+                .data
+                .iter()
+                .filter_map(|issue| issue["id"].as_str().map(str::to_owned))
+                .collect();
+            run.paused = false;
+            self.apply_page(key, remote, page, state, None)?;
+            if state.run.is_none() {
+                return Ok(true);
+            }
+            previous = None;
+            let current_version = self.store.data_version()?;
+            let rows = if current_version == data_version {
+                for id in &touched {
+                    matched.remove(id);
+                }
+                // Repeated rows can be older than the stored issue or change its title.
+                self.store.scope_issues_by_id(key, generation, &touched)?
+            } else {
+                // Other connections can refresh shared issues while this scope is locked.
+                data_version = current_version;
+                matched.clear();
+                self.store.scope_issues(key, generation)?
+            };
+            add_matches(&mut matched, rows)?;
         }
+        Ok(true)
     }
 
     fn sync_scope(

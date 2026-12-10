@@ -16,6 +16,7 @@ enum Reply {
     Program,
     ProgramRef(&'static str, &'static str),
     Title(String),
+    BeforeListing(Box<dyn FnOnce() -> Result<()>>),
     Listing {
         limit: u32,
         cursor: Option<&'static str>,
@@ -84,12 +85,19 @@ impl WaveSource for Fixture {
     }
 
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Value>> {
+        let reply = match self.next() {
+            Reply::BeforeListing(action) => {
+                action()?;
+                self.next()
+            }
+            other => other,
+        };
         let Reply::Listing {
             limit,
             cursor: expected,
             search,
             page,
-        } = self.next()
+        } = reply
         else {
             panic!("expected a different API request");
         };
@@ -183,6 +191,237 @@ fn ids(list: &Listing) -> Vec<&str> {
         .iter()
         .map(|issue| issue["id"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn title_search_fresh_restarts_a_budget_paused_scan_for_another_keyword() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("old cursor"),
+            12,
+            vec![titled("old-a", "Y"), titled("old-b", "Y")],
+        ),
+        Reply::Program,
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("new cursor"),
+            12,
+            vec![titled("new-a", "Y")],
+        ),
+        page(
+            100,
+            Some("new cursor"),
+            None,
+            12,
+            vec![titled("new-b", "Y")],
+        ),
+    ]);
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let filter = Filter {
+        search: Some("X".into()),
+        ..Filter::default()
+    };
+    let old = Engine::new(&mut store, &source, tight.clone()).list("stellar", &filter, options)?;
+    assert!(old.partial);
+    let other = Filter {
+        search: Some("Y".into()),
+        ..filter
+    };
+    let refresh = ListingOptions {
+        freshness: Freshness::Fresh,
+        ..options
+    };
+    let program_only = EngineConfig {
+        max_requests: 1,
+        ..tight
+    };
+    let fallback =
+        Engine::new(&mut store, &source, program_only).list("stellar", &other, refresh)?;
+    assert_eq!(ids(&fallback), ["old-a"]);
+    assert!(fallback.partial);
+    let fresh = Engine::new(&mut store, &source, tight).list("stellar", &other, refresh)?;
+    assert_eq!(ids(&fresh), ["new-a"]);
+    assert!(fresh.partial);
+    let resumed = Engine::new(&mut store, &source, EngineConfig::default())
+        .list("stellar", &other, options)?;
+    assert_eq!(ids(&resumed), ["new-a"]);
+    assert_eq!(resumed.total, 2);
+    assert!(resumed.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_reuses_a_warm_paused_prefix_and_refreshes_when_its_matches_expire() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("two"),
+            12,
+            vec![titled("old-a", "Y"), titled("old-b", "Y")],
+        ),
+        page(100, Some("two"), Some("three"), 12, Vec::new()),
+        page(100, None, None, 1, vec![titled("new-a", "Y")]),
+    ]);
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let x = Filter {
+        search: Some("X".into()),
+        ..Filter::default()
+    };
+    let y = Filter {
+        search: Some("Y".into()),
+        ..Filter::default()
+    };
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let mut first = Engine::new(&mut store, &source, tight);
+    assert!(first.list("stellar", &x, options)?.partial);
+    let plain = first.explain("stellar", &Filter::default(), options)?;
+    assert_eq!(
+        (plain.next_sync, plain.fresh),
+        (Some(NextSync::Cached), Some(true))
+    );
+    let warm = first.explain("stellar", &y, options)?;
+    assert_eq!(warm.next_sync, Some(NextSync::Cached));
+    assert_eq!(warm.fresh, Some(true));
+    assert_eq!(ids(&first.list("stellar", &y, options)?), ["old-a"]);
+    assert_eq!(
+        first.explain("stellar", &x, options)?.next_sync,
+        Some(NextSync::Pages)
+    );
+
+    let expired = EngineConfig {
+        max_requests: 1,
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    // X still needs more rows, so its paused scan can continue after the TTL.
+    let resumed = Engine::new(&mut store, &source, expired.clone()).list("stellar", &x, options)?;
+    assert!(resumed.partial);
+    // The expired prefix already fills Y's page. Start at the head for current matches.
+    let refreshed = Engine::new(&mut store, &source, expired).list("stellar", &y, options)?;
+    assert_eq!(ids(&refreshed), ["new-a"]);
+    assert!(refreshed.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_counts_unique_current_members_when_cursor_pages_repeat_issues() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut older = titled("cached", "needle");
+    older["updatedAt"] = json!("2020-01-01T00:00:00Z");
+    store.upsert_issue(&titled("cached", "unrelated"), Utc::now())?;
+    let mut renamed = titled("renamed", "unrelated");
+    renamed["updatedAt"] = json!("2030-01-01T00:00:00Z");
+    let mut foreign = titled("foreign", "needle");
+    foreign["waveProgramId"] = json!("other");
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("two"),
+            25,
+            vec![older, foreign, titled("renamed", "needle")],
+        ),
+        page(
+            100,
+            Some("two"),
+            Some("three"),
+            25,
+            vec![renamed, titled("a", "needle"), titled("a", "needle")],
+        ),
+        page(
+            100,
+            Some("three"),
+            Some("four"),
+            25,
+            vec![titled("b", "needle")],
+        ),
+    ]);
+    let filter = Filter {
+        search: Some("needle".into()),
+        ..Filter::default()
+    };
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default())
+        .list("stellar", &filter, options)?;
+    assert_eq!(ids(&listing), ["a"]);
+    assert_eq!(listing.total, 2);
+    assert!(!listing.total_exact);
+    assert!(!listing.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_sees_another_connection_refresh_a_previously_matched_issue() -> Result<()> {
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("search-{}-{unique}", std::process::id()))
+        .join("cache.db");
+    let mut store = Store::open(&path)?;
+    let mut writer = Store::open(&path)?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(100, None, Some("two"), 8, vec![titled("a", "needle")]),
+        Reply::BeforeListing(Box::new(move || {
+            writer.upsert_issue(&titled("a", "renamed"), Utc::now())
+        })),
+        page(
+            100,
+            Some("two"),
+            Some("three"),
+            8,
+            vec![titled("b", "needle")],
+        ),
+        page(100, Some("three"), None, 8, vec![titled("c", "needle")]),
+    ]);
+    let filter = Filter {
+        search: Some("needle".into()),
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            limit: 1,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert_eq!(ids(&listing), ["b"]);
+    assert_eq!(listing.total, 2);
+    assert!(listing.total_exact);
+    source.complete();
+    Ok(())
 }
 
 #[test]
@@ -2135,6 +2374,408 @@ fn unfinished_incremental_refresh_warns_and_a_full_explain_replaces_it() -> Resu
     assert_eq!(full.estimated_requests, Some(1));
     // The program is cached, so only the probe precedes the pages.
     assert_eq!(full.page_budget, Some(49));
+    source.complete();
+    Ok(())
+}
+
+fn titled(id: &str, title: &str) -> Value {
+    let mut row = repo_issue(id, 1);
+    row["title"] = json!(title);
+    row
+}
+
+#[test]
+fn title_search_pages_use_confirmed_matches_and_reuse_the_nonkeyword_cursor() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("two"),
+            200,
+            vec![titled("a", "ProposalCard")],
+        ),
+        page(
+            100,
+            Some("two"),
+            Some("three"),
+            200,
+            vec![titled("b", "CARD reader")],
+        ),
+        page(
+            100,
+            Some("three"),
+            None,
+            200,
+            vec![titled("c", "Unrelated")],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let filter = Filter {
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let first = engine.list("stellar", &filter, options)?;
+    assert_eq!(ids(&first), ["a"]);
+    assert_eq!(first.total, 2);
+    assert!(!first.partial);
+    assert!(!first.total_exact);
+    let warm = engine.explain("stellar", &filter, options)?;
+    assert_eq!(warm.next_sync, Some(NextSync::Cached));
+    assert_eq!(warm.local.search.as_deref(), Some("card"));
+    assert!(warm.remote.search.is_none());
+    assert!(warm.estimated_requests.is_none());
+    let last = engine.list("stellar", &filter, ListingOptions { page: 2, ..options })?;
+    assert_eq!(ids(&last), ["b"]);
+    assert_eq!(last.total, 2);
+    assert!(!last.partial);
+    assert!(last.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_limited_by_budget_returns_only_proven_matches_then_resumes() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("two"),
+            30,
+            vec![titled("a", "XDR"), titled("b", "Other")],
+        ),
+        page(100, Some("two"), None, 30, vec![titled("c", "Other")]),
+    ]);
+    let filter = Filter {
+        search: Some("xdr".into()),
+        ..Filter::default()
+    };
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let limited = Engine::new(&mut store, &source, tight).list("stellar", &filter, options)?;
+    assert_eq!(ids(&limited), ["a"]);
+    assert_eq!(limited.total, 1);
+    assert!(limited.partial);
+    assert!(!limited.total_exact);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let offline = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..options
+        },
+    )?;
+    assert_eq!(offline.total, 1);
+    assert!(offline.partial);
+    assert!(!offline.total_exact);
+    assert!(offline
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("rerun online")));
+    let resumed = engine.list("stellar", &filter, options)?;
+    assert_eq!(ids(&resumed), ["a"]);
+    assert_eq!(resumed.total, 1);
+    assert!(!resumed.partial);
+    assert!(resumed.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_repo_pages_scan_the_repo_even_for_infixes() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 2, 0)],
+        ),
+        page(1, None, None, 2, vec![titled("a", "Other")]),
+        page(
+            100,
+            None,
+            None,
+            2,
+            vec![titled("a", "Other"), titled("b", "ProposalCard")],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    let listed = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(ids(&listed), ["b"]);
+    assert_eq!(listed.total, 1);
+    assert!(!listed.partial);
+    assert!(listed.total_exact);
+    assert_eq!(source.repo_ids(), vec![Some(REPO_UUID.to_owned()); 2]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_whole_program_supplies_complete_repository_matches() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = vec![titled("a", "Address"), titled("b", "Other")];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![rows[0].clone()]),
+        page(100, None, None, 2, rows),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let filter = Filter {
+        search: Some("add".into()),
+        ..Filter::default()
+    };
+    let listed = engine.list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&listed), ["a"]);
+    let narrowed = engine.list(
+        "stellar",
+        &Filter {
+            repos: vec![REPO.into()],
+            ..filter
+        },
+        whole_set(),
+    )?;
+    assert_eq!(ids(&narrowed), ["a"]);
+    assert!(!narrowed.partial);
+    assert!(narrowed.total_exact);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_resolves_a_small_repo_while_the_program_scan_is_unfinished() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = titled("a", "ProposalCard");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![row.clone()]),
+        page(100, None, None, 1, vec![row.clone()]),
+        // The refreshed program scan runs out of budget before reaching this repo.
+        page(1, None, None, 100, vec![]),
+        page(100, None, Some("rest-of-program"), 100, vec![]),
+        page(1, None, None, 1, vec![row.clone()]),
+        page(100, None, None, 1, vec![row]),
+    ]);
+    let filter = Filter {
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let partial = Engine::new(&mut store, &source, tight.clone()).list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            full: true,
+            ..whole_set()
+        },
+    )?;
+    assert!(partial.partial);
+    assert!(!partial.total_exact);
+
+    let repo = Filter {
+        repos: vec![REPO.into()],
+        ..filter
+    };
+    let mut engine = Engine::new(&mut store, &source, tight);
+    let offline = engine.list(
+        "stellar",
+        &repo,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..whole_set()
+        },
+    )?;
+    assert!(offline.partial);
+    assert!(!offline.total_exact);
+    let plan = engine.explain("stellar", &repo, whole_set())?;
+    assert_eq!(plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(plan.next_sync, Some(NextSync::Full));
+    let result = engine.list("stellar", &repo, whole_set())?;
+    assert_eq!(ids(&result), ["a"]);
+    assert!(result.total_exact);
+    assert!(!result.partial);
+    assert_eq!(result.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_uses_a_complete_listing_over_a_short_prefix() -> Result<()> {
+    let mut store = Store::memory()?;
+    let other = titled("a", "Other");
+    let matching = titled("b", "ProposalCard");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, Some("more"), 2, vec![other.clone()]),
+        page(1, None, None, 2, vec![other.clone()]),
+        page(100, None, None, 2, vec![other, matching]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let plain = Filter::default();
+    engine.list(
+        "stellar",
+        &plain,
+        ListingOptions {
+            limit: 1,
+            ..ListingOptions::default()
+        },
+    )?;
+    let full = engine.list("stellar", &plain, whole_set())?;
+    let filter = Filter {
+        search: Some("card".into()),
+        ..plain
+    };
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..ListingOptions::default()
+    };
+    let result = engine.list("stellar", &filter, offline)?;
+    assert_eq!(ids(&result), ["b"]);
+    assert_eq!(result.as_of, full.as_of);
+    assert!(result.total_exact);
+    assert!(!result.partial);
+    let plan = engine.explain("stellar", &filter, offline)?;
+    assert_eq!(plan.cached, Some(true));
+    assert_eq!(plan.next_sync, Some(NextSync::Cached));
+    let online = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(ids(&online), ["b"]);
+    assert!(online.total_exact);
+    assert!(!online.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_offline_keeps_newer_progress_over_an_expired_complete_snapshot() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = titled("a", "ProposalCard");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![row.clone()]),
+        page(100, None, None, 1, vec![row]),
+        page(1, None, Some("more"), 2, vec![titled("b", "Other")]),
+    ]);
+    let config = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let plain = Filter::default();
+    engine.list("stellar", &plain, whole_set())?;
+    let prefix = engine.list(
+        "stellar",
+        &plain,
+        ListingOptions {
+            limit: 1,
+            ..ListingOptions::default()
+        },
+    )?;
+    let filter = Filter {
+        search: Some("card".into()),
+        ..plain
+    };
+    let result = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert_eq!(result.as_of, prefix.as_of);
+    assert!(result.data.is_empty());
+    assert!(result.partial);
+    assert!(!result.total_exact);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("stale")));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn title_search_second_page_keeps_matches_from_a_newer_refresh() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 0, vec![]),
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("more"),
+            3,
+            vec![titled("a", "Card reader"), titled("b", "ProposalCard")],
+        ),
+        page(100, Some("more"), None, 3, vec![titled("c", "Other")]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let full = engine.list("stellar", &Filter::default(), whole_set())?;
+    let filter = Filter {
+        search: Some("card".into()),
+        ..Filter::default()
+    };
+    let first = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            limit: 1,
+            freshness: Freshness::Fresh,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert_eq!(ids(&first), ["a"]);
+    assert_eq!(first.total, 2);
+    assert!(first.as_of > full.as_of);
+    let second = ListingOptions {
+        limit: 1,
+        page: 2,
+        ..ListingOptions::default()
+    };
+    let offline = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..second
+        },
+    )?;
+    let plan = engine.explain("stellar", &filter, second)?;
+    let online = engine.list("stellar", &filter, second)?;
+    assert_eq!((ids(&offline), ids(&online)), (vec!["b"], vec!["b"]));
+    assert!(!offline.total_exact);
+    assert!(online.total_exact);
+    assert_eq!(plan.next_sync, Some(NextSync::Pages));
     source.complete();
     Ok(())
 }
