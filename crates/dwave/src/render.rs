@@ -17,6 +17,10 @@ pub enum View {
     Presets,
     Plan,
     Issues,
+    /// Per-repository counts; `issues` is the size of the whole matching set.
+    RepoRollup {
+        issues: u64,
+    },
     Issue,
     Waves,
     Repos,
@@ -36,11 +40,45 @@ pub struct Meta {
     pub metrics: Metrics,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Page {
     pub page: u32,
     pub limit: u32,
     pub total: u64,
+    /// Total number of pages; 0 when nothing matched.
+    pub pages: u64,
+    /// The page to request next, or `null` on the last page.
+    pub next_page: Option<u32>,
+}
+
+impl Page {
+    pub fn new(page: u32, limit: u32, total: u64) -> Self {
+        let per_page = u64::from(limit.max(1));
+        Self {
+            page,
+            limit,
+            total,
+            pages: total.div_ceil(per_page),
+            next_page: (u64::from(page) * per_page < total)
+                .then(|| page.checked_add(1))
+                .flatten(),
+        }
+    }
+
+    /// `Page 2 of 10`, or just `Page 1` when nothing matched.
+    fn label(&self) -> String {
+        if self.pages == 0 {
+            format!("Page {}", self.page)
+        } else {
+            format!("Page {} of {}", self.page, self.pages)
+        }
+    }
+
+    fn next_hint(&self) -> String {
+        self.next_page
+            .map(|next| format!(" · next: --page {next}"))
+            .unwrap_or_default()
+    }
 }
 
 pub struct Report {
@@ -196,6 +234,23 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             if let Some(total) = data["total"].as_u64() {
                 writeln!(out, "Matching issues: {total}")?;
             }
+            if plan["all"].as_bool() == Some(true) {
+                writeln!(out, "Whole matching set: yes")?;
+            }
+            if let Some(cached) = plan["cached"].as_bool() {
+                let cache = match plan["fresh"].as_bool() {
+                    Some(true) => "fresh",
+                    _ if cached => "stale or incomplete",
+                    _ => "empty",
+                };
+                writeln!(out, "Cache: {cache}")?;
+            }
+            if let Some(next) = plan["next_sync"].as_str() {
+                writeln!(out, "Next run: {}", next_run(next, plan))?;
+            }
+            if let Some(budget) = plan["max_requests"].as_u64() {
+                writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
+            }
             Ok(())
         }
         View::Issues => {
@@ -224,11 +279,58 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             if let Some(page) = &report.page {
                 writeln!(
                     out,
-                    "Page {} · {} of {} issue(s)",
-                    page.page,
+                    "{} · {} of {} issue(s){}",
+                    page.label(),
                     rows.len(),
-                    page.total
+                    page.total,
+                    page.next_hint()
                 )?;
+            }
+            Ok(())
+        }
+        View::RepoRollup { issues } => {
+            // Never truncate: the name is what `issues --repo` takes, so the
+            // column widens to the longest one instead.
+            let width = rows
+                .iter()
+                .map(|row| cell(&row["repo"]).chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(40);
+            heading(
+                out,
+                color,
+                &format!(
+                    "{:<width$} {:>6} {:>7} {:>8}",
+                    "REPO", "ISSUES", "POINTS", "WEIGHTED"
+                ),
+            )?;
+            for row in rows {
+                writeln!(
+                    out,
+                    "{:<width$} {:>6} {:>7} {:>8}",
+                    cell(&row["repo"]),
+                    cell(&row["issues"]),
+                    cell(&row["points"]),
+                    cell(&row["weighted_points"]),
+                )?;
+            }
+            match &report.page {
+                _ if issues == 0 => writeln!(out, "No matching issues")?,
+                Some(page) => {
+                    let shown = if rows.len() as u64 == page.total {
+                        String::new()
+                    } else {
+                        format!("{} · {} of ", page.label(), rows.len())
+                    };
+                    writeln!(
+                        out,
+                        "{shown}{} repositories · {issues} issues{} · drill in with: dwave issues --repo OWNER/REPO",
+                        page.total,
+                        page.next_hint()
+                    )?;
+                }
+                None => {}
             }
             Ok(())
         }
@@ -268,14 +370,18 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             heading(
                 out,
                 color,
-                &format!("{:<7} {:<14} {:<25} END", "WAVE", "STATUS", "START"),
+                &format!(
+                    "{:<7} {:<14} {:>12}  {:<25} END",
+                    "WAVE", "STATUS", "BUDGET", "START"
+                ),
             )?;
             for row in rows {
                 writeln!(
                     out,
-                    "{:<7} {:<14} {:<25} {}",
+                    "{:<7} {:<14} {:>12}  {:<25} {}",
                     cell(&row["waveNumber"]),
                     cell(&row["status"]),
+                    usd(&row["budgetUSD"]),
                     cell(&row["startDate"]),
                     cell(&row["endDate"])
                 )?;
@@ -290,30 +396,39 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 out,
                 color,
                 &format!(
-                    "{:<40} {:>5} {:>11}  LANGUAGES",
-                    "REPO", "OPEN", "POINTS LEFT"
+                    "{:<40} {:>5} {:>11} {:>5}  {:<28} TAGS",
+                    "REPO", "OPEN", "POINTS LEFT", "MULT", "LANGUAGES"
                 ),
             )?;
             for row in rows {
                 writeln!(
                     out,
-                    "{:<40} {:>5} {:>11}  {}",
+                    "{:<40} {:>5} {:>11} {:>5}  {:<28} {}",
                     // Never truncate: the name is what `issues --repo` takes.
                     cell(&row["repo"]["gitHubRepoFullName"]),
                     cell(&row["issueCount"]),
                     cell(&row["pointsRemaining"]),
-                    fit(&languages(&row["repo"]["languages"]), 40),
+                    multiplier(&row["pointsMultiplier"]),
+                    fit(&languages(&row["repo"]["languages"]), 28),
+                    fit(&tags(&row["repo"]["tags"]), 40),
                 )?;
             }
-            if rows.is_empty() {
-                writeln!(out, "No matching repositories")?;
-            } else if let Some(page) = &report.page {
-                writeln!(
+            match &report.page {
+                Some(page) if rows.is_empty() && page.total > 0 => writeln!(
                     out,
-                    "{} of {} repositories · use one with: dwave issues --repo OWNER/REPO",
+                    "No repositories on page {} of {}",
+                    page.page, page.pages
+                )?,
+                _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
+                Some(page) => writeln!(
+                    out,
+                    "{} · {} of {} repositories{} · use one with: dwave issues --repo OWNER/REPO",
+                    page.label(),
                     rows.len(),
-                    page.total
-                )?;
+                    page.total,
+                    page.next_hint()
+                )?,
+                None => {}
             }
             Ok(())
         }
@@ -410,6 +525,39 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
     writeln!(out)
 }
 
+/// How the next run fills the plan's scope, with its listing request cost.
+fn next_run(next: &str, plan: &Value) -> String {
+    let estimate = plan["estimated_requests"].as_u64();
+    match next {
+        "none" => "makes no listing requests".into(),
+        "pages" => "fetches result pages".into(),
+        "resume" => "continues the unfinished sync from its cursor".into(),
+        "incremental" => "incremental sync of recently updated issues".into(),
+        "full" => match estimate {
+            Some(pages) => {
+                // The engine compares the estimate with what is left after
+                // the program refresh, any repo lookup, and the probe.
+                let fits = match plan["page_budget"].as_u64() {
+                    Some(budget) => pages <= budget,
+                    None => plan["max_requests"]
+                        .as_u64()
+                        .is_none_or(|budget| pages < budget),
+                };
+                format!(
+                    "full sync (1 probe + ~{pages} page requests){}",
+                    if fits {
+                        ""
+                    } else {
+                        "; exceeds the request budget, raise --max-requests"
+                    }
+                )
+            }
+            None => "full sync (1 probe + pages; the probe reveals the count)".into(),
+        },
+        other => clean(other),
+    }
+}
+
 fn assignee(issue: &Value) -> String {
     fn username(value: &Value) -> Option<&str> {
         value.as_str().or_else(|| {
@@ -464,6 +612,69 @@ fn languages(value: &Value) -> String {
         .map(|(_, name)| name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Wave's per-repository points multiplier, such as `2x`.
+fn multiplier(value: &Value) -> String {
+    let factor = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    match (factor, value) {
+        (Some(factor), _) => format!("{factor}x"),
+        (None, Value::Null) => "-".into(),
+        (None, other) => cell(other),
+    }
+}
+
+/// Repository tags arrive as `[{name, ...}]`; show their names.
+fn tags(value: &Value) -> String {
+    let names: Vec<_> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str().or_else(|| tag["name"].as_str()))
+        .map(clean)
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    if names.is_empty() {
+        "-".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Wave sends budgets as decimal strings such as `"75000.00"`; show `$75,000`.
+fn usd(value: &Value) -> String {
+    let raw = match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Number(number) => number.to_string(),
+        Value::Null => return "-".into(),
+        other => return cell(other),
+    };
+    let (sign, digits) = raw
+        .strip_prefix('-')
+        .map_or(("", raw.as_str()), |digits| ("-", digits));
+    let (whole, cents) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !cents.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return cell(value);
+    }
+    let mut grouped = String::new();
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    if cents.bytes().all(|byte| byte == b'0') {
+        format!("{sign}${grouped}")
+    } else {
+        format!("{sign}${grouped}.{cents:0<2}")
+    }
 }
 
 fn pr_label(issue: &Value) -> &'static str {
@@ -524,5 +735,99 @@ fn heading(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
         writeln!(out, "\x1b[1m{text}\x1b[0m")
     } else {
         writeln!(out, "{text}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn page_counts_pages_and_points_to_the_next_one() {
+        let middle = Page::new(2, 100, 930);
+        assert_eq!((middle.pages, middle.next_page), (10, Some(3)));
+        let last = Page::new(10, 100, 930);
+        assert_eq!((last.pages, last.next_page), (10, None));
+        let exact = Page::new(2, 10, 20);
+        assert_eq!((exact.pages, exact.next_page), (2, None));
+        let before_exact_end = Page::new(1, 10, 20);
+        assert_eq!(before_exact_end.next_page, Some(2));
+        let empty = Page::new(1, 20, 0);
+        assert_eq!((empty.pages, empty.next_page), (0, None));
+        let beyond = Page::new(12, 100, 930);
+        assert_eq!((beyond.pages, beyond.next_page), (10, None));
+        assert_eq!(Page::new(u32::MAX, 1, u64::MAX).next_page, None);
+    }
+
+    #[test]
+    fn page_serializes_a_null_next_page() {
+        assert_eq!(
+            serde_json::to_value(Page::new(1, 20, 7)).unwrap(),
+            json!({ "page": 1, "limit": 20, "total": 7, "pages": 1, "next_page": null })
+        );
+    }
+
+    #[test]
+    fn page_labels_and_next_hints() {
+        assert_eq!(Page::new(2, 100, 930).label(), "Page 2 of 10");
+        assert_eq!(Page::new(2, 100, 930).next_hint(), " · next: --page 3");
+        assert_eq!(Page::new(10, 100, 930).next_hint(), "");
+        assert_eq!(Page::new(1, 20, 0).label(), "Page 1");
+    }
+
+    #[test]
+    fn full_sync_hint_compares_pages_with_the_budget_left_after_the_probe() {
+        let plan = |pages: u64, page_budget: Option<u64>| {
+            let mut plan = json!({ "estimated_requests": pages, "max_requests": 50 });
+            if let Some(budget) = page_budget {
+                plan["page_budget"] = json!(budget);
+            }
+            plan
+        };
+        let exceeds = "; exceeds the request budget, raise --max-requests";
+        // A stale program costs one request before the probe: 48 pages remain.
+        assert!(next_run("full", &plan(49, Some(48))).ends_with(exceeds));
+        assert!(!next_run("full", &plan(48, Some(48))).ends_with(exceeds));
+        // Without the engine's figure, only the probe is set aside.
+        assert!(!next_run("full", &plan(49, None)).ends_with(exceeds));
+        assert!(next_run("full", &plan(50, None)).ends_with(exceeds));
+    }
+
+    #[test]
+    fn multiplier_cells() {
+        assert_eq!(multiplier(&json!(2)), "2x");
+        assert_eq!(multiplier(&json!(1.5)), "1.5x");
+        assert_eq!(multiplier(&json!("3")), "3x");
+        assert_eq!(multiplier(&Value::Null), "-");
+        assert_eq!(multiplier(&json!({})["pointsMultiplier"]), "-");
+    }
+
+    #[test]
+    fn tag_cells() {
+        let tagged = json!([
+            { "id": "1", "name": "Build On Stellar Hackathon - IBW 2026", "color": "#fff" },
+            { "id": "2", "name": "DeFi\n" },
+            { "id": "3", "name": "" },
+        ]);
+        assert_eq!(
+            tags(&tagged),
+            "Build On Stellar Hackathon - IBW 2026, DeFi "
+        );
+        assert_eq!(tags(&json!(["plain"])), "plain");
+        assert_eq!(tags(&json!([])), "-");
+        assert_eq!(tags(&Value::Null), "-");
+    }
+
+    #[test]
+    fn budget_cells() {
+        assert_eq!(usd(&json!("75000.00")), "$75,000");
+        assert_eq!(usd(&json!("1234567.5")), "$1,234,567.50");
+        assert_eq!(usd(&json!("999.99")), "$999.99");
+        assert_eq!(usd(&json!("100")), "$100");
+        assert_eq!(usd(&json!(250000)), "$250,000");
+        assert_eq!(usd(&json!("-1000.00")), "-$1,000");
+        assert_eq!(usd(&Value::Null), "-");
+        assert_eq!(usd(&json!("n/a")), "n/a");
     }
 }

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Duration;
 use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions};
-use wave_core::filter::{Bounds, Filter, Mode, Sort};
+use wave_core::filter::{Bounds, Filter, Mode, NextSync, Sort};
 use wave_core::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource};
 use wave_core::store::Store;
 
@@ -548,6 +548,50 @@ fn incremental_unassigned_sync_sees_newly_assigned_issues() -> Result<()> {
     // Probe and full page stay narrow; the incremental page reads the
     // broader scope so the newly assigned issue is refreshed.
     assert_eq!(pushed, [Some(false), Some(false), None]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn incremental_sync_sees_issues_that_close_or_gain_a_pr() -> Result<()> {
+    let mut store = Store::memory()?;
+    let closing = issue("closing", 300, false, RECENT);
+    let gaining_pr = issue("gaining-pr", 200, false, RECENT);
+    let staying = issue("staying", 100, false, RECENT);
+    let mut closed = issue("closing", 300, false, "2026-11-24T16:05:00Z");
+    closed["state"] = json!("closed");
+    let with_pr = issue("gaining-pr", 200, true, "2026-11-24T16:05:00Z");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 3, vec![closing.clone()]),
+        page(
+            100,
+            None,
+            None,
+            3,
+            vec![closing, gaining_pr, staying.clone()],
+        ),
+        page(100, None, None, 3, vec![closed, with_pr, staying]),
+    ]);
+    let config = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let first = engine.list("stellar", &unassigned(), whole_set())?;
+    assert_eq!(ids(&first), ["closing", "gaining-pr", "staying"]);
+    let second = engine.list("stellar", &unassigned(), whole_set())?;
+    assert!(!second.partial);
+    assert_eq!(ids(&second), ["staying"]);
+    let pushed: Vec<_> = source
+        .queries()
+        .iter()
+        .map(|query| (query.state.clone(), query.has_pr))
+        .collect();
+    // Probe and full page stay narrow; the incremental page drops the state
+    // and PR predicates so departures are seen and filtered locally.
+    let narrow = (Some("open".to_owned()), Some(false));
+    assert_eq!(pushed, [narrow.clone(), narrow, (None, None)]);
     source.complete();
     Ok(())
 }
@@ -1281,6 +1325,16 @@ fn repo_listing_is_cached_sorted_and_teaches_repo_ids() -> Result<()> {
         Freshness::Offline,
     )?;
     assert!(uncached.partial && uncached.data.data.is_empty());
+    // Each page is cached separately, so page 2 is not served from page 1.
+    let next_page = engine.repos(
+        PROGRAM,
+        &RepoQuery {
+            page: 2,
+            ..query.clone()
+        },
+        Freshness::Offline,
+    )?;
+    assert!(next_page.partial && next_page.data.data.is_empty());
 
     // Discovery already taught the UUID, so --repo needs no lookup request.
     let filter = Filter {
@@ -1403,5 +1457,684 @@ fn concurrent_scope_serves_cache_without_fetching_the_same_page() -> Result<()> 
         String::from_utf8_lossy(&child.stderr)
     );
     assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    Ok(())
+}
+
+fn unassigned() -> Filter {
+    Filter {
+        assigned: Some(false),
+        has_pr: Some(false),
+        ..Filter::default()
+    }
+}
+
+fn whole_set() -> ListingOptions {
+    ListingOptions {
+        all: true,
+        // A whole-set listing ignores the page window.
+        limit: 1,
+        page: 3,
+        ..ListingOptions::default()
+    }
+}
+
+#[test]
+fn whole_set_listing_returns_every_match_across_pages() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 150, vec![issue("a", 1, false, RECENT)]),
+        page(
+            100,
+            None,
+            Some("page2"),
+            150,
+            vec![issue("a", 1, false, RECENT), issue("b", 2, true, RECENT)],
+        ),
+        page(
+            100,
+            Some("page2"),
+            None,
+            150,
+            vec![issue("c", 3, false, RECENT), issue("d", 4, false, RECENT)],
+        ),
+    ]);
+    let filter = Filter {
+        has_pr: Some(false),
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let listing = engine.list("stellar", &filter, whole_set())?;
+    assert_eq!(listing.plan.mode, Mode::ScopedSync);
+    assert!(listing.plan.all);
+    assert!(!listing.partial);
+    assert_eq!(listing.total, 3);
+    assert_eq!(ids(&listing), ["a", "c", "d"]);
+    let error = engine
+        .list(
+            "stellar",
+            &filter,
+            ListingOptions {
+                new_since_last: true,
+                ..whole_set()
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("whole-set"), "{error}");
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn whole_set_after_a_scope_sync_is_served_from_the_cache() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = vec![
+        issue("a", 10, false, RECENT),
+        issue("b", 30, false, RECENT),
+        issue("c", 20, false, RECENT),
+    ];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 3, rows[..1].to_vec()),
+        page(100, None, None, 3, rows),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let sync = ListingOptions {
+        sync: true,
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let cold = engine.explain("stellar", &unassigned(), whole_set())?;
+    assert_eq!(
+        (cold.cached, cold.fresh, cold.next_sync),
+        (Some(false), Some(false), Some(NextSync::Full))
+    );
+    assert_eq!(cold.estimated_requests, None);
+    let synced = engine.list("stellar", &unassigned(), sync)?;
+    assert_eq!(synced.total, 3);
+
+    // `dwave sync --scope unassigned` and the rollup share one scope key, so
+    // the rollup needs no listing request, in any sort order.
+    let options = ListingOptions {
+        sort: Sort::Points,
+        ..whole_set()
+    };
+    let explained = engine.explain("stellar", &unassigned(), options)?;
+    assert_eq!(explained.mode, Mode::ScopedSync);
+    assert!(explained.all);
+    assert_eq!(explained.max_requests, 50);
+    assert_eq!(explained.estimated_requests, Some(1));
+    assert_eq!(
+        (explained.cached, explained.fresh, explained.next_sync),
+        (Some(true), Some(true), Some(NextSync::Cached))
+    );
+    let listing = engine.list("stellar", &unassigned(), options)?;
+    assert!(!listing.partial);
+    assert_eq!(ids(&listing), ["b", "c", "a"]);
+    assert_eq!(listing.total, 3);
+    let offline = engine.list(
+        "stellar",
+        &unassigned(),
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..options
+        },
+    )?;
+    assert!(!offline.partial);
+    assert_eq!(ids(&offline), ["b", "c", "a"]);
+    assert_eq!(source.queries().len(), 2);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn offline_whole_set_can_use_a_complete_broader_listing() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            20,
+            None,
+            None,
+            3,
+            vec![
+                issue("a", 4, false, RECENT),
+                issue("b", 2, false, RECENT),
+                issue("has-pr", 9, true, RECENT),
+            ],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.list("stellar", &Filter::default(), ListingOptions::default())?;
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..whole_set()
+    };
+    let filter = Filter {
+        has_pr: Some(false),
+        ..Filter::default()
+    };
+    let explained = engine.explain("stellar", &filter, offline)?;
+    assert_eq!(explained.cached, Some(true));
+    assert_eq!(explained.next_sync, Some(NextSync::Cached));
+    // Online, the exact scope is cold, so the broader cache is not "fresh".
+    assert_eq!(explained.fresh, Some(false));
+    let online = engine.explain("stellar", &filter, whole_set())?;
+    assert_eq!(
+        (online.cached, online.fresh, online.next_sync),
+        (Some(false), Some(false), Some(NextSync::Full))
+    );
+    let listing = engine.list("stellar", &filter, offline)?;
+    assert!(!listing.partial);
+    assert_eq!(listing.total, 2);
+    assert_eq!(ids(&listing), ["a", "b"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn budget_limited_whole_set_is_partial_and_says_how_much_is_cached() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 100, vec![issue("a", 1, false, RECENT)]),
+        page(
+            100,
+            None,
+            Some("resume-here"),
+            100,
+            vec![issue("a", 1, false, RECENT), issue("b", 1, false, RECENT)],
+        ),
+        page(
+            100,
+            Some("resume-here"),
+            None,
+            100,
+            vec![issue("c", 1, false, RECENT)],
+        ),
+    ]);
+    // The program and the probe leave one request: the first page only.
+    let tight = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let filter = unassigned();
+    let partial = Engine::new(&mut store, &source, tight).list("stellar", &filter, whole_set())?;
+    assert!(partial.partial);
+    assert_eq!(ids(&partial), ["a", "b"]);
+    for expected in [
+        "request budget reached",
+        "results cover only the 2 of ~100 scope issues cached so far; rerun to continue the sync",
+    ] {
+        assert!(
+            partial
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(expected)),
+            "{:?}",
+            partial.warnings
+        );
+    }
+
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let explained = engine.explain("stellar", &filter, whole_set())?;
+    assert_eq!(
+        (explained.cached, explained.fresh, explained.next_sync),
+        (Some(true), Some(false), Some(NextSync::Resume))
+    );
+    let resumed = engine.list("stellar", &filter, whole_set())?;
+    assert!(!resumed.partial);
+    assert!(resumed.warnings.is_empty(), "{:?}", resumed.warnings);
+    assert_eq!(ids(&resumed), ["a", "b", "c"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn whole_set_without_budget_for_the_probe_says_nothing_is_cached() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program]);
+    let config = EngineConfig {
+        max_requests: 1,
+        ..EngineConfig::default()
+    };
+    let listing =
+        Engine::new(&mut store, &source, config).list("stellar", &unassigned(), whole_set())?;
+    assert!(listing.partial);
+    assert!(listing.data.is_empty());
+    assert!(
+        listing
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("no part of this scope is cached yet")),
+        "{:?}",
+        listing.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_budget_hint_sets_aside_a_stale_program_refresh_and_the_probe() -> Result<()> {
+    let mut store = Store::memory()?;
+    // 4,900 issues need 49 pages, one less than the default budget of 50.
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 4_900, Vec::new()),
+        Reply::Program,
+        page(1, None, None, 4_900, Vec::new()),
+    ]);
+    let filter = unassigned();
+    let error = Engine::new(&mut store, &source, EngineConfig::default())
+        .list("stellar", &filter, whole_set())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("49 page requests"), "{error}");
+
+    // With the program cached, only the probe precedes the pages: 49 fit.
+    let warm = Engine::new(&mut store, &source, EngineConfig::default()).explain(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert_eq!(warm.next_sync, Some(NextSync::Full));
+    assert_eq!(warm.estimated_requests, Some(49));
+    assert_eq!(warm.page_budget, Some(49));
+
+    // A stale program costs one more request, so the same 49 pages no longer
+    // fit, and explain agrees with the engine's own error.
+    let stale_program = EngineConfig {
+        program_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let stale = Engine::new(&mut store, &source, stale_program.clone()).explain(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    assert_eq!(stale.next_sync, Some(NextSync::Full));
+    assert_eq!(stale.page_budget, Some(48));
+    assert_eq!(serde_json::to_value(&stale)?["page_budget"], 48);
+    let error = Engine::new(&mut store, &source, stale_program)
+        .list("stellar", &filter, whole_set())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("49 page requests"), "{error}");
+    assert!(error.contains("with 48 remaining"), "{error}");
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_budget_hint_counts_requests_the_engine_already_spent() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([Reply::Program]);
+    let config = EngineConfig {
+        max_requests: 5,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    engine.program("stellar", Freshness::Fresh)?;
+    // One request is spent and the program is cached, so the probe leaves 3.
+    let plan = engine.explain("stellar", &unassigned(), whole_set())?;
+    assert_eq!(plan.next_sync, Some(NextSync::Full));
+    assert_eq!(plan.page_budget, Some(3));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_counts_a_repo_lookup_against_the_page_budget() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..unassigned()
+    };
+    let plan = Engine::new(&mut store, &source, EngineConfig::default()).explain(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    // A cold program (1) and the repo search (1) precede the probe (1).
+    assert_eq!(plan.next_sync, Some(NextSync::Full));
+    assert_eq!(plan.page_budget, Some(47));
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn whole_set_waiting_on_another_sync_does_not_blame_the_budget() -> Result<()> {
+    use std::path::PathBuf;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct HoldingSource {
+        ready: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl WaveSource for HoldingSource {
+        fn program(&self, _: &str) -> Result<Value> {
+            Ok(json!({"id": PROGRAM}))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> Result<Vec<Value>> {
+            panic!("unexpected waves API request");
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> Result<Page<Value>> {
+            // Hold the scope lock during the probe; once the release sender
+            // is dropped, later pages return at once.
+            let _ = self.ready.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(10));
+            Ok(Page {
+                data: vec![issue("synced", 1, false, RECENT)],
+                total: Some(1),
+                next_cursor: None,
+            })
+        }
+
+        fn issue(&self, _: &str) -> Result<Option<Value>> {
+            panic!("unexpected issue API request");
+        }
+    }
+
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("whole-set-lock-{}-{unique}", std::process::id()))
+        .join("cache.db");
+    let (ready, entered) = channel();
+    let (release, pending) = channel();
+    let writer_path = path.clone();
+    let holder = thread::spawn(move || -> Result<()> {
+        let mut store = Store::open(writer_path)?;
+        let source = HoldingSource {
+            ready,
+            release: pending,
+        };
+        let result = Engine::new(&mut store, &source, EngineConfig::default()).list(
+            "stellar",
+            &unassigned(),
+            whole_set(),
+        )?;
+        assert!(!result.partial);
+        assert_eq!(ids(&result), ["synced"]);
+        Ok(())
+    });
+    entered.recv_timeout(Duration::from_secs(10))?;
+    // The holder cached the program before taking the scope lock, so this run
+    // makes no request at all.
+    let waiting = (|| -> Result<Listing> {
+        let mut store = Store::open(&path)?;
+        let source = Fixture::new([]);
+        let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+            "stellar",
+            &unassigned(),
+            whole_set(),
+        )?;
+        source.complete();
+        Ok(listing)
+    })();
+    release.send(())?;
+    drop(release);
+    holder.join().expect("holding worker panicked")?;
+    let waiting = waiting?;
+    assert!(waiting.partial);
+    assert!(waiting.data.is_empty());
+    assert!(
+        waiting
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("another process")),
+        "{:?}",
+        waiting.warnings
+    );
+    assert!(
+        !waiting
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("--max-requests")),
+        "{:?}",
+        waiting.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_whole_set_from_a_partial_broader_listing_points_to_an_online_run() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            1,
+            None,
+            Some("next"),
+            200,
+            vec![issue("a", 4, false, RECENT)],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.list(
+        "stellar",
+        &Filter::default(),
+        ListingOptions {
+            limit: 1,
+            ..ListingOptions::default()
+        },
+    )?;
+    let listing = engine.list(
+        "stellar",
+        &Filter {
+            has_pr: Some(false),
+            ..Filter::default()
+        },
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..whole_set()
+        },
+    )?;
+    assert!(listing.partial);
+    assert_eq!(ids(&listing), ["a"]);
+    let expected = "results come from a partly cached broader listing (1 of ~200 issues); an online run will sync this scope instead";
+    assert!(
+        listing.warnings.iter().any(|warning| warning == expected),
+        "{:?}",
+        listing.warnings
+    );
+    assert!(
+        !listing
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("rerun to continue")),
+        "{:?}",
+        listing.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn pending_full_resync_says_it_shows_the_previous_complete_sync() -> Result<()> {
+    let mut store = Store::memory()?;
+    let a = issue("a", 1, false, RECENT);
+    let b = issue("b", 1, false, RECENT);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![a.clone()]),
+        page(100, None, None, 2, vec![a.clone(), b]),
+        // Without a total, the forced resync starts, but no page fits.
+        Reply::Listing {
+            limit: 1,
+            cursor: None,
+            search: None,
+            page: Page {
+                data: vec![a],
+                total: None,
+                next_cursor: Some("next".into()),
+            },
+        },
+    ]);
+    let filter = unassigned();
+    let synced = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    let tight = EngineConfig {
+        max_requests: 1,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, tight).list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            full: true,
+            ..whole_set()
+        },
+    )?;
+    assert!(listing.partial);
+    assert_eq!(listing.as_of, synced.as_of);
+    assert_eq!(ids(&listing), ["a", "b"]);
+    let expected = format!(
+        "a full resync of this scope is pending; showing the previous complete sync from {}",
+        synced
+            .as_of
+            .expect("synced scope")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    assert!(
+        listing.warnings.contains(&expected),
+        "{:?}",
+        listing.warnings
+    );
+    assert!(
+        !listing
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("results cover only")),
+        "{:?}",
+        listing.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_reports_an_incremental_sync_for_a_stale_complete_scope() -> Result<()> {
+    let mut store = Store::memory()?;
+    let rows = vec![issue("a", 1, false, RECENT)];
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, rows.clone()),
+        page(100, None, None, 1, rows),
+    ]);
+    let filter = unassigned();
+    Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    let stale = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let explained =
+        Engine::new(&mut store, &source, stale).explain("stellar", &filter, whole_set())?;
+    assert_eq!(
+        (explained.cached, explained.fresh, explained.next_sync),
+        (Some(true), Some(false), Some(NextSync::Incremental))
+    );
+    assert_eq!(explained.page_budget, None);
+    assert!(serde_json::to_value(&explained)?
+        .get("page_budget")
+        .is_none());
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn explain_reports_result_pages_for_a_passthrough_listing() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(20, None, None, 1, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let options = ListingOptions::default();
+    let cold = engine.explain("stellar", &Filter::default(), options)?;
+    assert_eq!(cold.mode, Mode::Passthrough);
+    assert_eq!(
+        (cold.cached, cold.fresh, cold.next_sync),
+        (Some(false), Some(false), Some(NextSync::Pages))
+    );
+    assert_eq!(cold.estimated_requests, Some(1));
+    assert_eq!(cold.page_budget, None);
+    engine.list("stellar", &Filter::default(), options)?;
+    let warm = engine.explain("stellar", &Filter::default(), options)?;
+    assert_eq!(
+        (warm.cached, warm.fresh, warm.next_sync),
+        (Some(true), Some(true), Some(NextSync::Cached))
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn unfinished_incremental_refresh_warns_and_a_full_explain_replaces_it() -> Result<()> {
+    let mut store = Store::memory()?;
+    let a = issue("a", 1, false, RECENT);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![a.clone()]),
+        page(100, None, None, 1, vec![a]),
+        // The incremental refresh reads one page before the budget runs out.
+        page(
+            100,
+            None,
+            Some("more"),
+            2,
+            vec![issue("b", 1, false, "2026-11-24T16:05:00Z")],
+        ),
+    ]);
+    let filter = unassigned();
+    Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    let tight = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        max_requests: 1,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut store, &source, tight).list("stellar", &filter, whole_set())?;
+    assert!(listing.partial);
+    assert_eq!(ids(&listing), ["b", "a"]);
+    let expected = "the incremental refresh of this scope is unfinished, so recent changes may be missing; rerun to continue the sync";
+    assert!(
+        listing.warnings.iter().any(|warning| warning == expected),
+        "{:?}",
+        listing.warnings
+    );
+
+    let engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let resume = engine.explain("stellar", &filter, whole_set())?;
+    assert_eq!(resume.next_sync, Some(NextSync::Resume));
+    assert_eq!(resume.page_budget, None);
+    let full = engine.explain(
+        "stellar",
+        &filter,
+        ListingOptions {
+            full: true,
+            ..whole_set()
+        },
+    )?;
+    assert_eq!(full.next_sync, Some(NextSync::Full));
+    assert_eq!(full.estimated_requests, Some(1));
+    // The program is cached, so only the probe precedes the pages.
+    assert_eq!(full.page_budget, Some(49));
+    source.complete();
     Ok(())
 }

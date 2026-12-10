@@ -124,13 +124,26 @@ pub struct IssuesArgs {
     #[arg(long, value_enum, default_value = "updated")]
     pub sort: SortArg,
 
-    /// Number of issues per page.
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
-    pub limit: u32,
+    /// Number of issues per page [default: 20]. With --group-by, the number
+    /// of groups per page [default: all].
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: Option<u32>,
 
     /// One-based result page.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
+
+    /// Count matches per group over the whole matching set (synced like
+    /// `dwave sync`), one row per group.
+    #[arg(long, value_enum, value_name = "KEY", conflicts_with_all = ["new_since_last", "github"])]
+    pub group_by: Option<GroupByArg>,
+
+    /// Return every matching issue (synced like `dwave sync`); pair with --ndjson.
+    #[arg(
+        long,
+        conflicts_with_all = ["limit", "page", "group_by", "new_since_last", "github"]
+    )]
+    pub all: bool,
 
     /// Show only matches discovered since this query's last completed run.
     #[arg(long)]
@@ -147,6 +160,16 @@ pub struct IssuesArgs {
     /// Show the query plan using cached estimates.
     #[arg(long)]
     pub explain: bool,
+}
+
+impl IssuesArgs {
+    pub const DEFAULT_LIMIT: u32 = 20;
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum GroupByArg {
+    /// One row per repository (`repo.gitHubRepoFullName`).
+    Repo,
 }
 
 #[derive(Args)]
@@ -167,6 +190,10 @@ pub struct ReposArgs {
     /// Number of repositories to show, up to 100.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub limit: u32,
+
+    /// One-based result page.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub page: u32,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

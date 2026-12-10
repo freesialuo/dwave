@@ -3,8 +3,8 @@ mod render;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
-    CacheCommand, Cli, Command, ConfigCommand, FilterArgs, IssueCommand, IssuesArgs, PresetCommand,
-    ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
+    CacheCommand, Cli, Command, ConfigCommand, FilterArgs, GroupByArg, IssueCommand, IssuesArgs,
+    PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
@@ -20,6 +20,7 @@ use wave_core::{
     filter::Filter,
     gateway::{Gateway, HostPolicy},
     github::{GitHubClient, GitHubResult},
+    rollup::group_by_repo,
     source::{HttpWaveSource, RepoQuery},
     store::Store,
     watch::{WatchEntry, Watcher},
@@ -43,13 +44,7 @@ fn usage(error: anyhow::Error) -> anyhow::Error {
 fn main() -> ExitCode {
     match run() {
         Ok(exit) => exit,
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
-        {
-            ExitCode::SUCCESS
-        }
+        Err(error) if is_broken_pipe(&error) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {}", render::clean(&format!("{error:#}")));
             if error.is::<UsageError>() {
@@ -59,6 +54,15 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// A reader such as `head` closed stdout. JSON output wraps the I/O error.
+fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    let kind = error
+        .downcast_ref::<io::Error>()
+        .map(io::Error::kind)
+        .or_else(|| error.downcast_ref::<serde_json::Error>()?.io_error_kind());
+    kind == Some(io::ErrorKind::BrokenPipe)
 }
 
 fn run() -> Result<ExitCode> {
@@ -274,18 +278,27 @@ impl<'a> App<'a> {
             languages: args.languages.clone(),
             sort: Some(args.sort.into()),
             limit: args.limit,
-            page: 1,
+            page: args.page,
         };
         let refresh = engine.repos(id, &query, freshness)?;
         let count = refresh.data.data.len() as u64;
-        let total = refresh.data.total.unwrap_or(count).max(count);
+        // Rows on a later page also prove the earlier pages were full.
+        let seen = if count == 0 {
+            0
+        } else {
+            u64::from(args.page - 1) * u64::from(args.limit) + count
+        };
+        let total = refresh.data.total.unwrap_or(seen).max(seen);
         let mut report = Report::new(View::Repos, Value::Array(refresh.data.data), refresh.as_of)
             .program(program);
-        report.page = Some(render::Page {
-            page: 1,
-            limit: args.limit,
-            total,
-        });
+        let mut page = render::Page::new(args.page, args.limit, total);
+        // Without a total the seen rows are only a lower bound, so keep
+        // Wave's own continuation flag instead of stopping here.
+        if refresh.data.total.is_none() && refresh.data.has_next {
+            page.next_page = args.page.checked_add(1);
+            page.pages = page.pages.max(u64::from(args.page) + 1);
+        }
+        report.page = Some(page);
         report.meta.partial = refresh.partial || resolved.partial;
         report.meta.warnings = refresh.warnings;
         report.meta.warnings.extend(resolved.warnings);
@@ -293,28 +306,65 @@ impl<'a> App<'a> {
     }
 
     fn issues(&mut self, program: &str, args: &IssuesArgs) -> Result<Report> {
+        // Without --limit every group is on page 1, so a later page is empty.
+        if args.group_by.is_some() && args.limit.is_none() && args.page > 1 {
+            return Err(usage(anyhow!(
+                "--page with --group-by needs --limit; without it every group is on page 1"
+            )));
+        }
         let filter = self.filter(args.preset.as_deref(), &args.filter)?;
+        // Rollups and --all read the whole matching set; the page applies to
+        // the groups, not to the issues.
+        let whole = args.all || args.group_by.is_some();
         let options = ListingOptions {
             freshness: self.freshness,
             sort: args.sort.into(),
-            limit: args.limit,
-            page: args.page,
+            limit: match args.limit {
+                Some(limit) if !whole => limit,
+                _ => IssuesArgs::DEFAULT_LIMIT,
+            },
+            page: if whole { 1 } else { args.page },
             new_since_last: args.new_since_last,
             full: args.full,
             sync: false,
+            all: whole,
         };
         if args.explain {
             return self.explain(program, &filter, options);
         }
         let listing = self.engine().list(program, &filter, options)?;
         let changed = args.new_since_last && !listing.data.is_empty();
-        let mut report =
-            Report::new(View::Issues, Value::Array(listing.data), listing.as_of).program(program);
-        report.page = Some(render::Page {
-            page: args.page,
-            limit: args.limit,
-            total: listing.total,
-        });
+        let mut report = if let Some(GroupByArg::Repo) = args.group_by {
+            let groups = group_by_repo(&listing.data);
+            let total = groups.len() as u64;
+            let limit = args
+                .limit
+                .unwrap_or_else(|| u32::try_from(total).unwrap_or(u32::MAX).max(1));
+            let shown: Vec<_> = groups
+                .into_iter()
+                .skip(
+                    usize::try_from(u64::from(args.page - 1) * u64::from(limit))
+                        .unwrap_or(usize::MAX),
+                )
+                .take(limit as usize)
+                .collect();
+            let view = View::RepoRollup {
+                issues: listing.total,
+            };
+            let mut report = Report::new(view, to_json(shown)?, listing.as_of).program(program);
+            report.page = Some(render::Page::new(args.page, limit, total));
+            report
+        } else {
+            let (page, limit) = if args.all {
+                (1, u32::try_from(listing.total).unwrap_or(u32::MAX).max(1))
+            } else {
+                (args.page, options.limit)
+            };
+            let mut report = Report::new(View::Issues, Value::Array(listing.data), listing.as_of)
+                .program(program);
+            report.page = Some(render::Page::new(page, limit, listing.total));
+            report
+        };
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
@@ -323,9 +373,11 @@ impl<'a> App<'a> {
             .as_array()
             .is_some_and(|issues| !issues.is_empty());
         if filter.has_pr == Some(false) && !args.github && listed {
-            report.meta.warnings.push(
-                "Wave PR status can lag behind GitHub; verify with --github before applying".into(),
-            );
+            report.meta.warnings.push(if args.group_by.is_some() {
+                "Wave PR status can lag behind GitHub, so counts may include issues that already have a PR; verify with --github before applying".into()
+            } else {
+                "Wave PR status can lag behind GitHub; verify with --github before applying".into()
+            });
         }
         report.changed = changed;
         if let Some(issues) = report
@@ -596,4 +648,20 @@ fn report_for<T: Serialize>(view: View, refresh: Refresh<T>) -> Result<Report> {
 
 fn to_json(value: impl Serialize) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_pipes_are_recognized_inside_json_errors() {
+        let pipe = || io::Error::from(io::ErrorKind::BrokenPipe);
+        assert!(is_broken_pipe(&pipe().into()));
+        assert!(is_broken_pipe(&serde_json::Error::io(pipe()).into()));
+        assert!(!is_broken_pipe(
+            &serde_json::Error::io(io::Error::from(io::ErrorKind::Other)).into()
+        ));
+        assert!(!is_broken_pipe(&anyhow!("unrelated")));
+    }
 }
