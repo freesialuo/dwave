@@ -780,6 +780,23 @@ impl Store {
         Ok((selected, u64::try_from(position)?))
     }
 
+    /// Puts issues that [`Self::discover`] handed out back among the
+    /// undelivered matches of `name`. Its next report (the next first page)
+    /// lists them again while they still match.
+    pub(crate) fn requeue_discovered(&mut self, name: &str, ids: &[&str]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in ids {
+            tx.execute(
+                "UPDATE discovery_results SET delivered = 0 WHERE name = ?1 AND issue_id = ?2",
+                params![name, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<CacheStats> {
         let count = |table: &str| -> Result<u64> {
             let sql = format!("SELECT count(*) FROM {table}");

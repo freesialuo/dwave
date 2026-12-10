@@ -248,8 +248,10 @@ impl<'a> Watcher<'a> {
         for ((id, issue, as_of), enriched) in observed.into_iter().zip(enriched) {
             let mut snapshot = Snapshot::from_issue(issue.as_ref(), as_of);
             if let Some(enriched) = enriched {
-                if !enriched.partial {
-                    snapshot.github = enriched.status;
+                // What GitHub confirmed is recorded even when it leaves the
+                // verdict open; only a check that failed changes nothing.
+                if let Some(status) = enriched.observed() {
+                    snapshot.github = Some(status.clone());
                     snapshot.github_as_of = enriched.as_of;
                     if let Some(as_of) = enriched.as_of {
                         result.observe(as_of);
@@ -865,6 +867,98 @@ mod tests {
         assert_eq!(status(ID)?.unwrap().available, Some(true));
         assert_eq!(status(OTHER)?, Some(taken));
         assert_eq!(status(UNCHECKED)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_facts_are_recorded_while_the_verdict_stays_unknown() -> Result<()> {
+        let mut store = Store::memory()?;
+        let source = Fixture(RefCell::new(VecDeque::new()));
+        let start = now();
+        store.watch_add(ID, None, start)?;
+        store.upsert_issue(
+            &json!({
+                "id": ID, "state": "open", "gitHubIssueNumber": 1,
+                "repo": {"gitHubRepoFullName": "o/r"},
+            }),
+            start,
+        )?;
+        // A busy issue: one check reads only its latest link events.
+        let busy = |assignees: &[&str], prs: Vec<GhPr>| GhIssueStatus {
+            truncated: true,
+            ..GhIssueStatus::new(
+                "o/r",
+                "open",
+                assignees.iter().map(|login| (*login).to_owned()),
+                prs,
+            )
+        };
+        let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
+        let github =
+            GitHubClient::with_token(Arc::clone(&gateway), Duration::from_secs(1800), None);
+        let mut check = |minute: i64, status: &GhIssueStatus| -> Result<WatchCheck> {
+            let time = start + chrono::TimeDelta::minutes(minute);
+            cache_status(&store, "o/r", 1, Some(status), time)?;
+            Watcher::new(&mut store, &source, time, TTL, Freshness::Offline).check(Some(&github))
+        };
+        const DOUBT: &str = "GitHub issue o/r#1 has more linked activity than one check reads (100 events); an older pull request may still mention it";
+
+        // Assigned, so taken whatever the older events hold.
+        let baseline = check(0, &busy(&["alice"], vec![]))?;
+        assert!(!baseline.partial && baseline.changes.is_empty());
+
+        // The assignee leaves. GitHub confirms that nobody is assigned,
+        // though not that the issue is free: the fact is recorded and
+        // reported, and the verdict stays open.
+        let left = check(1, &busy(&[], vec![]))?;
+        assert!(left.partial);
+        assert_eq!(left.warnings, [DOUBT]);
+        let [ChangeEvent {
+            kind: ChangeKind::GitHubChanged { from, to },
+            ..
+        }] = &left.changes[..]
+        else {
+            panic!("{:?}", left.changes);
+        };
+        assert_eq!(from.assignees, ["alice"]);
+        assert_eq!(from.available, Some(false));
+        assert!(to.assignees.is_empty() && to.truncated);
+        assert_eq!((to.available, to.taken_by), (None, None));
+
+        // Nothing changed since: no event, and still no verdict.
+        let same = check(2, &busy(&[], vec![]))?;
+        assert!(same.partial && same.changes.is_empty());
+
+        // An open pull request of the repository mentions the issue: new
+        // activity that takes it. Then the mention leaves the window of
+        // events that are read, which is no change: it may still be open.
+        let mention = GhPr::new("https://github.com/o/r/pull/9", "open", false, Some(false));
+        let mentioned = check(3, &busy(&[], vec![mention]))?;
+        assert!(!mentioned.partial);
+        let [ChangeEvent {
+            kind: ChangeKind::GitHubChanged { from, to },
+            ..
+        }] = &mentioned.changes[..]
+        else {
+            panic!("{:?}", mentioned.changes);
+        };
+        assert_eq!((from.available, to.available), (None, Some(false)));
+        let slid = check(4, &busy(&[], vec![]))?;
+        assert!(slid.partial && slid.changes.is_empty());
+        assert_eq!(gateway.metrics().requests, 0);
+
+        // A check that fails keeps the last confirmed facts.
+        let time = start + chrono::TimeDelta::hours(2);
+        let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
+        let github = GitHubClient::with_token(gateway, Duration::from_secs(60), None);
+        let failed = Watcher::new(&mut store, &source, time, TTL, Freshness::Offline)
+            .check(Some(&github))?;
+        assert!(failed.changes.is_empty());
+        let log = store.watch_log(Some(ID), None)?;
+        assert_eq!(
+            log[0].snapshot.github.as_ref().unwrap().assignees,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ use wave_core::{
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
-    github::{GhIssueStatus, GhPr},
+    github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
     repos::AVAILABLE_FIELD,
 };
 
@@ -66,9 +66,16 @@ pub struct GitHubCheck {
     pub taken_by: TakenCounts,
     /// Taken issues left out of the result; 0 unless `filtered`.
     pub removed: u64,
-    /// Issues whose GitHub status could not be read, or that the request
-    /// budget did not reach. Left out in the `matching` scope, so that every
-    /// issue it lists is confirmed available; listed in the others.
+    /// Issues GitHub definitively has no record of: deleted, really a pull
+    /// request, in a repository that is gone or out of reach, or without a
+    /// usable GitHub reference on Wave. Left out when `filtered`, and never
+    /// a reason to call the result partial: asking again changes nothing.
+    pub missing: u64,
+    /// Issues whose GitHub status could not be read this time, or that the
+    /// request budget did not reach. Left out when `filtered`, so that
+    /// every issue listed is confirmed available; a new one waits for the
+    /// next run. Each issue handed to the check is exactly one of
+    /// `verified`, `missing`, `unverified`, and `unchecked`.
     pub unverified: u64,
     /// Matching issues that were not checked because the requested page was
     /// already full; they belong to later pages.
@@ -461,8 +468,12 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if let Some(github) = data.get("github") {
-                for line in github_lines(github, repo_name(data)) {
-                    writeln!(out, "{line}")?;
+                if data["github_missing"] == true {
+                    writeln!(out, "GitHub: not found (see warnings)")?;
+                } else {
+                    for line in github_lines(github, repo_name(data)) {
+                        writeln!(out, "{line}")?;
+                    }
                 }
                 writeln!(out, "GitHub as of: {}", cell(&data["github_as_of"]))?;
             }
@@ -988,7 +999,8 @@ fn issue_ref(issue: &Value) -> String {
 }
 
 /// The verdict on an issue row: `[GitHub: available]`, `[GitHub: taken:
-/// open PR #12]`, or `[GitHub unavailable]` when the check failed.
+/// open PR #12]`, `[GitHub: not found]` when GitHub has no such issue, or
+/// `[GitHub unavailable]` when the check failed.
 fn github_label(issue: &Value) -> String {
     let Some(github) = issue.get("github") else {
         return String::new();
@@ -999,6 +1011,7 @@ fn github_label(issue: &Value) -> String {
         .and_then(|status| status.verdict(repo_name(issue)))
     {
         Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        None if issue["github_missing"] == true => " [GitHub: not found]".into(),
         None if github.is_null() => " [GitHub unavailable]".into(),
         // A record without a verdict, as stored before 0.3.2.
         None => format!(
@@ -1064,10 +1077,23 @@ fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
                 lines.push(format!("GitHub PR: {}", clean(url)));
             }
         }
+        // Only the latest link events of the issue were read.
+        _ if status.truncated => lines.push(format!(
+            "GitHub PRs: none in the last {TIMELINE_EVENTS} link events ({UNREAD})"
+        )),
         _ => lines.push("GitHub PRs: none".into()),
+    }
+    if status.truncated && status.prs.as_ref().is_some_and(|prs| !prs.is_empty()) {
+        lines.push(format!(
+            "GitHub PRs: from the last {TIMELINE_EVENTS} link events only ({UNREAD})"
+        ));
     }
     lines
 }
+
+/// What a list of pull requests lacks when the issue has more link events
+/// than one check reads.
+const UNREAD: &str = "older activity not read";
 
 /// A GitHub status on one line, for change and history rows:
 /// `open; no assignee; PR o/r#12 open, closes this issue; taken: open PR o/r#12`.
@@ -1091,10 +1117,11 @@ fn github_summary(github: &Value) -> String {
         Some(prs) => prs.iter().map(|pr| pull_request(pr, None)).collect(),
         None => status.linked_prs.clone(),
     };
-    parts.push(if prs.is_empty() {
-        "no PR".into()
-    } else {
-        format!("PR {}", prs.join(", PR "))
+    parts.push(match (prs.is_empty(), status.truncated) {
+        (true, false) => "no PR".into(),
+        (true, true) => format!("no PR in the last {TIMELINE_EVENTS} link events ({UNREAD})"),
+        (false, false) => format!("PR {}", prs.join(", PR ")),
+        (false, true) => format!("PR {} ({UNREAD})", prs.join(", PR ")),
     });
     parts.extend(status.verdict(None));
     clean(&parts.join("; "))
@@ -1146,14 +1173,21 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
     } else {
         parts.push("none taken".into());
     }
+    if check.missing > 0 {
+        parts.push(format!(
+            "{} not found on GitHub{}",
+            check.missing,
+            if check.filtered { " and left out" } else { "" }
+        ));
+    }
     if check.unverified > 0 {
         parts.push(format!(
             "{} could not be checked{}",
             check.unverified,
-            if check.scope == CheckScope::Matching {
-                " and left out"
-            } else {
-                ""
+            match check.scope {
+                CheckScope::Matching => " and left out",
+                CheckScope::New => " and wait for the next run",
+                CheckScope::Listed => "",
             }
         ));
     }
@@ -1520,11 +1554,46 @@ mod tests {
         );
         assert!(!unknown.contains("available"), "{unknown}");
 
+        // Only the latest link events of a busy issue are read, so the list
+        // of pull requests says that it may not be all of them.
+        let busy = |assignees: &[&str], prs: Vec<GhPr>| {
+            let mut github = github("open", assignees, prs);
+            github["truncated"] = json!(true);
+            github["available"] = Value::Null;
+            rendered(&issue(github))
+        };
+        let none = busy(&[], vec![]);
+        assert_eq!(
+            github_part(&none)[..4],
+            [
+                "GitHub: unknown: more linked activity than one check reads",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PRs: none in the last 100 link events (older activity not read)",
+            ]
+        );
+        let some = busy(&[], vec![pull(9, "merged", false, Some(true))]);
+        assert_eq!(
+            github_part(&some)[3..5],
+            [
+                "GitHub PR: #9 merged, closes this issue  https://github.com/org/project/pull/9",
+                "GitHub PRs: from the last 100 link events only (older activity not read)",
+            ]
+        );
+        for line in github_part(&free).iter().chain(&github_part(&closed)) {
+            assert!(!line.contains("link events"), "{line}");
+        }
+
         let mut failed = issue(Value::Null);
         failed.data["github_as_of"] = Value::Null;
         assert_eq!(
             github_part(&rendered(&failed)),
             ["GitHub: unavailable (see warnings)", "GitHub as of: -"]
+        );
+        failed.data["github_missing"] = json!(true);
+        assert_eq!(
+            github_part(&rendered(&failed)),
+            ["GitHub: not found (see warnings)", "GitHub as of: -"]
         );
         // A record from before 0.3.2 has no verdict to print.
         let old = rendered(&issue(json!({
@@ -1560,6 +1629,10 @@ mod tests {
         let label = |github: Option<Value>| github_label(&row(github));
         assert_eq!(label(None), "");
         assert_eq!(label(Some(Value::Null)), " [GitHub unavailable]");
+        // GitHub's answer that there is no such issue is not a failure.
+        let mut gone = row(Some(Value::Null));
+        gone["github_missing"] = json!(true);
+        assert_eq!(github_label(&gone), " [GitHub: not found]");
         assert_eq!(
             label(Some(github("open", &[], vec![]))),
             " [GitHub: available]"
@@ -1619,7 +1692,7 @@ mod tests {
         report.meta.github_check = Some(GitHubCheck {
             filtered: true,
             scope: CheckScope::Matching,
-            issues: 9,
+            issues: 10,
             verified: 7,
             taken: 6,
             taken_by: TakenCounts {
@@ -1629,6 +1702,7 @@ mod tests {
                 referencing_pr: 1,
             },
             removed: 6,
+            missing: 1,
             unverified: 1,
             unchecked: 1,
         });
@@ -1638,7 +1712,7 @@ mod tests {
         assert_eq!(lines[2], "Page 1 of 1 · 1 of 1 issue(s)");
         assert_eq!(
             lines[3],
-            "GitHub: 7 of 9 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
+            "GitHub: 7 of 10 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 not found on GitHub and left out · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
         );
 
         // Annotating keeps every row, and a rollup carries the same summary.
@@ -1672,7 +1746,7 @@ mod tests {
         assert!(rendered(&report).ends_with(
             "\nGitHub: 1 of 2 listed issue(s) checked · 1 taken (1 closed) · 1 could not be checked\n"
         ));
-        // New issues GitHub could not check stay listed.
+        // New issues GitHub could not check are held back for the next run.
         report.meta.github_check = Some(GitHubCheck {
             filtered: true,
             scope: CheckScope::New,
@@ -1680,7 +1754,7 @@ mod tests {
             ..annotated
         });
         assert!(rendered(&report).ends_with(
-            "\nGitHub: 1 of 2 new issue(s) checked · 1 taken and left out (1 closed) · 1 could not be checked\n"
+            "\nGitHub: 1 of 2 new issue(s) checked · 1 taken and left out (1 closed) · 1 could not be checked and wait for the next run\n"
         ));
     }
 
@@ -1742,6 +1816,20 @@ mod tests {
             "open; no assignee; PR u"
         );
         assert_eq!(github_summary(&Value::Null), "-");
+        // A busy issue's summary says that its list may not be complete.
+        let busy = |prs: Vec<GhPr>| {
+            let mut github = github("open", &["al"], prs);
+            github["truncated"] = json!(true);
+            github_summary(&github)
+        };
+        assert_eq!(
+            busy(vec![]),
+            "open; assigned to al; no PR in the last 100 link events (older activity not read); taken: assigned to al"
+        );
+        assert_eq!(
+            busy(vec![pull(9, "merged", false, Some(false))]),
+            "open; assigned to al; PR org/project#9 merged (older activity not read); taken: assigned to al"
+        );
     }
 
     #[test]

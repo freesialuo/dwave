@@ -354,11 +354,16 @@ impl<'a> App<'a> {
                 (true, false) => CheckScope::Matching,
                 (true, true) => CheckScope::New,
             };
-            let (kept, summary) =
+            let (kept, summary, waiting) =
                 self.github_check(issues, scope, needed, &mut listing.warnings)?;
             issues = kept;
             listing.partial |= summary.unverified > 0;
             if verify && args.new_since_last {
+                // A new issue GitHub could not check is not reported, and
+                // not used up either: it goes back to the queue, where the
+                // next run finds it.
+                let waiting: Vec<_> = waiting.iter().map(String::as_str).collect();
+                self.engine().requeue_new(program, &filter, &waiting)?;
                 // Only this page of the new matches was checked, so the
                 // total drops by what it lost while the pages still follow
                 // the whole queue of new issues: the next one is reachable
@@ -444,21 +449,23 @@ impl<'a> App<'a> {
     ///
     /// [`CheckScope::Listed`] returns every issue, with a null status where
     /// GitHub gave none. The other scopes leave out the issues GitHub shows
-    /// as taken. [`CheckScope::Matching`] also leaves out those whose status
-    /// could not be read, so every issue it returns is confirmed available,
-    /// and stops early once `needed` issues are kept. [`CheckScope::New`]
-    /// keeps them: a new issue is reported once, so dropping it would lose
-    /// it. The caller reports a result with unverified issues as partial.
+    /// as taken, those it has no record of, and those whose status could
+    /// not be read, so every issue they return is confirmed available.
+    /// [`CheckScope::Matching`] stops early once `needed` issues are kept.
+    ///
+    /// Also returns the ids of the issues that were left out because they
+    /// could not be checked this time: new ones go back to the discovery
+    /// queue, and the caller reports the result as partial. An issue
+    /// GitHub has no record of is neither: no later run could confirm it.
     fn github_check(
         &self,
         issues: Vec<Value>,
         scope: CheckScope,
         needed: Option<usize>,
         warnings: &mut Vec<String>,
-    ) -> Result<(Vec<Value>, GitHubCheck)> {
+    ) -> Result<(Vec<Value>, GitHubCheck, Vec<String>)> {
         let client = self.github()?;
         let filtered = scope != CheckScope::Listed;
-        let keeps_unverified = scope != CheckScope::Matching;
         let mut check = GitHubCheck {
             filtered,
             scope,
@@ -466,10 +473,14 @@ impl<'a> App<'a> {
             ..GitHubCheck::default()
         };
         let mut kept = Vec::new();
+        let mut waiting = Vec::new();
         let mut budget_exhausted = false;
         let mut issues = issues.into_iter().peekable();
+        // Once the budget is spent or GitHub stops answering, the client
+        // sends nothing more, and the remaining chunks are still read: a
+        // status cached within the TTL is as good as a fetched one.
         while issues.peek().is_some() {
-            if budget_exhausted || needed.is_some_and(|needed| kept.len() >= needed) {
+            if needed.is_some_and(|needed| kept.len() >= needed) {
                 break;
             }
             let chunk: Vec<_> = issues.by_ref().take(BATCH_SIZE).collect();
@@ -477,7 +488,7 @@ impl<'a> App<'a> {
             let results = match client.statuses(&self.store, &references, self.freshness, self.now)
             {
                 Ok(batch) => {
-                    budget_exhausted = batch.budget_exhausted;
+                    budget_exhausted |= batch.budget_exhausted;
                     batch.results
                 }
                 Err(error) => chunk.iter().map(|_| failed_enrichment(&error)).collect(),
@@ -491,7 +502,9 @@ impl<'a> App<'a> {
                     .and_then(|status| status.taken_by);
                 attach(&mut issue, &result)?;
                 warnings.extend(result.warnings);
-                if !verified {
+                if result.missing {
+                    check.missing += 1;
+                } else if !verified {
                     check.unverified += 1;
                 } else {
                     check.verified += 1;
@@ -505,52 +518,40 @@ impl<'a> App<'a> {
                         }
                     }
                 }
-                let dropped = filtered && (taken.is_some() || !(verified || keeps_unverified));
-                if !dropped {
+                if !filtered || (verified && taken.is_none()) {
                     kept.push(issue);
-                }
-            }
-        }
-        if budget_exhausted {
-            // The issues the budget did not reach have no status either.
-            for mut issue in issues.by_ref() {
-                check.unverified += 1;
-                if keeps_unverified {
-                    attach(&mut issue, &GitHubResult::default())?;
-                    kept.push(issue);
+                } else if !verified && !result.missing {
+                    waiting.extend(issue["id"].as_str().map(str::to_owned));
                 }
             }
         }
         // Whatever is left was not needed to fill the page.
         check.unchecked = issues.len() as u64;
         check.removed = if filtered { check.taken } else { 0 };
+        let (of, outcome) = match scope {
+            CheckScope::New => ("new", "are not listed and wait for the next run"),
+            _ => ("matching", "are not listed"),
+        };
+        if filtered && check.missing > 0 {
+            warnings.push(format!(
+                "{} {of} issue(s) not found on GitHub and left out, see the other warnings",
+                check.missing
+            ));
+        }
         if filtered && check.unverified > 0 {
-            let (of, outcome, budget) = if keeps_unverified {
-                (
-                    "new",
-                    "are still listed",
-                    ": the request budget ran out, so raise --max-requests or check them with `dwave issue show ID --github`",
-                )
-            } else {
-                (
-                    "matching",
-                    "are not listed",
-                    ": the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests",
-                )
-            };
             warnings.push(format!(
                 "GitHub verified {} of {} {of} issues; the {} it could not check {outcome}{}",
                 check.verified,
-                check.issues - check.unchecked,
+                check.issues - check.unchecked - check.missing,
                 check.unverified,
                 if budget_exhausted {
-                    budget
+                    ": the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests"
                 } else {
                     ", see the other warnings"
                 }
             ));
         }
-        Ok((kept, check))
+        Ok((kept, check, waiting))
     }
 
     fn sync(&mut self, program: &str, args: &SyncArgs) -> Result<Report> {
@@ -851,6 +852,10 @@ fn attach(issue: &mut Value, result: &GitHubResult) -> Result<()> {
     if let Some(fields) = issue.as_object_mut() {
         fields.insert("github".into(), to_json(&result.status)?);
         fields.insert("github_as_of".into(), to_json(result.as_of)?);
+        // Tells "GitHub has no such issue" from a check that failed.
+        if result.missing {
+            fields.insert("github_missing".into(), Value::Bool(true));
+        }
     }
     Ok(())
 }
@@ -971,11 +976,22 @@ mod tests {
             cache_status(&app.store, "o/r", number, Some(status), app.now).unwrap();
         }
         let mut warnings = Vec::new();
-        let (kept, check) = app
+        let (kept, check, waiting) = app
             .github_check(rows(1..=130), scope, None, &mut warnings)
             .unwrap();
         assert_eq!(app.gateway.metrics().requests, 0);
+        assert_eq!(
+            check.issues,
+            check.verified + check.missing + check.unverified + check.unchecked
+        );
+        // Exactly the issues that were left out unchecked wait for a retry.
+        let dropped = if check.filtered { check.unverified } else { 0 };
+        assert_eq!(waiting.len() as u64, dropped);
+        assert!(waiting
+            .iter()
+            .all(|id| kept.iter().all(|issue| issue["id"] != id.as_str())));
         // As the report does: repeats of one warning collapse.
+        warnings.sort();
         warnings.dedup();
         (kept, check, warnings)
     }
@@ -998,36 +1014,36 @@ mod tests {
     fn a_spent_budget_leaves_unchecked_issues_out_of_a_verified_listing() {
         for token in TOKENS {
             let (kept, check, warnings) = check_without_budget(CheckScope::Matching, token);
-            // Only the issue GitHub confirmed as free is listed; #120 sits
-            // past the batch that ran out of budget, so nobody looked at it.
+            // Only the issues GitHub confirmed as free are listed. #120 sits
+            // past the batch that ran out of budget, and its cached answer
+            // still counts.
             let ids: Vec<_> = kept.iter().map(|issue| &issue["id"]).collect();
-            assert_eq!(ids, ["issue-1"]);
+            assert_eq!(ids, ["issue-1", "issue-120"]);
             assert_eq!(kept[0]["github"]["available"], true);
+            assert_eq!(kept[1]["github"]["available"], true);
             assert_eq!(
                 serde_json::to_value(&check).unwrap(),
                 json!({
-                    "filtered": true, "scope": "matching", "issues": 130, "verified": 2, "taken": 1,
+                    "filtered": true, "scope": "matching", "issues": 130, "verified": 3, "taken": 1,
                     "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 1, "referencing_pr": 0 },
-                    "removed": 1, "unverified": 128, "unchecked": 0,
+                    "removed": 1, "missing": 0, "unverified": 127, "unchecked": 0,
                 })
             );
             let mut expected = budget_warnings(token);
-            expected.push("GitHub verified 2 of 130 matching issues; the 128 it could not check are not listed: the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests");
+            expected.push("GitHub verified 3 of 130 matching issues; the 127 it could not check are not listed: the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests");
+            expected.sort_unstable();
             assert_eq!(warnings, expected, "{token:?}");
         }
     }
 
     #[test]
-    fn a_spent_budget_keeps_new_and_annotated_issues_without_a_verdict() {
+    fn a_spent_budget_leaves_new_issues_waiting_and_annotated_ones_without_a_verdict() {
         for token in TOKENS {
             let (kept, check, warnings) = check_without_budget(CheckScope::New, token);
-            // A new issue is reported once, so only the taken one is dropped.
-            assert_eq!(kept.len(), 129);
-            assert!(kept.iter().all(|issue| issue["id"] != "issue-2"));
-            assert_eq!(kept[0]["github"]["available"], true);
-            assert!(kept[1..]
-                .iter()
-                .all(|issue| issue["github"].is_null() && issue["github_as_of"].is_null()));
+            // Only confirmed new issues are reported. The taken one is
+            // dropped for good; the unchecked ones wait for the next run.
+            let ids: Vec<_> = kept.iter().map(|issue| &issue["id"]).collect();
+            assert_eq!(ids, ["issue-1", "issue-120"]);
             assert_eq!(
                 (
                     check.verified,
@@ -1035,22 +1051,28 @@ mod tests {
                     check.unverified,
                     check.unchecked
                 ),
-                (2, 1, 128, 0)
+                (3, 1, 127, 0)
             );
             let mut expected = budget_warnings(token);
-            expected.push("GitHub verified 2 of 130 new issues; the 128 it could not check are still listed: the request budget ran out, so raise --max-requests or check them with `dwave issue show ID --github`");
+            expected.push("GitHub verified 3 of 130 new issues; the 127 it could not check are not listed and wait for the next run: the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests");
+            expected.sort_unstable();
             assert_eq!(warnings, expected, "{token:?}");
 
             let (kept, check, warnings) = check_without_budget(CheckScope::Listed, token);
             assert_eq!(kept.len(), 130);
             assert_eq!(kept[1]["github"]["taken_by"], "closing_pr");
-            assert!(kept[2..].iter().all(|issue| issue["github"].is_null()));
+            assert_eq!(kept[119]["github"]["available"], true);
+            let unchecked = kept.iter().filter(|issue| issue["github"].is_null());
+            assert_eq!(unchecked.count(), 127);
+            assert!(kept[2]["github_as_of"].is_null());
             assert_eq!(
                 (check.filtered, check.verified, check.taken, check.removed),
-                (false, 2, 1, 0)
+                (false, 3, 1, 0)
             );
-            assert_eq!((check.unverified, check.unchecked), (128, 0));
-            assert_eq!(warnings, budget_warnings(token), "{token:?}");
+            assert_eq!((check.unverified, check.unchecked), (127, 0));
+            let mut expected = budget_warnings(token);
+            expected.sort_unstable();
+            assert_eq!(warnings, expected, "{token:?}");
         }
     }
 
@@ -1069,46 +1091,158 @@ mod tests {
             cache_status(&app.store, "o/r", 2, Some(&free), app.now).unwrap();
             let check = |scope| {
                 let mut warnings = Vec::new();
-                let (kept, check) = app
+                let (kept, check, waiting) = app
                     .github_check(rows(1..=2), scope, None, &mut warnings)
                     .unwrap();
-                (kept, check, warnings)
+                (kept, check, waiting, warnings)
             };
 
             // Asked for free issues, the listing leaves it out, as one it
-            // could not check: neither taken nor available.
-            let (kept, summary, warnings) = check(CheckScope::Matching);
-            assert_eq!(kept.len(), 1);
-            assert_eq!(kept[0]["id"], "issue-2");
-            assert_eq!(
+            // could not check: neither taken nor available. A new one
+            // waits for the next run.
+            for (scope, outcome) in [
                 (
-                    summary.verified,
-                    summary.taken,
-                    summary.removed,
-                    summary.unverified
+                    CheckScope::Matching,
+                    "matching issues; the 1 it could not check are not listed",
                 ),
-                (1, 0, 0, 1)
-            );
+                (
+                    CheckScope::New,
+                    "new issues; the 1 it could not check are not listed and wait for the next run",
+                ),
+            ] {
+                let (kept, summary, waiting, warnings) = check(scope);
+                assert_eq!(kept.len(), 1, "{scope:?}");
+                assert_eq!(kept[0]["id"], "issue-2");
+                assert_eq!(waiting, ["issue-1"]);
+                assert_eq!(
+                    (
+                        summary.verified,
+                        summary.taken,
+                        summary.removed,
+                        summary.unverified
+                    ),
+                    (1, 0, 0, 1)
+                );
+                assert_eq!(
+                    warnings,
+                    [
+                        doubt.to_owned(),
+                        format!("GitHub verified 1 of 2 {outcome}, see the other warnings"),
+                    ]
+                );
+            }
+
+            // Where the row stays, it carries the facts and no verdict.
+            let (kept, summary, waiting, warnings) = check(CheckScope::Listed);
+            assert_eq!(kept.len(), 2);
+            assert!(waiting.is_empty());
+            assert_eq!((summary.verified, summary.unverified), (1, 1));
+            let github = &kept[0]["github"];
+            assert_eq!(github["available"], Value::Null);
+            assert_eq!(github["taken_by"], Value::Null);
+            assert_eq!(github["prs"][0]["closes"], Value::Null);
+            assert_eq!(kept[1]["github"]["available"], true);
+            assert_eq!(warnings, [doubt]);
+            assert_eq!(app.gateway.metrics().requests, 0);
+        }
+    }
+
+    #[test]
+    fn issues_github_has_no_record_of_are_not_waited_for() {
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        for token in TOKENS {
+            let config = Config::default();
+            let app = app_without_budget(&config, token);
+            // #1 is free, GitHub has no #2, nobody could ask about #3, and
+            // the last Wave record names no GitHub issue at all.
+            cache_status(&app.store, "o/r", 1, Some(&free), app.now).unwrap();
+            cache_status(&app.store, "o/r", 2, None, app.now).unwrap();
+            let issues = || {
+                let mut issues = rows(1..=3);
+                issues.push(json!({ "id": "unlinked" }));
+                issues
+            };
+            for scope in [CheckScope::Matching, CheckScope::New] {
+                let mut warnings = Vec::new();
+                let (kept, check, waiting) = app
+                    .github_check(issues(), scope, None, &mut warnings)
+                    .unwrap();
+                let ids: Vec<_> = kept.iter().map(|issue| &issue["id"]).collect();
+                assert_eq!(ids, ["issue-1"], "{scope:?}");
+                // Only the issue a later run could confirm waits for one.
+                assert_eq!(waiting, ["issue-3"]);
+                assert_eq!(
+                    (
+                        check.issues,
+                        check.verified,
+                        check.missing,
+                        check.unverified
+                    ),
+                    (4, 1, 2, 1)
+                );
+                assert_eq!((check.taken, check.removed, check.unchecked), (0, 0, 0));
+                assert!(warnings.contains(&"GitHub issue o/r#2 is unavailable".to_owned()));
+                assert!(warnings
+                    .contains(&"Wave issue has no GitHub repository or issue number".to_owned()));
+                let of = if scope == CheckScope::New {
+                    "new"
+                } else {
+                    "matching"
+                };
+                assert!(warnings.contains(&format!(
+                    "2 {of} issue(s) not found on GitHub and left out, see the other warnings"
+                )));
+                let summary = warnings.last().unwrap();
+                assert!(
+                    summary.starts_with(&format!(
+                        "GitHub verified 1 of 2 {of} issues; the 1 it could not check "
+                    )),
+                    "{summary}"
+                );
+            }
+            // Without anything left to wait for, there is nothing to warn
+            // of beyond the answers themselves.
+            let mut warnings = Vec::new();
+            let gone = vec![rows(2..=2).remove(0), json!({ "id": "unlinked" })];
+            let (kept, check, waiting) = app
+                .github_check(gone, CheckScope::New, None, &mut warnings)
+                .unwrap();
+            assert!(kept.is_empty() && waiting.is_empty());
+            assert_eq!((check.missing, check.unverified), (2, 0));
             assert_eq!(
                 warnings,
                 [
-                    doubt,
-                    "GitHub verified 1 of 2 matching issues; the 1 it could not check are not listed, see the other warnings",
+                    "GitHub issue o/r#2 is unavailable",
+                    "Wave issue has no GitHub repository or issue number",
+                    "2 new issue(s) not found on GitHub and left out, see the other warnings",
                 ]
             );
 
-            // Where the row stays, it carries the facts and no verdict.
-            for scope in [CheckScope::Listed, CheckScope::New] {
-                let (kept, summary, warnings) = check(scope);
-                assert_eq!(kept.len(), 2, "{scope:?}");
-                assert_eq!((summary.verified, summary.unverified), (1, 1));
-                let github = &kept[0]["github"];
-                assert_eq!(github["available"], Value::Null, "{scope:?}");
-                assert_eq!(github["taken_by"], Value::Null);
-                assert_eq!(github["prs"][0]["closes"], Value::Null);
-                assert_eq!(kept[1]["github"]["available"], true);
-                assert_eq!(warnings[0], doubt);
-            }
+            // An annotated listing keeps the rows and marks them.
+            let mut warnings = Vec::new();
+            let (kept, check, waiting) = app
+                .github_check(issues(), CheckScope::Listed, None, &mut warnings)
+                .unwrap();
+            assert!(waiting.is_empty());
+            assert_eq!((check.missing, check.unverified), (2, 1));
+            let marked: Vec<_> = kept
+                .iter()
+                .map(|issue| {
+                    (
+                        issue["github"].is_null(),
+                        issue.get("github_missing").cloned(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                marked,
+                [
+                    (false, None),
+                    (true, Some(json!(true))),
+                    (true, None),
+                    (true, Some(json!(true))),
+                ]
+            );
             assert_eq!(app.gateway.metrics().requests, 0);
         }
     }
