@@ -947,3 +947,287 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
 
     assert_status(&run("0", false), 2);
 }
+
+/// Seeds the cache the way `dwave sync --scope unassigned` would.
+fn synced_unassigned_scope(name: &str) -> Fixture {
+    use wave_core::{
+        engine::{Engine, EngineConfig, ListingOptions},
+        filter::Filter,
+        source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
+    };
+
+    struct Source(Vec<Value>);
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(
+            &self,
+            query: &RemoteQuery,
+            cursor: Option<&str>,
+        ) -> anyhow::Result<Page<Issue>> {
+            let offset: usize = cursor.unwrap_or("0").parse()?;
+            let data: Vec<_> = self
+                .0
+                .iter()
+                .skip(offset)
+                .take(query.limit as usize)
+                .cloned()
+                .collect();
+            let end = offset + data.len();
+            Ok(Page {
+                data,
+                total: Some(self.0.len() as u64),
+                next_cursor: (end < self.0.len()).then(|| end.to_string()),
+            })
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+    }
+
+    let issue = |id: &str, repo: &str, points: u32, multiplier: Value| {
+        json!({
+            "id": id, "state": "open", "title": format!("Issue {id}"),
+            "waveProgramId": "stellar-id", "updatedAt": "2026-02-20T00:00:00Z",
+            "points": points, "pointsMultiplier": multiplier,
+            "prLink": null, "assignedApplicant": null, "assignees": [],
+            "gitHubIssueNumber": 1, "repo": { "id": format!("{repo}-id"), "gitHubRepoFullName": repo },
+        })
+    };
+    let mut with_pr = issue("with-pr", "org/project", 900, json!(1));
+    with_pr["prLink"] = json!("https://github.com/org/project/pull/1");
+    let fixture = Fixture::new(name);
+    let mut store = fixture.store();
+    Engine::new(
+        &mut store,
+        &Source(vec![
+            issue("one", "org/project", 500, json!(1)),
+            issue("two", "org/project", 100, json!(2)),
+            issue(
+                "three",
+                "org/other-project-with-a-name-longer-than-forty",
+                300,
+                json!(1.5),
+            ),
+            with_pr,
+        ]),
+        EngineConfig::default(),
+    )
+    .list(
+        "stellar",
+        &Filter {
+            assigned: Some(false),
+            has_pr: Some(false),
+            ..Filter::default()
+        },
+        ListingOptions {
+            sync: true,
+            limit: 1,
+            ..ListingOptions::default()
+        },
+    )
+    .unwrap();
+    fixture
+}
+
+#[test]
+fn group_by_repo_rolls_up_the_whole_synced_scope_offline() {
+    const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
+    let fixture = synced_unassigned_scope("group-by-repo");
+    let args = [
+        "issues",
+        "--preset",
+        "unassigned",
+        "--group-by",
+        "repo",
+        "--offline",
+    ];
+
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert!(lines[0].starts_with("REPO"), "{stdout}");
+    assert!(lines[0].ends_with("ISSUES  POINTS WEIGHTED"), "{stdout}");
+    let cells = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cells(lines[1]), ["org/project", "2", "600", "700"]);
+    // Long names stay complete so they can be pasted into `issues --repo`.
+    assert_eq!(cells(lines[2]), [LONG, "1", "300", "450"]);
+    assert_eq!(
+        lines[3],
+        "2 repositories · 3 issues · drill in with: dwave issues --repo OWNER/REPO"
+    );
+    assert!(String::from_utf8_lossy(&human.stderr).contains("counts may include issues"));
+
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let rollup = envelope(&fixture.run(&json_args), 0);
+    assert_eq!(rollup["meta"]["partial"], false);
+    assert_eq!(
+        rollup["data"],
+        json!([
+            { "repo": "org/project", "repo_id": "org/project-id", "issues": 2, "points": 600, "weighted_points": 700 },
+            { "repo": LONG, "repo_id": format!("{LONG}-id"), "issues": 1, "points": 300, "weighted_points": 450 },
+        ])
+    );
+    assert_eq!(
+        rollup["page"],
+        json!({ "page": 1, "limit": 2, "total": 2, "pages": 1, "next_page": null })
+    );
+
+    // Explicit --limit and --page window the groups, not the issues.
+    json_args.extend(["--limit", "1", "--page", "2"]);
+    let paged = envelope(&fixture.run(&json_args), 0);
+    assert_eq!(paged["data"].as_array().unwrap().len(), 1);
+    assert_eq!(paged["data"][0]["repo"], LONG);
+    assert_eq!(
+        paged["page"],
+        json!({ "page": 2, "limit": 1, "total": 2, "pages": 2, "next_page": null })
+    );
+    let mut paged_args = args.to_vec();
+    paged_args.extend(["--limit", "1", "--page", "2"]);
+    let paged = fixture.run(&paged_args);
+    assert!(String::from_utf8_lossy(&paged.stdout).ends_with(
+        "Page 2 of 2 · 1 of 2 repositories · 3 issues · drill in with: dwave issues --repo OWNER/REPO\n"
+    ));
+}
+
+#[test]
+fn all_streams_every_matching_issue_as_ndjson_offline() {
+    let fixture = synced_unassigned_scope("all-ndjson");
+    let output = fixture.run(&[
+        "issues",
+        "--preset",
+        "unassigned",
+        "--all",
+        "--ndjson",
+        "--offline",
+    ]);
+    assert_status(&output, 0);
+    let records: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    let mut ids: Vec<_> = records
+        .iter()
+        .map(|record| {
+            assert_eq!(record["schema"], "dwave/v1");
+            assert_eq!(record["meta"]["requests"], 0);
+            assert_eq!(
+                record["page"],
+                json!({ "page": 1, "limit": 3, "total": 3, "pages": 1, "next_page": null })
+            );
+            record["data"][0]["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["one", "three", "two"]);
+}
+
+#[test]
+fn whole_set_flags_reject_paging_github_and_discovery_as_usage_errors() {
+    let fixture = Fixture::new("whole-set-conflicts");
+    for args in [
+        &["issues", "--all", "--limit", "5"][..],
+        &["issues", "--all", "--page", "2"],
+        &["issues", "--all", "--group-by", "repo"],
+        &["issues", "--all", "--github"],
+        &["issues", "--all", "--new-since-last"],
+        &["issues", "--group-by", "repo", "--github"],
+        &["issues", "--group-by", "repo", "--new-since-last"],
+        &["issues", "--group-by", "label"],
+    ] {
+        let out = fixture.run(args);
+        assert_status(&out, 2);
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
+    }
+}
+
+#[test]
+fn explain_group_by_reports_whole_set_cost_and_cache_state() {
+    let fixture = synced_unassigned_scope("explain-group-by");
+    let warm = envelope(
+        &fixture.run(&[
+            "issues",
+            "--preset",
+            "unassigned",
+            "--group-by",
+            "repo",
+            "--explain",
+            "--json",
+        ]),
+        0,
+    );
+    let plan = &warm["data"];
+    assert_eq!(plan["mode"], "scoped_sync");
+    assert_eq!(plan["all"], true);
+    assert_eq!(plan["estimated_requests"], 1);
+    assert_eq!(plan["cached"], true);
+    assert_eq!(plan["fresh"], true);
+    assert_eq!(plan["next_sync"], "none");
+    assert_eq!(plan["max_requests"], 50);
+
+    let human = fixture.run(&[
+        "issues",
+        "--preset",
+        "unassigned",
+        "--group-by",
+        "repo",
+        "--explain",
+    ]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    for line in [
+        "Mode: scoped_sync",
+        "Estimated requests: 1",
+        "Whole matching set: yes",
+        "Cache: fresh",
+        "Next run: makes no listing requests",
+        "Request budget: 50 per run (--max-requests)",
+    ] {
+        assert!(
+            stdout.lines().any(|actual| actual == line),
+            "{line}: {stdout}"
+        );
+    }
+
+    // A scope that was never synced needs a full sync of unknown size.
+    let cold = envelope(
+        &fixture.run(&[
+            "issues",
+            "--group-by",
+            "repo",
+            "--explain",
+            "--max-requests",
+            "7",
+            "--json",
+        ]),
+        0,
+    );
+    assert_eq!(cold["data"]["all"], true);
+    assert_eq!(cold["data"]["cached"], false);
+    assert_eq!(cold["data"]["fresh"], false);
+    assert_eq!(cold["data"]["next_sync"], "full");
+    assert_eq!(cold["data"]["max_requests"], 7);
+    assert!(cold["data"]["estimated_requests"].is_null());
+    let sync = envelope(
+        &fixture.run(&["sync", "--scope", "unassigned", "--explain", "--json"]),
+        0,
+    );
+    assert_eq!(sync["data"]["all"], false);
+    assert_eq!(sync["data"]["next_sync"], "none");
+}

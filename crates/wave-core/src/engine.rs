@@ -1,4 +1,6 @@
-use crate::filter::{github_issue_number, issue_time, repo_name, Filter, Mode, Plan, Sort};
+use crate::filter::{
+    github_issue_number, issue_time, repo_name, Filter, Mode, NextSync, Plan, Sort,
+};
 use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
 use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
 use anyhow::{bail, ensure, Context, Result};
@@ -80,6 +82,9 @@ pub struct ListingOptions {
     pub new_since_last: bool,
     pub full: bool,
     pub sync: bool,
+    /// Return every match of the scoped sync instead of one page; `limit`
+    /// and `page` are ignored.
+    pub all: bool,
 }
 
 impl Default for ListingOptions {
@@ -92,6 +97,7 @@ impl Default for ListingOptions {
             new_since_last: false,
             full: false,
             sync: false,
+            all: false,
         }
     }
 }
@@ -103,6 +109,9 @@ impl ListingOptions {
         }
         if self.full && self.freshness == Freshness::Offline {
             bail!("a full sync requires network access");
+        }
+        if self.all && self.new_since_last {
+            bail!("a whole-set listing cannot report only new matches");
         }
         Ok(())
     }
@@ -116,7 +125,7 @@ impl ListingOptions {
     }
 
     fn forced_scope(self) -> bool {
-        self.full || self.sync || self.new_since_last
+        self.full || self.sync || self.new_since_last || self.all
     }
 }
 
@@ -565,15 +574,96 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .as_ref()
             .and_then(|cached| cached.data["id"].as_str());
         let mut plan = self.plan(program_id.unwrap_or(&slug), filter, options)?;
-        let state = self.store.scope_state(&scope_key(&plan)?)?;
+        let key = scope_key(&plan)?;
+        let initial = self.store.scope_state(&key)?.unwrap_or_default();
         plan.estimated_requests = match plan.mode {
-            Mode::ScopedSync => state.and_then(|state| state.estimated_requests),
+            Mode::ScopedSync => initial.estimated_requests,
             Mode::Passthrough => Some(options.target().div_ceil(u64::from(PAGE_LIMIT))),
         };
         if plan.mode == Mode::Passthrough {
             plan.remote.limit = options.target().min(u64::from(PAGE_LIMIT)) as u32;
         }
+        plan.all = options.all;
+        plan.max_requests = self.config.max_requests;
+
+        // Mirror `list` without requests: which cache would answer, and
+        // whether this run would have to fetch listing pages first.
+        let now = Utc::now();
+        let (key, state) =
+            if options.freshness == Freshness::Offline && initial.visible_as_of().is_none() {
+                self.offline_listing(&plan.remote)?
+                    .unwrap_or((key, initial))
+            } else {
+                (key, initial)
+            };
+        plan.cached = Some(state.visible_as_of().is_some());
+        // Freshness describes the scope a default run would use, which never
+        // falls back to an offline superset and may pick another scope.
+        let settled = ListingOptions {
+            freshness: Freshness::Default,
+            full: false,
+            ..options
+        };
+        let default_plan = self.plan(program_id.unwrap_or(&slug), filter, settled)?;
+        let default_key = scope_key(&default_plan)?;
+        let default_state = self.store.scope_state(&default_key)?.unwrap_or_default();
+        plan.fresh = Some(
+            default_state.visible_as_of().is_some()
+                && !self.needs_sync(
+                    &default_key,
+                    &default_plan,
+                    &default_state,
+                    filter,
+                    settled,
+                    now,
+                )?,
+        );
+        let fetches = options.freshness != Freshness::Offline
+            && self.needs_sync(&key, &plan, &state, filter, options, now)?;
+        plan.next_sync = Some(match plan.mode {
+            _ if !fetches => NextSync::Cached,
+            Mode::Passthrough => NextSync::Pages,
+            Mode::ScopedSync => {
+                let program_request = options.freshness.allows_fetch(
+                    program.as_ref().map(|cached| cached.fetched_at),
+                    self.config.program_ttl,
+                    now,
+                );
+                let remaining = self
+                    .config
+                    .max_requests
+                    .saturating_sub(u64::from(program_request));
+                self.next_scope_sync(&state, options, remaining, now)
+            }
+        });
         Ok(plan)
+    }
+
+    /// The scan `sync_scope` would start or continue, before its probe.
+    fn next_scope_sync(
+        &self,
+        state: &ScopeState,
+        options: ListingOptions,
+        remaining: u64,
+        now: DateTime<Utc>,
+    ) -> NextSync {
+        let replace_incremental = options.full
+            && state
+                .run
+                .as_ref()
+                .is_some_and(|run| run.kind == ScanKind::Incremental);
+        if state.run.is_some() && !replace_incremental {
+            return NextSync::Resume;
+        }
+        let auto_full = is_stale(state.full_at, self.config.full_interval, now)
+            && state
+                .estimated_requests
+                .is_none_or(|estimate| estimate < remaining);
+        if state.full_at.is_none() || options.full || auto_full {
+            NextSync::Full
+        } else {
+            NextSync::Incremental
+        }
     }
 
     pub fn list(
@@ -597,6 +687,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let program_id = record_id(&program.data)?;
         let resolution = self.resolve_repo(program_id, program_slug, filter, options.freshness)?;
         let mut plan = self.plan(program_id, filter, options)?;
+        plan.all = options.all;
+        plan.max_requests = self.config.max_requests;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
         plan.estimated_requests = initial.estimated_requests;
@@ -664,6 +756,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial = true;
             warnings.push("only part of a compatible listing is cached".into());
         }
+        if options.all {
+            if as_of.is_none() && options.freshness != Freshness::Offline {
+                warnings.push(
+                    "no part of this scope is cached yet, so results are empty; rerun with a larger --max-requests".into(),
+                );
+            } else if as_of.is_some() {
+                warnings.extend(self.unfinished_scope_warning(&key, &state)?);
+            }
+        }
         partial |= as_of.is_none()
             || match plan.mode {
                 Mode::ScopedSync => state.run.is_some(),
@@ -707,11 +808,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 count
             };
-            let data = matches
-                .into_iter()
-                .skip(options.offset())
-                .take(options.limit as usize)
-                .collect();
+            let data = if options.all {
+                matches
+            } else {
+                matches
+                    .into_iter()
+                    .skip(options.offset())
+                    .take(options.limit as usize)
+                    .collect()
+            };
             (data, total)
         };
         Ok(Listing {
@@ -741,6 +846,31 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         }
         Ok(best.map(|(_, key, state)| (key, state)))
+    }
+
+    /// Whole-set results from an unfinished scope sync are incomplete; say how
+    /// much of the scope they cover.
+    fn unfinished_scope_warning(&self, key: &str, state: &ScopeState) -> Result<Option<String>> {
+        let Some(run) = &state.run else {
+            return Ok(None);
+        };
+        if run.kind == ScanKind::Incremental {
+            return Ok(Some(
+                "the incremental refresh of this scope is unfinished, so recent changes may be missing; rerun to continue the sync".into(),
+            ));
+        }
+        let cached = self
+            .store
+            .scope_issues(key, state.visible_generation())?
+            .len();
+        Ok(Some(match state.total {
+            Some(total) => format!(
+                "results cover only the {cached} of ~{total} scope issues cached so far; rerun to continue the sync"
+            ),
+            None => format!(
+                "results cover only the {cached} scope issues cached so far; rerun to continue the sync"
+            ),
+        }))
     }
 
     fn plan(&self, program_id: &str, filter: &Filter, options: ListingOptions) -> Result<Plan> {
@@ -931,6 +1061,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     return Ok(false);
                 };
                 let page = result?;
+                state.total = page.total;
                 state.estimated_requests = page
                     .total
                     .map(|total| total.div_ceil(u64::from(PAGE_LIMIT)));

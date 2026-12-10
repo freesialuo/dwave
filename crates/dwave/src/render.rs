@@ -17,6 +17,10 @@ pub enum View {
     Presets,
     Plan,
     Issues,
+    /// Per-repository counts; `issues` is the size of the whole matching set.
+    RepoRollup {
+        issues: u64,
+    },
     Issue,
     Waves,
     Repos,
@@ -230,6 +234,23 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             if let Some(total) = data["total"].as_u64() {
                 writeln!(out, "Matching issues: {total}")?;
             }
+            if plan["all"].as_bool() == Some(true) {
+                writeln!(out, "Whole matching set: yes")?;
+            }
+            if let Some(cached) = plan["cached"].as_bool() {
+                let cache = match plan["fresh"].as_bool() {
+                    Some(true) => "fresh",
+                    _ if cached => "stale or incomplete",
+                    _ => "empty",
+                };
+                writeln!(out, "Cache: {cache}")?;
+            }
+            if let Some(next) = plan["next_sync"].as_str() {
+                writeln!(out, "Next run: {}", next_run(next, plan))?;
+            }
+            if let Some(budget) = plan["max_requests"].as_u64() {
+                writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
+            }
             Ok(())
         }
         View::Issues => {
@@ -264,6 +285,52 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     page.total,
                     page.next_hint()
                 )?;
+            }
+            Ok(())
+        }
+        View::RepoRollup { issues } => {
+            // Never truncate: the name is what `issues --repo` takes, so the
+            // column widens to the longest one instead.
+            let width = rows
+                .iter()
+                .map(|row| cell(&row["repo"]).chars().count())
+                .max()
+                .unwrap_or(0)
+                .max(40);
+            heading(
+                out,
+                color,
+                &format!(
+                    "{:<width$} {:>6} {:>7} {:>8}",
+                    "REPO", "ISSUES", "POINTS", "WEIGHTED"
+                ),
+            )?;
+            for row in rows {
+                writeln!(
+                    out,
+                    "{:<width$} {:>6} {:>7} {:>8}",
+                    cell(&row["repo"]),
+                    cell(&row["issues"]),
+                    cell(&row["points"]),
+                    cell(&row["weighted_points"]),
+                )?;
+            }
+            match &report.page {
+                _ if issues == 0 => writeln!(out, "No matching issues")?,
+                Some(page) => {
+                    let shown = if rows.len() as u64 == page.total {
+                        String::new()
+                    } else {
+                        format!("{} · {} of ", page.label(), rows.len())
+                    };
+                    writeln!(
+                        out,
+                        "{shown}{} repositories · {issues} issues{} · drill in with: dwave issues --repo OWNER/REPO",
+                        page.total,
+                        page.next_hint()
+                    )?;
+                }
+                None => {}
             }
             Ok(())
         }
@@ -456,6 +523,34 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
         }
     }
     writeln!(out)
+}
+
+/// How the next run fills the plan's scope, with its listing request cost.
+fn next_run(next: &str, plan: &Value) -> String {
+    let estimate = plan["estimated_requests"].as_u64();
+    match next {
+        "none" => "makes no listing requests".into(),
+        "pages" => "fetches result pages".into(),
+        "resume" => "continues the unfinished sync from its cursor".into(),
+        "incremental" => "incremental sync of recently updated issues".into(),
+        "full" => match estimate {
+            Some(pages) => {
+                let fits = plan["max_requests"]
+                    .as_u64()
+                    .is_none_or(|budget| pages < budget);
+                format!(
+                    "full sync (1 probe + ~{pages} page requests){}",
+                    if fits {
+                        ""
+                    } else {
+                        "; exceeds the request budget, raise --max-requests"
+                    }
+                )
+            }
+            None => "full sync (1 probe + pages; the probe reveals the count)".into(),
+        },
+        other => clean(other),
+    }
 }
 
 fn assignee(issue: &Value) -> String {

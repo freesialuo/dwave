@@ -3,8 +3,8 @@ mod render;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
-    CacheCommand, Cli, Command, ConfigCommand, FilterArgs, IssueCommand, IssuesArgs, PresetCommand,
-    ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
+    CacheCommand, Cli, Command, ConfigCommand, FilterArgs, GroupByArg, IssueCommand, IssuesArgs,
+    PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
@@ -20,6 +20,7 @@ use wave_core::{
     filter::Filter,
     gateway::{Gateway, HostPolicy},
     github::{GitHubClient, GitHubResult},
+    rollup::group_by_repo,
     source::{HttpWaveSource, RepoQuery},
     store::Store,
     watch::{WatchEntry, Watcher},
@@ -296,23 +297,58 @@ impl<'a> App<'a> {
 
     fn issues(&mut self, program: &str, args: &IssuesArgs) -> Result<Report> {
         let filter = self.filter(args.preset.as_deref(), &args.filter)?;
+        // Rollups and --all read the whole matching set; the page applies to
+        // the groups, not to the issues.
+        let whole = args.all || args.group_by.is_some();
         let options = ListingOptions {
             freshness: self.freshness,
             sort: args.sort.into(),
-            limit: args.limit,
-            page: args.page,
+            limit: match args.limit {
+                Some(limit) if !whole => limit,
+                _ => IssuesArgs::DEFAULT_LIMIT,
+            },
+            page: if whole { 1 } else { args.page },
             new_since_last: args.new_since_last,
             full: args.full,
             sync: false,
+            all: whole,
         };
         if args.explain {
             return self.explain(program, &filter, options);
         }
         let listing = self.engine().list(program, &filter, options)?;
         let changed = args.new_since_last && !listing.data.is_empty();
-        let mut report =
-            Report::new(View::Issues, Value::Array(listing.data), listing.as_of).program(program);
-        report.page = Some(render::Page::new(args.page, args.limit, listing.total));
+        let mut report = if let Some(GroupByArg::Repo) = args.group_by {
+            let groups = group_by_repo(&listing.data);
+            let total = groups.len() as u64;
+            let limit = args
+                .limit
+                .unwrap_or_else(|| u32::try_from(total).unwrap_or(u32::MAX).max(1));
+            let shown: Vec<_> = groups
+                .into_iter()
+                .skip(
+                    usize::try_from(u64::from(args.page - 1) * u64::from(limit))
+                        .unwrap_or(usize::MAX),
+                )
+                .take(limit as usize)
+                .collect();
+            let view = View::RepoRollup {
+                issues: listing.total,
+            };
+            let mut report = Report::new(view, to_json(shown)?, listing.as_of).program(program);
+            report.page = Some(render::Page::new(args.page, limit, total));
+            report
+        } else {
+            let (page, limit) = if args.all {
+                (1, u32::try_from(listing.total).unwrap_or(u32::MAX).max(1))
+            } else {
+                (args.page, options.limit)
+            };
+            let mut report = Report::new(View::Issues, Value::Array(listing.data), listing.as_of)
+                .program(program);
+            report.page = Some(render::Page::new(page, limit, listing.total));
+            report
+        };
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
@@ -321,9 +357,11 @@ impl<'a> App<'a> {
             .as_array()
             .is_some_and(|issues| !issues.is_empty());
         if filter.has_pr == Some(false) && !args.github && listed {
-            report.meta.warnings.push(
-                "Wave PR status can lag behind GitHub; verify with --github before applying".into(),
-            );
+            report.meta.warnings.push(if args.group_by.is_some() {
+                "Wave PR status can lag behind GitHub, so counts may include issues that already have a PR; verify with --github before applying".into()
+            } else {
+                "Wave PR status can lag behind GitHub; verify with --github before applying".into()
+            });
         }
         report.changed = changed;
         if let Some(issues) = report
