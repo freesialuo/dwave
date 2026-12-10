@@ -190,8 +190,9 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
-    /// False when only a prefix of the scope was read: a partial listing or
-    /// a title search that has only counted matches in a prefix.
+    /// False when the rows served miss part of the scope, or a title search
+    /// has only counted matches in a prefix. A failed program refresh alone
+    /// leaves it true; `partial` reports that.
     pub total_exact: bool,
     pub plan: Plan,
 }
@@ -273,6 +274,23 @@ struct RepoCatalogue {
     /// Whether this is the progress of a fetch that has not finished.
     #[serde(skip)]
     unfinished: bool,
+    /// The refresh that produced these rows, allocated in order by the
+    /// store; rows from earlier builds have 0. A later refresh supersedes an
+    /// earlier one, whatever their timestamps say.
+    #[serde(default)]
+    generation: u64,
+}
+
+/// Why a catalogue fetch ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogueEnd {
+    /// Every matching repository is listed.
+    Complete,
+    Budget,
+    /// Pages in a row added no repository while Wave advertised more.
+    Idle,
+    /// Wave's last page left the listing short of Wave's own count.
+    Short,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -364,12 +382,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .to_owned();
         let catalogue = self.repo_catalogue(&program_id, options)?;
         let mut partial = program.partial || catalogue.partial;
-        // Only a complete catalogue counts every matching repository.
-        let mut total_exact = catalogue.as_of.is_some() && !catalogue.data.unfinished;
+        // Only the rows of a complete catalogue that Wave's count agrees with
+        // count every matching repository, whether or not a refresh failed.
+        let complete = catalogue.as_of.is_some() && !catalogue.data.unfinished;
+        let mut total_exact = complete;
         let mut warnings = program.warnings;
         warnings.extend(catalogue.warnings);
         let mut data = catalogue.data.data;
-        if let Some(total) = catalogue.data.total.filter(|_| !catalogue.partial) {
+        if let Some(total) = catalogue.data.total.filter(|_| complete) {
             let listed = data.len() as u64;
             if listed < total {
                 partial = true;
@@ -529,42 +549,59 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let key = |kind: &str| {
             serde_json::to_string(&(kind, program_id, &query.search, &query.languages))
         };
-        let (key, unfinished_key) = (key("catalogue")?, key("unfinished-catalogue")?);
+        let (key, unfinished_key, counter_key) = (
+            key("catalogue")?,
+            key("unfinished-catalogue")?,
+            key("catalogue-generation")?,
+        );
         let cached: Option<Cached<RepoCatalogue>> = self.store.cached_repo_listing(&key)?;
         let mut unfinished: Option<Cached<RepoCatalogue>> =
             self.store.cached_repo_listing(&unfinished_key)?;
         let now = Utc::now();
         let ttl = self.config.listing_ttl;
-        let mut budget = false;
-        // Whether Wave kept listing pages without a new repository.
-        let mut stalled = false;
-        // Whether a rerun continues the unfinished fetch instead of restarting.
-        let mut resumable = false;
+        // How the fetch of this run ended, if it ran.
+        let mut ended = None;
         let as_of = cached.as_ref().map(|value| value.fetched_at);
-        // Pages fetched within one TTL belong to the same listing, so a
-        // budget-limited fetch continues instead of starting over.
+        let complete_generation = cached.as_ref().map(|value| value.data.generation);
+        // Pages fetched within one TTL by a refresh later than the complete
+        // catalogue belong to the same listing, so a budget-limited fetch
+        // continues instead of starting over.
         let continues = |progress: &Cached<RepoCatalogue>| {
-            options.freshness != Freshness::Fresh && !is_stale(Some(progress.fetched_at), ttl, now)
+            options.freshness != Freshness::Fresh
+                && !is_stale(Some(progress.fetched_at), ttl, now)
+                && complete_generation.is_none_or(|complete| progress.data.generation > complete)
         };
-        // An online run finishes a refresh newer than the complete catalogue.
-        let unfinished_refresh = options.freshness != Freshness::Offline
-            && unfinished.as_ref().is_some_and(|progress| {
-                continues(progress) && as_of.is_none_or(|as_of| progress.fetched_at > as_of)
-            });
+        // An online run finishes such a refresh even within the TTL of the
+        // complete catalogue it supersedes.
+        let unfinished_refresh =
+            options.freshness != Freshness::Offline && unfinished.as_ref().is_some_and(&continues);
         if options.freshness.allows_fetch(as_of, ttl, now) || unfinished_refresh {
             let resumed = unfinished
                 .take_if(|progress| continues(progress))
                 .map(|progress| (progress.data, progress.fetched_at));
-            let (mut catalogue, started_at) =
-                resumed.unwrap_or_else(|| (RepoCatalogue::default(), now));
+            let (mut catalogue, started_at) = match resumed {
+                Some(resumed) => resumed,
+                None => {
+                    let generation = self.store.next_repo_generation(
+                        &counter_key,
+                        [&key, &unfinished_key],
+                        now,
+                    )?;
+                    let fresh = RepoCatalogue {
+                        generation,
+                        ..RepoCatalogue::default()
+                    };
+                    (fresh, now)
+                }
+            };
             let mut seen: HashSet<String> =
                 catalogue.data.iter().filter_map(repo_identity).collect();
             let mut idle_pages = 0;
-            let finished = loop {
+            let end = loop {
                 query.page = catalogue.pages + 1;
                 let Some(result) = self.request(|source| source.program_repos(program_id, &query))
                 else {
-                    break Ok(false);
+                    break Ok(CatalogueEnd::Budget);
                 };
                 let page = match result {
                     Ok(page) => page,
@@ -581,44 +618,53 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 }
                 catalogue.total = page.total.or(catalogue.total);
                 catalogue.pages += 1;
+                let short = catalogue
+                    .total
+                    .is_some_and(|total| (catalogue.data.len() as u64) < total);
                 if page.next_cursor.is_none() {
-                    break Ok(true);
+                    break Ok(if short {
+                        CatalogueEnd::Short
+                    } else {
+                        CatalogueEnd::Complete
+                    });
                 }
                 if catalogue.data.len() > listed {
                     idle_pages = 0;
-                } else if catalogue.total.is_some() {
-                    // Wave's count tells whether repositories are missing.
-                    break Ok(true);
+                } else if catalogue.total.is_some() && !short {
+                    // Wave's count is reached; its extra pages repeat it.
+                    break Ok(CatalogueEnd::Complete);
                 } else {
-                    // Without a count, later pages may still hold new
-                    // repositories, but a listing that never ends must stop.
+                    // Later pages may still hold the missing repositories,
+                    // but a listing that never ends must stop.
                     idle_pages += 1;
                     if idle_pages == REPO_IDLE_PAGES {
-                        stalled = true;
-                        break Ok(false);
+                        break Ok(CatalogueEnd::Idle);
                     }
                 }
             };
-            if matches!(finished, Ok(true)) {
-                self.store.save_repo_listing(&key, &catalogue, started_at)?;
-                // Keep the progress of a fetch that started after this one.
+            if matches!(end, Ok(CatalogueEnd::Complete)) {
                 self.store
-                    .delete_repo_listing(&unfinished_key, started_at)?;
+                    .save_repo_catalogue(&key, &catalogue, started_at)?;
+                // A later refresh keeps its progress.
+                self.store
+                    .delete_repo_progress(&unfinished_key, catalogue.generation)?;
                 return Ok(Refresh::fetched(catalogue, started_at));
             }
             if catalogue.pages > 0 {
                 self.store
-                    .save_repo_listing(&unfinished_key, &catalogue, started_at)?;
+                    .save_repo_catalogue(&unfinished_key, &catalogue, started_at)?;
                 unfinished = Some(Cached {
                     data: catalogue,
                     fetched_at: started_at,
                 });
-                resumable = true;
             }
-            finished?;
-            budget = !stalled;
+            ended = Some(end?);
         }
-        let progress = unfinished.filter(|progress| !progress.data.data.is_empty());
+        let budget = ended == Some(CatalogueEnd::Budget);
+        // Pages that listed nothing still show a refresh that ran.
+        let progress = unfinished.filter(|progress| progress.data.pages > 0);
+        // Whether this run saved that progress, so a rerun continues it.
+        let resumable = ended.is_some() && progress.is_some();
         // --fresh always starts over, so only a plain rerun resumes.
         let rerun = if options.freshness == Freshness::Fresh {
             "rerun without --fresh"
@@ -637,14 +683,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 String::new()
             };
-            if stalled {
-                format!(
+            match ended {
+                Some(CatalogueEnd::Idle) => format!(
                     "Wave listed {REPO_IDLE_PAGES} pages in a row without a new repository but reports more after listing {listed} repositories{covered}; {rerun} to continue"
-                )
-            } else {
-                format!(
+                ),
+                Some(CatalogueEnd::Short) => format!(
+                    "Wave counts {} matching repositories but listed {listed}{covered}; its pages may have shifted during the fetch, so rerun with --fresh to list them again",
+                    progress.data.total.unwrap_or_default()
+                ),
+                _ => format!(
                     "request budget reached after listing {listed}{of_total} repositories{covered}; {rerun} to continue, or raise --max-requests"
-                )
+                ),
             }
         };
         // A complete catalogue, even a stale one, beats an unfinished fetch.
@@ -690,7 +739,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if let Some(progress) = progress.filter(|_| resumable) {
             // The older complete catalogue stands in until the refresh ends.
             listing.partial = true;
-            if stalled {
+            if !budget {
                 listing.warnings.push(
                     "the repository listing refresh did not finish; serving the previous listing"
                         .into(),
@@ -1474,13 +1523,18 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 ));
             }
         }
-        partial |= as_of.is_none()
+        // Whether the served rows miss part of the scope, whatever else made
+        // the result partial (a program refresh, a busy lock).
+        let unread = as_of.is_none()
+            || (reused_cache && state.run.is_some())
             || match plan.mode {
                 Mode::ScopedSync => state.run.is_some(),
                 Mode::Passthrough => {
                     state.run.is_some() && (matches.len() as u64) < options.target(filter)
                 }
             };
+        partial |= unread;
+        let mut deferred = false;
 
         if partial
             && filter.search.is_some()
@@ -1507,6 +1561,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let (data, total) = if options.new_since_last {
             if partial {
                 warnings.push("discovery was deferred until the scope sync completes".into());
+                deferred = true;
                 (Vec::new(), 0)
             } else {
                 // A learned repo UUID can tighten the remote scope. The
@@ -1548,9 +1603,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
-            // A partial listing read only part of its scope, so its count is
-            // a lower bound; so is an unfinished title search.
-            total_exact: !partial && (filter.search.is_none() || state.run.is_none()),
+            // Rows that miss part of the scope count a lower bound; so does an
+            // unfinished title search or a deferred discovery.
+            total_exact: !unread && !deferred && (filter.search.is_none() || state.run.is_none()),
             plan,
         })
     }
@@ -2287,6 +2342,179 @@ fn valid_repo_part(value: &str) -> bool {
 }
 
 #[cfg(test)]
+mod repo_progress_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    /// Wave with the second catalogue page only; records requested pages.
+    struct Source(RefCell<Vec<u32>>);
+
+    impl WaveSource for Source {
+        fn program(&self, _: &str) -> Result<Value> {
+            bail!("the program record is cached")
+        }
+
+        fn waves(&self, _: &str, _: u32) -> Result<Vec<Value>> {
+            bail!("no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> Result<Page<Value>> {
+            bail!("no issue listing")
+        }
+
+        fn issue(&self, _: &str) -> Result<Option<Value>> {
+            bail!("no single-issue endpoint")
+        }
+
+        fn program_repos(&self, _: &str, query: &RepoQuery) -> Result<Page<Value>> {
+            self.0.borrow_mut().push(query.page);
+            Ok(Page {
+                data: vec![repo("other/repo")],
+                total: Some(2),
+                next_cursor: None,
+            })
+        }
+    }
+
+    fn repo(name: &str) -> Value {
+        json!({ "id": format!("program-repo-{name}"), "issueCount": 1, "repo": { "gitHubRepoFullName": name } })
+    }
+
+    fn names(listing: &RepoListing) -> Vec<&str> {
+        listing
+            .data
+            .iter()
+            .filter_map(|record| record["repo"]["gitHubRepoFullName"].as_str())
+            .collect()
+    }
+
+    fn catalogue_key(kind: &str) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            kind,
+            "program",
+            None::<String>,
+            Vec::<String>::new(),
+        ))?)
+    }
+
+    /// A complete catalogue of refresh 1 and the progress of refresh
+    /// `generation`, all written in the same millisecond, as a fast run or a
+    /// clock that steps back produces.
+    fn tied_rows(generation: u64) -> Result<(Store, String)> {
+        let store = Store::memory()?;
+        let now = Utc::now();
+        store.save_program("stellar", &json!({ "id": "program" }), now)?;
+        let complete = RepoCatalogue {
+            data: vec![repo("old/repo")],
+            total: Some(1),
+            pages: 1,
+            generation: 1,
+            ..RepoCatalogue::default()
+        };
+        store.save_repo_catalogue(&catalogue_key("catalogue")?, &complete, now)?;
+        let progress = RepoCatalogue {
+            data: vec![repo("new/repo")],
+            total: Some(2),
+            pages: 1,
+            generation,
+            ..RepoCatalogue::default()
+        };
+        let progress_key = catalogue_key("unfinished-catalogue")?;
+        store.save_repo_catalogue(&progress_key, &progress, now)?;
+        Ok((store, progress_key))
+    }
+
+    #[test]
+    fn a_catalogue_shorter_than_waves_count_is_never_exact() -> Result<()> {
+        let mut store = Store::memory()?;
+        let now = Utc::now();
+        store.save_program("stellar", &json!({ "id": "program" }), now)?;
+        // An earlier build stored two repositories against Wave's count of
+        // three as complete; a refresh then runs out of budget at once.
+        let short = RepoCatalogue {
+            data: vec![repo("a/repo"), repo("b/repo")],
+            total: Some(3),
+            pages: 1,
+            ..RepoCatalogue::default()
+        };
+        store.save_repo_catalogue(&catalogue_key("catalogue")?, &short, now)?;
+        let source = Source(RefCell::default());
+        let config = EngineConfig {
+            max_requests: 0,
+            ..EngineConfig::default()
+        };
+        let listing = Engine::new(&mut store, &source, config).repos(
+            "stellar",
+            &RepoOptions {
+                freshness: Freshness::Fresh,
+                ..RepoOptions::default()
+            },
+        )?;
+        assert_eq!(names(&listing), ["a/repo", "b/repo"]);
+        assert!(listing.partial);
+        assert!(!listing.total_exact);
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_refresh_continues_whatever_the_clock_says() -> Result<()> {
+        let (mut store, progress_key) = tied_rows(2)?;
+        let source = Source(RefCell::default());
+        let listing = Engine::new(&mut store, &source, EngineConfig::default())
+            .repos("stellar", &RepoOptions::default())?;
+        assert_eq!(*source.0.borrow(), [2]);
+        assert_eq!(names(&listing), ["new/repo", "other/repo"]);
+        assert!(
+            !listing.partial && listing.total_exact,
+            "{:?}",
+            listing.warnings
+        );
+        // Finishing it cleared its own progress and replaced the catalogue.
+        assert!(store.cached_repo_listing::<Value>(&progress_key)?.is_none());
+        let complete: Option<Cached<RepoCatalogue>> =
+            store.cached_repo_listing(&catalogue_key("catalogue")?)?;
+        assert_eq!(complete.map(|complete| complete.data.generation), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_of_an_earlier_refresh_never_displaces_the_catalogue() -> Result<()> {
+        // The same refresh, or one from an earlier build without a
+        // generation: the complete catalogue is at least as new.
+        for generation in [1, 0] {
+            let (mut store, progress_key) = tied_rows(generation)?;
+            let source = Source(RefCell::default());
+            let listing = Engine::new(&mut store, &source, EngineConfig::default())
+                .repos("stellar", &RepoOptions::default())?;
+            assert!(source.0.borrow().is_empty());
+            assert_eq!(names(&listing), ["old/repo"]);
+            assert!(!listing.partial);
+            assert!(store.cached_repo_listing::<Value>(&progress_key)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_refresh_orders_after_every_stored_one() -> Result<()> {
+        let (mut store, progress_key) = tied_rows(5)?;
+        let counter = catalogue_key("catalogue-generation")?;
+        let rows = [catalogue_key("catalogue")?, progress_key];
+        let next = |store: &mut Store| {
+            store.next_repo_generation(&counter, [&rows[0], &rows[1]], Utc::now())
+        };
+        assert_eq!(next(&mut store)?, 6);
+        assert_eq!(next(&mut store)?, 7);
+        // A pruned counter still orders after the stored rows.
+        store
+            .conn
+            .execute("DELETE FROM repo_listings WHERE key = ?1", [&counter])?;
+        assert_eq!(next(&mut store)?, 6);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod listing_snapshot_tests {
     use super::*;
     use crate::gateway::Gateway;
@@ -2413,7 +2641,9 @@ mod listing_snapshot_tests {
                 Engine::new(&mut reader, &source, config).list("stellar", &filter, options)?;
             assert_eq!(result.data, [row]);
             assert_eq!(result.partial, stale_program, "{:?}", result.warnings);
-            assert_eq!(result.total_exact, !stale_program);
+            // A complete scope counts every match, whatever the program
+            // refresh did.
+            assert!(result.total_exact);
             if stale_program {
                 assert!(result
                     .warnings
