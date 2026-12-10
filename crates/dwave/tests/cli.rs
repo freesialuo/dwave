@@ -33,7 +33,13 @@ impl Fixture {
         command
             .current_dir(&self.root)
             .env("DWAVE_CONFIG", self.root.join("config.toml"))
-            .env("DWAVE_DB", self.root.join("cache.db"));
+            .env("DWAVE_DB", self.root.join("cache.db"))
+            // No test reads the machine's GitHub credentials: the tool finds
+            // no token in the environment and no `gh` to ask for one. A
+            // test that wants a token sets GITHUB_TOKEN itself.
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env("PATH", &self.root);
         command
     }
 
@@ -378,6 +384,15 @@ fn seed_github(
         .unwrap();
 }
 
+/// What a check without a token finds for an issue of `repo` that an open
+/// pull request of another repository cross-references: it may close the
+/// issue or only mention it, and GitHub's REST API does not say which.
+fn unsettled(repo: &str) -> wave_core::github::GhIssueStatus {
+    let outside =
+        wave_core::github::GhPr::new("https://github.com/else/where/pull/7", "open", false, None);
+    wave_core::github::GhIssueStatus::new(repo, "open", [], [outside])
+}
+
 fn closing_pr(repo: &str, number: u64) -> wave_core::github::GhPr {
     let url = format!("https://github.com/{repo}/pull/{number}");
     wave_core::github::GhPr::new(url, "open", false, Some(true))
@@ -431,6 +446,32 @@ fn issue_show_github_prints_readable_status_and_keeps_json_structured() {
         })
     );
     assert!(issue["data"]["github_as_of"].is_string());
+
+    // What GitHub could not settle is shown as unknown, never as available.
+    seed_github(&fixture, "org/project", 77, &unsettled("org/project"));
+    let human = fixture.run(&args);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains(
+            "\nGitHub: unknown: open PR else/where#7 may close this issue\n\
+             GitHub state: open\n\
+             GitHub assignees: none\n\
+             GitHub PR: else/where#7 open  https://github.com/else/where/pull/7\n"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("available"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("Warning: GitHub does not say without a token whether open PR else/where#7 closes org/project#77"),
+        "{stderr}"
+    );
+    let issue = envelope(&fixture.run(&machine), 0);
+    assert_eq!(issue["meta"]["partial"], true);
+    assert_eq!(issue["data"]["github"]["available"], Value::Null);
+    assert_eq!(issue["data"]["github"]["taken_by"], Value::Null);
+    assert_eq!(issue["data"]["github"]["prs"][0]["closes"], Value::Null);
 }
 
 #[test]
@@ -861,6 +902,207 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
              Page 1 of 1 · 1 of 1 issue(s)\n\
              GitHub: 1 of 1 listed issue(s) checked · 1 taken (1 assigned)\n"
         ),
+        "{stdout}"
+    );
+
+    // An issue GitHub could not settle is neither taken nor available: a
+    // listing of free issues leaves it out as unchecked, and any other
+    // listing shows it without a verdict.
+    seed_github(&fixture, "org/project", 77, &unsettled("org/project"));
+    let doubt = "GitHub does not say without a token whether open PR else/where#7 closes org/project#77; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to find out";
+    let unknown = |filtered: bool| {
+        json!({
+            "filtered": filtered, "scope": if filtered { "matching" } else { "listed" },
+            "issues": 1, "verified": 0, "taken": 0,
+            "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
+            "removed": 0, "unverified": 1, "unchecked": 0,
+        })
+    };
+    let verified = envelope(
+        &fixture.run(&["issues", "--no-pr", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(verified["data"], json!([]));
+    assert_eq!(verified["meta"]["partial"], true);
+    assert_eq!(verified["meta"]["github_check"], unknown(true));
+    assert_eq!(
+        verified["meta"]["warnings"],
+        json!([
+            doubt,
+            "GitHub verified 0 of 1 matching issues; the 1 it could not check are not listed, see the other warnings",
+        ])
+    );
+    assert_eq!(verified["page"]["total_exact"], false);
+    let annotated = envelope(
+        &fixture.run(&["issues", "--github", "--offline", "--json"]),
+        0,
+    );
+    assert_eq!(annotated["meta"]["partial"], true);
+    assert_eq!(annotated["meta"]["github_check"], unknown(false));
+    assert_eq!(annotated["meta"]["warnings"], json!([doubt]));
+    assert_eq!(annotated["data"][0]["github"]["available"], Value::Null);
+    assert_eq!(annotated["data"][0]["github"]["taken_by"], Value::Null);
+    let human = fixture.run(&["issues", "--github", "--offline"]);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.ends_with(
+            " No PR yet [GitHub: unknown: open PR else/where#7 may close this issue]\n\
+             Page 1 of 1 · 1 of 1 issue(s)\n\
+             GitHub: 0 of 1 listed issue(s) checked · none taken · 1 could not be checked\n"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, ListingOptions},
+        filter::Filter,
+        github::GhIssueStatus,
+        source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
+    };
+
+    /// `count` open, unassigned issues without a PR: org/project#1 is the
+    /// most recently updated, #2 the next, and so on.
+    struct Source {
+        count: u64,
+    }
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            let data = (1..=self.count)
+                .map(|number| {
+                    json!({
+                        "id": format!("issue-{number}"), "state": "open",
+                        "title": format!("Issue {number}"), "waveProgramId": "stellar-id",
+                        "updatedAt": format!("2026-02-{:02}T00:00:00Z", 28 - number),
+                        "prLink": null, "assignedApplicant": null,
+                        "gitHubIssueNumber": number,
+                        "repo": {"gitHubRepoFullName": "org/project"},
+                    })
+                })
+                .collect();
+            Ok(Page {
+                data,
+                total: Some(self.count),
+                next_cursor: None,
+            })
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+    }
+
+    let fixture = Fixture::new("new-github-pages");
+    let sync = |count| {
+        let mut store = fixture.store();
+        Engine::new(&mut store, &Source { count }, EngineConfig::default())
+            .list(
+                "stellar",
+                &Filter::default(),
+                ListingOptions {
+                    full: true,
+                    ..ListingOptions::default()
+                },
+            )
+            .unwrap();
+    };
+    let new = |page: &'static str, format: &[&'static str]| {
+        let mut args = vec![
+            "issues",
+            "--unassigned",
+            "--new-since-last",
+            "--github",
+            "--limit",
+            "4",
+            "--page",
+            page,
+            "--offline",
+        ];
+        args.extend(format);
+        fixture.run(&args)
+    };
+    let json = &["--json"][..];
+    sync(1);
+    assert_eq!(envelope(&new("1", json), 0)["data"], json!([]));
+
+    // Six new issues. GitHub shows #2 and #3 as taken, cannot settle #5,
+    // and confirms the others as free.
+    sync(7);
+    let free = GhIssueStatus::new("org/project", "open", [], []);
+    let taken = GhIssueStatus::new("org/project", "open", [], [closing_pr("org/project", 90)]);
+    for (number, status) in [(2, &taken), (3, &taken), (4, &free), (6, &free), (7, &free)] {
+        seed_github(&fixture, "org/project", number, status);
+    }
+    seed_github(&fixture, "org/project", 5, &unsettled("org/project"));
+
+    // Without --github the queue is a page of four and a page of two. With
+    // it the first page loses two rows, and what is left would fit on one
+    // page; the second is still there, and the page says so.
+    let first = envelope(&new("1", json), 10);
+    assert_eq!(ids(&first), ["issue-4", "issue-5"]);
+    assert_eq!(
+        first["page"],
+        json!({
+            "page": 1, "limit": 4, "total": 4, "total_exact": false,
+            "pages": 2, "next_page": 2,
+        })
+    );
+    assert_eq!(first["meta"]["github_check"]["scope"], "new");
+    assert_eq!(first["meta"]["github_check"]["removed"], 2);
+    // The one GitHub could not settle stays listed, without a verdict.
+    assert_eq!(first["meta"]["partial"], true);
+    assert_eq!(first["meta"]["github_check"]["unverified"], 1);
+    let by_id = |id: &str| {
+        first["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|issue| issue["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(by_id("issue-4")["github"]["available"], true);
+    assert_eq!(by_id("issue-5")["github"]["available"], Value::Null);
+    assert_eq!(by_id("issue-5")["github"]["taken_by"], Value::Null);
+
+    let second = envelope(&new("2", json), 10);
+    assert_eq!(ids(&second), ["issue-6", "issue-7"]);
+    assert_eq!(second["page"]["next_page"], Value::Null);
+    assert_eq!(second["page"]["pages"], 2);
+    assert_eq!(second["page"]["total_exact"], false);
+    assert_eq!(second["meta"]["partial"], false);
+    // Every new issue was reported once.
+    assert_eq!(envelope(&new("1", json), 0)["data"], json!([]));
+
+    // The footer of a page GitHub thinned out points onwards too.
+    sync(1);
+    assert_eq!(envelope(&new("1", json), 0)["data"], json!([]));
+    sync(7);
+    let human = new("1", &[]);
+    assert_status(&human, 10);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("\nPage 1 · 2 of 4 issue(s) confirmed so far · next: --page 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "\nGitHub: 3 of 4 new issue(s) checked · 2 taken and left out (2 open PR) · 1 could not be checked\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(" Issue 5 [GitHub: unknown: open PR else/where#7 may close this issue]\n"),
         "{stdout}"
     );
 }
