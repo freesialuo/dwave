@@ -460,7 +460,9 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     let stdout = String::from_utf8_lossy(&waves.stdout);
     let lines: Vec<_> = stdout.lines().collect();
     assert!(lines[0].contains(" BUDGET "), "{stdout}");
-    let budgets: Vec<_> = lines[1..]
+    let (footer, rows) = lines[1..].split_last().unwrap();
+    assert!(footer.starts_with("Times are local (UTC"), "{stdout}");
+    let budgets: Vec<_> = rows
         .iter()
         .map(|line| line.split_whitespace().nth(2).unwrap())
         .collect();

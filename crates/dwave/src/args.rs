@@ -71,7 +71,8 @@ pub enum Command {
     /// Show or change the selected Wave program.
     #[command(subcommand)]
     Program(ProgramCommand),
-    /// List waves in the selected program.
+    /// List waves in the selected program, with start and end in local time and a countdown
+    /// (--json keeps UTC).
     Waves {
         /// Show only the current wave.
         #[arg(long)]
