@@ -20,7 +20,7 @@ use wave_core::{
     filter::Filter,
     gateway::{Gateway, HostPolicy},
     github::{GitHubClient, GitHubResult},
-    rollup::group_by_repo,
+    rollup::{group_by_repo, sort_groups},
     source::{HttpWaveSource, RepoQuery},
     store::Store,
     watch::{WatchEntry, Watcher},
@@ -318,7 +318,7 @@ impl<'a> App<'a> {
         let whole = args.all || args.group_by.is_some();
         let options = ListingOptions {
             freshness: self.freshness,
-            sort: args.sort.into(),
+            sort: args.sort(),
             limit: match args.limit {
                 Some(limit) if !whole => limit,
                 _ => IssuesArgs::DEFAULT_LIMIT,
@@ -335,7 +335,10 @@ impl<'a> App<'a> {
         let listing = self.engine().list(program, &filter, options)?;
         let changed = args.new_since_last && !listing.data.is_empty();
         let mut report = if let Some(GroupByArg::Repo) = args.group_by {
-            let groups = group_by_repo(&listing.data);
+            let mut groups = group_by_repo(&listing.data);
+            if args.sort.is_some() {
+                sort_groups(&mut groups, &listing.data, args.sort());
+            }
             let total = groups.len() as u64;
             let limit = args
                 .limit
