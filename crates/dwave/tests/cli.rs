@@ -367,7 +367,10 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
             Ok(vec![
                 json!({ "id": "wave-5", "waveNumber": 5, "status": "completed" }),
-                json!({ "id": "wave-6", "waveNumber": 6, "status": "active" }),
+                json!({
+                    "id": "wave-6", "waveNumber": 6, "status": "active",
+                    "budgetUSD": "75000.00",
+                }),
             ])
         }
 
@@ -431,6 +434,18 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     );
     assert_eq!(current["data"].as_array().unwrap().len(), 1);
     assert_eq!(current["data"][0]["waveNumber"], 6);
+    assert_eq!(current["data"][0]["budgetUSD"], "75000.00");
+
+    let waves = fixture.run(&["waves", "--offline"]);
+    assert_status(&waves, 0);
+    let stdout = String::from_utf8_lossy(&waves.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[0].contains(" BUDGET "), "{stdout}");
+    let budgets: Vec<_> = lines[1..]
+        .iter()
+        .map(|line| line.split_whitespace().nth(2).unwrap())
+        .collect();
+    assert_eq!(budgets, ["-", "$75,000"], "{stdout}");
 
     let program = envelope(
         &fixture.run(&[
@@ -461,7 +476,7 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     );
     assert_eq!(
         issue_page["page"],
-        json!({ "page": 2, "limit": 1, "total": 2 })
+        json!({ "page": 2, "limit": 1, "total": 2, "pages": 2, "next_page": null })
     );
     assert_eq!(issue_page["data"][0]["title"], "Second issue");
     assert_eq!(issue_page["meta"]["partial"], false);
@@ -727,17 +742,23 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     let lines: Vec<_> = stdout.lines().collect();
     assert!(lines[0].starts_with("REPO"), "{stdout}");
     assert!(lines[0].contains("OPEN") && lines[0].contains("POINTS LEFT"));
-    assert!(lines[0].ends_with("LANGUAGES"));
+    assert!(lines[0].contains(" MULT  LANGUAGES "));
+    assert!(lines[0].ends_with("TAGS"));
     assert!(lines[1].starts_with("org/project "), "{stdout}");
     assert!(lines[1].contains(" 19 "));
     assert!(lines[1].contains("24400"));
-    assert!(lines[1].ends_with("Rust, TypeScript, CSS"));
+    assert!(lines[1].contains("  Rust, TypeScript, CSS "), "{stdout}");
+    // Records without a multiplier or tags show placeholders.
+    assert!(lines[1].ends_with(" -"), "{stdout}");
     // Long names stay complete so they can be pasted into `issues --repo`.
     assert!(
         lines[2].starts_with("org/project-docs-with-a-name-longer-than-forty-characters "),
         "{stdout}"
     );
-    assert!(lines[3].starts_with("2 of 7 repositories"));
+    assert_eq!(
+        lines[3],
+        "Page 1 of 1 · 2 of 7 repositories · use one with: dwave issues --repo OWNER/REPO"
+    );
 
     let mut json_args = args.to_vec();
     json_args.push("--json");
@@ -746,7 +767,7 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     assert_eq!(listing["meta"]["partial"], false);
     assert_eq!(
         listing["page"],
-        json!({ "page": 1, "limit": 20, "total": 7 })
+        json!({ "page": 1, "limit": 20, "total": 7, "pages": 1, "next_page": null })
     );
     assert_eq!(listing["data"][0]["repo"]["id"], "project-id");
     assert_eq!(listing["data"][0]["futureField"], "preserved");
@@ -777,4 +798,152 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
     for limit in ["0", "101"] {
         assert_status(&fixture.run(&["repos", "--limit", limit, "--offline"]), 2);
     }
+}
+
+#[test]
+fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, Freshness},
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, RepoSort, Wave, WaveSource},
+    };
+
+    const TOTAL: u64 = 5;
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> anyhow::Result<Page<Issue>> {
+            anyhow::bail!("fixture has no issue listing")
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+
+        fn program_repos(
+            &self,
+            program_id: &str,
+            query: &RepoQuery,
+        ) -> anyhow::Result<Page<Value>> {
+            assert_eq!(program_id, "stellar-id");
+            assert_eq!(query.limit, 2);
+            let first = u64::from(query.page - 1) * 2;
+            let data = (first..(first + 2).min(TOTAL))
+                .map(|index| {
+                    json!({
+                        "id": format!("program-repo-{index}"),
+                        "issueCount": 10 - index,
+                        "pointsRemaining": 1000,
+                        "pointsMultiplier": if index == 2 { json!(2) } else { json!(null) },
+                        "repo": {
+                            "id": format!("repo-{index}"),
+                            "gitHubRepoFullName": format!("org/repo-{index}"),
+                            "languages": { "Rust": 10 },
+                            "tags": if index == 2 {
+                                json!([
+                                    { "id": "t1", "name": "Build On Stellar Hackathon - IBW 2026", "color": "#000", "imageUrl": null },
+                                    { "id": "t2", "name": "DeFi", "color": "#fff", "imageUrl": null },
+                                ])
+                            } else {
+                                json!([])
+                            },
+                        },
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(Page {
+                data,
+                total: Some(TOTAL),
+                next_cursor: (u64::from(query.page) * 2 < TOTAL)
+                    .then(|| (query.page + 1).to_string()),
+            })
+        }
+    }
+
+    let fixture = Fixture::new("repos-pages");
+    {
+        let mut store = fixture.store();
+        let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
+        engine.program("stellar", Freshness::Fresh).unwrap();
+        for page in [2, 3, 4] {
+            engine
+                .repos(
+                    "stellar-id",
+                    &RepoQuery {
+                        sort: Some(RepoSort::Issues),
+                        limit: 2,
+                        page,
+                        ..RepoQuery::default()
+                    },
+                    Freshness::Fresh,
+                )
+                .unwrap();
+        }
+    }
+    let run = |page: &str, json: bool| {
+        let mut args = vec!["repos", "--limit", "2", "--page", page, "--offline"];
+        if json {
+            args.push("--json");
+        }
+        fixture.run(&args)
+    };
+
+    let second = envelope(&run("2", true), 0);
+    assert_eq!(
+        second["page"],
+        json!({ "page": 2, "limit": 2, "total": 5, "pages": 3, "next_page": 3 })
+    );
+    assert_eq!(second["meta"]["partial"], false);
+    let names: Vec<_> = second["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["org/repo-2", "org/repo-3"]);
+    // JSON keeps Wave's record untouched.
+    assert_eq!(second["data"][0]["pointsMultiplier"], 2);
+    assert_eq!(second["data"][0]["repo"]["tags"][1]["name"], "DeFi");
+
+    let human = run("2", false);
+    assert_status(&human, 0);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[1].starts_with("org/repo-2 "), "{stdout}");
+    assert!(lines[1].contains(" 2x  Rust "), "{stdout}");
+    assert!(
+        lines[1].ends_with(" Build On Stellar Hackathon - IBW 2026, …"),
+        "{stdout}"
+    );
+    assert!(lines[2].starts_with("org/repo-3 "), "{stdout}");
+    assert!(lines[2].contains(" -  Rust "), "{stdout}");
+    assert_eq!(
+        lines[3],
+        "Page 2 of 3 · 2 of 5 repositories · next: --page 3 · use one with: dwave issues --repo OWNER/REPO"
+    );
+
+    let last = run("3", false);
+    assert_status(&last, 0);
+    let stdout = String::from_utf8_lossy(&last.stdout);
+    assert_eq!(
+        stdout.lines().last(),
+        Some("Page 3 of 3 · 1 of 5 repositories · use one with: dwave issues --repo OWNER/REPO")
+    );
+    let last = envelope(&run("3", true), 0);
+    assert_eq!(last["page"]["next_page"], Value::Null);
+
+    let beyond = run("4", false);
+    assert_status(&beyond, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&beyond.stdout).lines().last(),
+        Some("No repositories on page 4 of 3")
+    );
+
+    assert_status(&run("0", false), 2);
 }

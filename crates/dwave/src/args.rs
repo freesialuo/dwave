@@ -167,6 +167,10 @@ pub struct ReposArgs {
     /// Number of repositories to show, up to 100.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub limit: u32,
+
+    /// One-based result page.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub page: u32,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

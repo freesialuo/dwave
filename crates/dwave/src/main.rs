@@ -274,18 +274,20 @@ impl<'a> App<'a> {
             languages: args.languages.clone(),
             sort: Some(args.sort.into()),
             limit: args.limit,
-            page: 1,
+            page: args.page,
         };
         let refresh = engine.repos(id, &query, freshness)?;
         let count = refresh.data.data.len() as u64;
-        let total = refresh.data.total.unwrap_or(count).max(count);
+        // Rows on a later page also prove the earlier pages were full.
+        let seen = if count == 0 {
+            0
+        } else {
+            u64::from(args.page - 1) * u64::from(args.limit) + count
+        };
+        let total = refresh.data.total.unwrap_or(seen).max(seen);
         let mut report = Report::new(View::Repos, Value::Array(refresh.data.data), refresh.as_of)
             .program(program);
-        report.page = Some(render::Page {
-            page: 1,
-            limit: args.limit,
-            total,
-        });
+        report.page = Some(render::Page::new(args.page, args.limit, total));
         report.meta.partial = refresh.partial || resolved.partial;
         report.meta.warnings = refresh.warnings;
         report.meta.warnings.extend(resolved.warnings);
@@ -310,11 +312,7 @@ impl<'a> App<'a> {
         let changed = args.new_since_last && !listing.data.is_empty();
         let mut report =
             Report::new(View::Issues, Value::Array(listing.data), listing.as_of).program(program);
-        report.page = Some(render::Page {
-            page: args.page,
-            limit: args.limit,
-            total: listing.total,
-        });
+        report.page = Some(render::Page::new(args.page, args.limit, listing.total));
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.

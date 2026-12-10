@@ -1281,6 +1281,16 @@ fn repo_listing_is_cached_sorted_and_teaches_repo_ids() -> Result<()> {
         Freshness::Offline,
     )?;
     assert!(uncached.partial && uncached.data.data.is_empty());
+    // Each page is cached separately, so page 2 is not served from page 1.
+    let next_page = engine.repos(
+        PROGRAM,
+        &RepoQuery {
+            page: 2,
+            ..query.clone()
+        },
+        Freshness::Offline,
+    )?;
+    assert!(next_page.partial && next_page.data.data.is_empty());
 
     // Discovery already taught the UUID, so --repo needs no lookup request.
     let filter = Filter {
