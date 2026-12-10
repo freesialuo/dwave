@@ -94,6 +94,122 @@ fn envelope(out: &Output, code: i32) -> Value {
 }
 
 #[test]
+fn a_budget_limited_sync_never_reports_an_exact_total() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, ListingOptions, RepoOptions},
+        filter::Filter,
+        source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
+    };
+
+    struct Source;
+    impl WaveSource for Source {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        // Wave counts 100 issues, but its pages keep going.
+        fn issues_page(
+            &self,
+            _: &RemoteQuery,
+            cursor: Option<&str>,
+        ) -> anyhow::Result<Page<Issue>> {
+            let at: u32 = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+            Ok(Page {
+                data: vec![json!({
+                    "id": format!("issue-{at}"), "state": "open", "title": "Open issue",
+                    "waveProgramId": "stellar-id", "updatedAt": "2026-02-20T00:00:00Z",
+                    "points": 100, "prLink": null, "assignedApplicant": null,
+                    "gitHubIssueNumber": at + 1,
+                    "repo": {"gitHubRepoFullName": "org/project"},
+                })],
+                total: Some(100),
+                next_cursor: Some((at + 1).to_string()),
+            })
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+
+        fn program_repos(&self, _: &str, query: &RepoQuery) -> anyhow::Result<Page<Value>> {
+            Ok(Page {
+                data: vec![json!({
+                    "id": format!("program-repo-{}", query.page),
+                    "issueCount": 1,
+                    "repo": { "gitHubRepoFullName": format!("org/repo-{}", query.page) },
+                })],
+                total: Some(2),
+                next_cursor: Some((query.page + 1).to_string()),
+            })
+        }
+    }
+
+    let fixture = Fixture::new("budget-limited-totals");
+    {
+        let mut store = fixture.store();
+        // The program, the size probe, and one page: a prefix of the scope.
+        let tight = EngineConfig {
+            max_requests: 3,
+            ..EngineConfig::default()
+        };
+        let all = ListingOptions {
+            all: true,
+            ..ListingOptions::default()
+        };
+        let listing = Engine::new(&mut store, &Source, tight)
+            .list("stellar", &Filter::default(), all)
+            .unwrap();
+        assert!(listing.partial);
+        assert!(!listing.total_exact);
+        // Two catalogue pages, while Wave still advertises another.
+        let tight = EngineConfig {
+            max_requests: 2,
+            ..EngineConfig::default()
+        };
+        let repos = Engine::new(&mut store, &Source, tight)
+            .repos("stellar", &RepoOptions::default())
+            .unwrap();
+        assert!(repos.partial && !repos.total_exact);
+    }
+    for args in [
+        &["issues"][..],
+        &["issues", "--all"],
+        &["issues", "--group-by", "repo"],
+        &["repos"],
+    ] {
+        let mut json_args = args.to_vec();
+        json_args.extend(["--offline", "--json"]);
+        let output = envelope(&fixture.run(&json_args), 0);
+        assert_eq!(output["meta"]["partial"], true, "{args:?}");
+        assert_eq!(output["page"]["total_exact"], false, "{args:?}");
+    }
+    let human = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.push("--offline");
+        let output = fixture.run(&args);
+        assert_status(&output, 0);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let all = human(&["issues", "--all"]);
+    assert!(
+        all.lines().last().unwrap().starts_with("Page 1 · ") && all.contains(" confirmed so far"),
+        "{all}"
+    );
+    let grouped = human(&["issues", "--group-by", "repo"]);
+    assert!(grouped.contains(" confirmed so far"), "{grouped}");
+    let repos = human(&["repos"]);
+    assert_eq!(
+        repos.lines().last(),
+        Some("Page 1 · 2 of 2 repositories listed so far · use one with: dwave issues --repo OWNER/REPO"),
+        "{repos}"
+    );
+}
+
+#[test]
 fn offline_search_without_cached_rows_reports_a_lower_bound() {
     let fixture = Fixture::new("uncached-title-search");
     let args = ["issues", "--offline", "--search", "XDR", "--limit", "1"];

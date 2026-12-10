@@ -238,7 +238,7 @@ Passing `--json` outputs a single JSON document; `--ndjson` emits one envelope p
 }
 ```
 
-For title searches, `page.total_exact: false` means `total` counts confirmed matches so far and `pages` is a lower bound. The field is omitted once the total is exact. A search advertises `next_page` only after confirming a match on that page. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
+For title searches, `page.total_exact: false` means `total` counts confirmed matches so far and `pages` is a lower bound; the same holds for any partial listing that read only part of its scope (for example after the request budget ran out), and for `repos` while the catalogue is unfinished. The field is omitted once the total is exact. A search advertises `next_page` only after confirming a match on that page. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
 
 `dwave repos` records are Wave's program-repository records with one added field, `dwave_available`: `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
 

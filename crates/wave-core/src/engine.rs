@@ -190,7 +190,8 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
-    /// False when a title search has only counted matches in a prefix.
+    /// False when only a prefix of the scope was read: a partial listing or
+    /// a title search that has only counted matches in a prefix.
     pub total_exact: bool,
     pub plan: Plan,
 }
@@ -251,6 +252,9 @@ pub struct RepoListing {
     pub warnings: Vec<String>,
     /// Repositories that were sorted, across every page.
     pub total: u64,
+    /// False unless the catalogue is complete, so `total` counts every
+    /// matching repository.
+    pub total_exact: bool,
 }
 
 /// Upstream repository pages in a row without a new repository, while Wave
@@ -266,6 +270,9 @@ struct RepoCatalogue {
     total: Option<u64>,
     /// Upstream pages fetched so far; an unfinished fetch resumes after them.
     pages: u32,
+    /// Whether this is the progress of a fetch that has not finished.
+    #[serde(skip)]
+    unfinished: bool,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -357,6 +364,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .to_owned();
         let catalogue = self.repo_catalogue(&program_id, options)?;
         let mut partial = program.partial || catalogue.partial;
+        // Only a complete catalogue counts every matching repository.
+        let mut total_exact = catalogue.as_of.is_some() && !catalogue.data.unfinished;
         let mut warnings = program.warnings;
         warnings.extend(catalogue.warnings);
         let mut data = catalogue.data.data;
@@ -364,6 +373,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let listed = data.len() as u64;
             if listed < total {
                 partial = true;
+                total_exact = false;
                 warnings.push(format!(
                     "Wave counts {total} matching repositories but listed {listed}; its pages may have shifted during the fetch, so rerun with --fresh to list them again"
                 ));
@@ -486,6 +496,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
+            total_exact,
         })
     }
 
@@ -658,7 +669,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     ));
                 }
                 return Ok(Refresh {
-                    data: progress.data,
+                    data: RepoCatalogue {
+                        unfinished: true,
+                        ..progress.data
+                    },
                     as_of: Some(progress.fetched_at),
                     partial: true,
                     warnings,
@@ -1338,7 +1352,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 partial: true,
                 warnings: program.warnings,
                 total: 0,
-                total_exact: filter.search.is_none(),
+                total_exact: false,
                 plan: self.explain(program_slug, filter, options)?,
             });
         }
@@ -1526,7 +1540,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
-            total_exact: filter.search.is_none() || (!partial && state.run.is_none()),
+            // A partial listing read only part of its scope, so its count is
+            // a lower bound; so is an unfinished title search.
+            total_exact: !partial && (filter.search.is_none() || state.run.is_none()),
             plan,
         })
     }
