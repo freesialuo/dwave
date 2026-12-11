@@ -171,7 +171,7 @@ fn a_budget_limited_sync_never_reports_an_exact_total() {
             ..EngineConfig::default()
         };
         let repos = Engine::new(&mut store, &Source, tight)
-            .repos("stellar", &RepoOptions::default())
+            .ranked_repos("stellar", &RepoOptions::default())
             .unwrap();
         assert!(repos.partial && !repos.total_exact);
     }
@@ -1534,7 +1534,7 @@ fn repos_lists_cached_program_repositories_for_humans_and_machines() {
         let mut store = fixture.store();
         let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
         engine
-            .repos(
+            .ranked_repos(
                 "stellar",
                 &RepoOptions {
                     freshness: Freshness::Fresh,
@@ -1696,7 +1696,7 @@ fn repos_without_a_wave_total_page_over_the_whole_fetched_catalogue() {
             freshness: Freshness::Fresh,
             ..RepoOptions::default()
         };
-        engine.repos("stellar", &options).unwrap();
+        engine.ranked_repos("stellar", &options).unwrap();
     }
     let first = envelope(
         &fixture.run(&["repos", "--limit", "2", "--offline", "--json"]),
@@ -1791,12 +1791,12 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
             freshness: Freshness::Fresh,
             ..RepoOptions::default()
         };
-        engine.repos("stellar", &options).unwrap();
+        engine.ranked_repos("stellar", &options).unwrap();
         let search = RepoOptions {
             search: Some("REPO-3".into()),
             ..options
         };
-        engine.repos("stellar", &search).unwrap();
+        engine.ranked_repos("stellar", &search).unwrap();
     }
     let names = |listing: &Value| -> Vec<String> {
         listing["data"]
@@ -1965,7 +1965,9 @@ fn repos_show_and_sort_by_available_issues_from_the_synced_scope() {
     {
         let mut store = fixture.store();
         let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
-        engine.repos("stellar", &RepoOptions::default()).unwrap();
+        engine
+            .ranked_repos("stellar", &RepoOptions::default())
+            .unwrap();
     }
 
     let human = fixture.run(&["repos", "--offline"]);

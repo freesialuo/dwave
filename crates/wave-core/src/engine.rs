@@ -197,7 +197,18 @@ pub struct Listing {
     pub plan: Plan,
 }
 
-/// What [`Engine::repos`] lists: one locally sorted page of every repository
+/// One page of Wave program-repository records, kept verbatim.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoPage {
+    pub data: Vec<Value>,
+    pub total: Option<u64>,
+    /// Wave reported another page; the only continuation signal when it
+    /// omits the total.
+    #[serde(default)]
+    pub has_next: bool,
+}
+
+/// What [`Engine::ranked_repos`] lists: one locally sorted page of every repository
 /// matching `search` and `languages`.
 #[derive(Debug, Clone)]
 pub struct RepoOptions {
@@ -214,13 +225,25 @@ pub struct RepoOptions {
     pub page: u32,
 }
 
+fn repo_search(search: Option<&str>) -> Option<&str> {
+    search.map(str::trim).filter(|search| !search.is_empty())
+}
+
+fn repo_languages(languages: &[String]) -> Vec<String> {
+    let mut languages: Vec<_> = languages
+        .iter()
+        .map(|language| language.trim().to_lowercase())
+        .filter(|language| !language.is_empty())
+        .collect();
+    languages.sort_unstable();
+    languages.dedup();
+    languages
+}
+
 impl RepoOptions {
     /// The search text Wave receives, if any.
     fn search(&self) -> Option<&str> {
-        self.search
-            .as_deref()
-            .map(str::trim)
-            .filter(|search| !search.is_empty())
+        repo_search(self.search.as_deref())
     }
 
     /// The local sort key; `None` ranks a search by name match.
@@ -360,12 +383,81 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(cached_value(cached, Vec::new(), false, "waves", ttl, now))
     }
 
+    /// One page of a program's repositories, cached for the listing TTL.
+    /// Every returned repository also teaches the store its UUID for `--repo`.
+    /// For ordering across pages by program slug, see [`Self::ranked_repos`].
+    pub fn repos(
+        &mut self,
+        program_id: &str,
+        query: &RepoQuery,
+        freshness: Freshness,
+    ) -> Result<Refresh<RepoPage>> {
+        ensure!(
+            (1..=PAGE_LIMIT).contains(&query.limit) && query.page > 0,
+            "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
+        );
+        let query = RepoQuery {
+            search: repo_search(query.search.as_deref()).map(str::to_owned),
+            languages: repo_languages(&query.languages),
+            ..query.clone()
+        };
+        let key = serde_json::to_string(&(program_id, &query))?;
+        let cached: Option<Cached<RepoPage>> = self.store.cached_repo_listing(&key)?;
+        let now = Utc::now();
+        let ttl = self.config.listing_ttl;
+        let as_of = cached.as_ref().map(|value| value.fetched_at);
+        if freshness.allows_fetch(as_of, ttl, now) {
+            match self.request(|source| source.program_repos(program_id, &query)) {
+                Some(result) => {
+                    let page = result?;
+                    let mut data = page.data;
+                    // Wave ignores sortBy=issueCount while searching; order the
+                    // page locally so every sort key behaves the same way.
+                    if let Some(sort) = query.sort {
+                        data.sort_by_key(|record| std::cmp::Reverse(sort.value(record)));
+                    }
+                    let data = RepoPage {
+                        data,
+                        total: page.total,
+                        has_next: page.next_cursor.is_some(),
+                    };
+                    let now = Utc::now();
+                    self.store.save_repo_ids(program_id, &data.data, now)?;
+                    self.store.save_repo_listing(&key, &data, now)?;
+                    return Ok(Refresh::fetched(data, now));
+                }
+                None => {
+                    return Ok(cached_value(
+                        cached,
+                        RepoPage::default(),
+                        true,
+                        "repository listing",
+                        ttl,
+                        now,
+                    ))
+                }
+            }
+        }
+        Ok(cached_value(
+            cached,
+            RepoPage::default(),
+            false,
+            "repository listing",
+            ttl,
+            now,
+        ))
+    }
+
     /// One page of a program's repositories, sorted over the whole matching
     /// catalogue; a search without a sort key lists the closest name matches
     /// first. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
     /// available-issue scope; only an availability sort key may sync that
     /// scope, so every other listing costs the catalogue requests alone.
-    pub fn repos(&mut self, program_slug: &str, options: &RepoOptions) -> Result<RepoListing> {
+    pub fn ranked_repos(
+        &mut self,
+        program_slug: &str,
+        options: &RepoOptions,
+    ) -> Result<RepoListing> {
         ensure!(
             (1..=PAGE_LIMIT).contains(&options.limit) && options.page > 0,
             "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
@@ -529,17 +621,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         program_id: &str,
         options: &RepoOptions,
     ) -> Result<Refresh<RepoCatalogue>> {
-        let mut languages: Vec<_> = options
-            .languages
-            .iter()
-            .map(|language| language.trim().to_lowercase())
-            .filter(|language| !language.is_empty())
-            .collect();
-        languages.sort_unstable();
-        languages.dedup();
         let mut query = RepoQuery {
             search: options.search().map(str::to_owned),
-            languages,
+            languages: repo_languages(&options.languages),
             // The key only fixes the fetch order: the busiest repositories
             // come first, should the budget run out before the last page.
             sort: Some(RepoSort::Issues),
@@ -2543,6 +2627,35 @@ mod repo_progress_tests {
     }
 
     #[test]
+    fn repos_reads_and_refreshes_a_cached_wave_page_by_program_id() -> Result<()> {
+        let mut store = Store::memory()?;
+        // Pin the original cache key and payload independently of today's serializers.
+        let key = r#"["program",{"search":"repo","languages":["rust"],"sort":"issues","limit":1,"page":2}]"#;
+        let old = json!({"data": [repo("old/repo")], "total": 3, "has_next": true});
+        store.save_repo_listing(key, &old, Utc::now())?;
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        let query = RepoQuery {
+            search: Some(" repo ".into()),
+            languages: vec!["Rust".into(), " rust ".into()],
+            sort: Some(RepoSort::Issues),
+            limit: 1,
+            page: 2,
+        };
+        let cached: Refresh<RepoPage> = engine.repos("program", &query, Freshness::Default)?;
+        assert_eq!(serde_json::to_value(cached.data)?, old);
+        assert!(!cached.partial);
+        let fresh = engine.repos("program", &query, Freshness::Fresh)?;
+        assert_eq!(fresh.data.data, [repo("other/repo")]);
+        assert!(!fresh.data.has_next);
+        let offline = engine.repos("program", &query, Freshness::Offline)?;
+        assert_eq!(offline.data.data, fresh.data.data);
+        assert_eq!(offline.data.total, Some(2));
+        assert_eq!(*source.0.borrow(), [2]);
+        Ok(())
+    }
+
+    #[test]
     fn a_catalogue_shorter_than_waves_count_is_never_exact() -> Result<()> {
         let mut store = Store::memory()?;
         let now = Utc::now();
@@ -2561,7 +2674,7 @@ mod repo_progress_tests {
             max_requests: 0,
             ..EngineConfig::default()
         };
-        let listing = Engine::new(&mut store, &source, config).repos(
+        let listing = Engine::new(&mut store, &source, config).ranked_repos(
             "stellar",
             &RepoOptions {
                 freshness: Freshness::Fresh,
@@ -2579,7 +2692,7 @@ mod repo_progress_tests {
         let (mut store, progress_key) = tied_rows(2)?;
         let source = Source(RefCell::default());
         let listing = Engine::new(&mut store, &source, EngineConfig::default())
-            .repos("stellar", &RepoOptions::default())?;
+            .ranked_repos("stellar", &RepoOptions::default())?;
         assert_eq!(*source.0.borrow(), [2]);
         assert_eq!(names(&listing), ["new/repo", "other/repo"]);
         assert!(
@@ -2603,7 +2716,7 @@ mod repo_progress_tests {
             let (mut store, progress_key) = tied_rows(generation)?;
             let source = Source(RefCell::default());
             let listing = Engine::new(&mut store, &source, EngineConfig::default())
-                .repos("stellar", &RepoOptions::default())?;
+                .ranked_repos("stellar", &RepoOptions::default())?;
             assert!(source.0.borrow().is_empty());
             assert_eq!(names(&listing), ["old/repo"]);
             assert!(!listing.partial);

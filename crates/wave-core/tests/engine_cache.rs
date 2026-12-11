@@ -1721,13 +1721,13 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
     };
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     // Every name matches the search equally well, so the issue count decides.
-    let matched = engine.repos("stellar", &options)?;
+    let matched = engine.ranked_repos("stellar", &options)?;
     assert_eq!(repo_names(&matched), [REPO, "mid/repo"]);
     let options = RepoOptions {
         sort: Some(RepoOrder::Issues),
         ..options
     };
-    let first = engine.repos("stellar", &options)?;
+    let first = engine.ranked_repos("stellar", &options)?;
     assert_eq!(repo_names(&first), [REPO, "mid/repo"]);
     assert_eq!(first.total, 4);
     assert!(!first.partial);
@@ -1745,7 +1745,7 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
     );
 
     // The next page continues where the first one stopped, from the cache.
-    let second = engine.repos(
+    let second = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             page: 2,
@@ -1759,7 +1759,7 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
         first.as_of.map(|at| at.timestamp_millis())
     );
     // The cached catalogue serves every sort key, limit, and page, also offline.
-    let stars = engine.repos(
+    let stars = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -1773,7 +1773,7 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
         ["featured/repo", "tied/repo", REPO, "mid/repo"]
     );
     assert!(!stars.partial);
-    let beyond = engine.repos(
+    let beyond = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             page: 3,
@@ -1783,7 +1783,7 @@ fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() 
     assert!(beyond.data.is_empty() && !beyond.partial);
     assert_eq!(beyond.total, 4);
     // Another search is another catalogue.
-    let uncached = engine.repos(
+    let uncached = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -1841,7 +1841,7 @@ fn search_without_a_sort_key_lists_the_closest_name_matches_first() -> Result<()
     };
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     let page = |engine: &mut Engine<'_, Fixture>, page: u32, sort: Option<RepoOrder>| {
-        let listing = engine.repos(
+        let listing = engine.ranked_repos(
             "stellar",
             &RepoOptions {
                 page,
@@ -1899,7 +1899,8 @@ fn repo_catalogue_resumes_after_the_request_budget_runs_out() -> Result<()> {
         ..EngineConfig::default()
     };
     let options = RepoOptions::default();
-    let partial = Engine::new(&mut store, &source, tight.clone()).repos("stellar", &options)?;
+    let partial =
+        Engine::new(&mut store, &source, tight.clone()).ranked_repos("stellar", &options)?;
     // A subset is never presented as the globally sorted catalogue.
     assert!(partial.partial);
     assert_eq!(repo_names(&partial), ["mid/repo", "low/repo"]);
@@ -1911,7 +1912,7 @@ fn repo_catalogue_resumes_after_the_request_budget_runs_out() -> Result<()> {
         "{:?}",
         partial.warnings
     );
-    let offline = Engine::new(&mut store, &source, tight.clone()).repos(
+    let offline = Engine::new(&mut store, &source, tight.clone()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -1929,11 +1930,12 @@ fn repo_catalogue_resumes_after_the_request_budget_runs_out() -> Result<()> {
     );
 
     // The rerun fetches only the missing page, then serves the cache.
-    let resumed = Engine::new(&mut store, &source, tight.clone()).repos("stellar", &options)?;
+    let resumed =
+        Engine::new(&mut store, &source, tight.clone()).ranked_repos("stellar", &options)?;
     assert!(!resumed.partial);
     assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "low/repo"]);
     assert_eq!(resumed.total, 3);
-    let cached = Engine::new(&mut store, &source, tight).repos("stellar", &options)?;
+    let cached = Engine::new(&mut store, &source, tight).ranked_repos("stellar", &options)?;
     assert_eq!(repo_names(&cached), [REPO, "mid/repo", "low/repo"]);
     assert!(!cached.partial);
     source.complete();
@@ -1967,9 +1969,9 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
         ..EngineConfig::default()
     };
     let complete = Engine::new(&mut store, &source, config.clone())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert!(!complete.partial);
-    let refreshed = Engine::new(&mut store, &source, config.clone()).repos(
+    let refreshed = Engine::new(&mut store, &source, config.clone()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Fresh,
@@ -1986,7 +1988,7 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
         ]
     );
     // Offline keeps serving the previous complete catalogue.
-    let offline = Engine::new(&mut store, &source, config.clone()).repos(
+    let offline = Engine::new(&mut store, &source, config.clone()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -1996,8 +1998,8 @@ fn complete_repo_catalogue_outlives_a_refresh_that_runs_out_of_budget() -> Resul
     assert_eq!(repo_names(&offline), [REPO]);
     // The advised rerun continues the refresh instead of serving that older
     // catalogue, which is still within its TTL.
-    let continued =
-        Engine::new(&mut store, &source, config).repos("stellar", &RepoOptions::default())?;
+    let continued = Engine::new(&mut store, &source, config)
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&continued), ["new/repo", "other/repo"]);
     assert!(!continued.partial, "{:?}", continued.warnings);
     source.complete();
@@ -2035,7 +2037,7 @@ fn repo_catalogue_follows_pages_of_duplicates_to_later_repositories() -> Result<
         uncounted_page(3, false, vec![repo_record("late/repo", "late-id", 1, 0)]),
     ]);
     let listing = Engine::new(&mut store, &source, EngineConfig::default())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&listing), [REPO, "mid/repo", "late/repo"]);
     assert!(!listing.partial, "{:?}", listing.warnings);
     source.complete();
@@ -2065,7 +2067,7 @@ fn repo_catalogue_follows_duplicates_while_wave_counts_more() -> Result<()> {
         ),
     ]);
     let listing = Engine::new(&mut store, &source, EngineConfig::default())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&listing), [REPO, "mid/repo", "late/repo"]);
     assert!(
         !listing.partial && listing.total_exact,
@@ -2089,8 +2091,8 @@ fn a_refresh_that_stalls_on_empty_pages_is_reported() -> Result<()> {
         uncounted_page(3, true, Vec::new()),
     ]);
     Engine::new(&mut store, &source, EngineConfig::default())
-        .repos("stellar", &RepoOptions::default())?;
-    let refreshed = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+        .ranked_repos("stellar", &RepoOptions::default())?;
+    let refreshed = Engine::new(&mut store, &source, EngineConfig::default()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Fresh,
@@ -2130,7 +2132,7 @@ fn repo_catalogue_stops_as_unfinished_when_wave_keeps_reporting_another_page() -
         uncounted_page(5, false, vec![repo_record("late/repo", "late-id", 1, 0)]),
     ]);
     let listing = Engine::new(&mut store, &source, EngineConfig::default())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&listing), [REPO, "mid/repo"]);
     assert_eq!(listing.total, 2);
     assert!(listing.partial);
@@ -2138,7 +2140,7 @@ fn repo_catalogue_stops_as_unfinished_when_wave_keeps_reporting_another_page() -
         listing.warnings[..1],
         ["Wave listed 3 pages in a row without a new repository but reports more after listing 2 repositories; sorting and paging cover only those 2; rerun to continue"]
     );
-    let offline = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+    let offline = Engine::new(&mut store, &source, EngineConfig::default()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -2147,7 +2149,7 @@ fn repo_catalogue_stops_as_unfinished_when_wave_keeps_reporting_another_page() -
     )?;
     assert!(offline.partial);
     let resumed = Engine::new(&mut store, &source, EngineConfig::default())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "late/repo"]);
     assert!(!resumed.partial, "{:?}", resumed.warnings);
     source.complete();
@@ -2201,24 +2203,24 @@ fn fresh_and_expired_runs_restart_an_unfinished_repo_catalogue() -> Result<()> {
             listing.warnings
         );
     };
-    let cold =
-        Engine::new(&mut store, &source, budget(2)).repos("stellar", &RepoOptions::default())?;
+    let cold = Engine::new(&mut store, &source, budget(2))
+        .ranked_repos("stellar", &RepoOptions::default())?;
     rerun(&cold, "rerun");
-    let refetched = Engine::new(&mut store, &source, budget(2)).repos("stellar", &fresh)?;
+    let refetched = Engine::new(&mut store, &source, budget(2)).ranked_repos("stellar", &fresh)?;
     rerun(&refetched, "rerun without --fresh");
     let expired = EngineConfig {
         listing_ttl: Duration::ZERO,
         ..budget(1)
     };
-    let restarted =
-        Engine::new(&mut store, &source, expired).repos("stellar", &RepoOptions::default())?;
+    let restarted = Engine::new(&mut store, &source, expired)
+        .ranked_repos("stellar", &RepoOptions::default())?;
     rerun(&restarted, "rerun");
 
-    let resumed =
-        Engine::new(&mut store, &source, budget(1)).repos("stellar", &RepoOptions::default())?;
+    let resumed = Engine::new(&mut store, &source, budget(1))
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert!(!resumed.partial);
     assert_eq!(repo_names(&resumed), [REPO, "mid/repo", "low/repo"]);
-    let replaced = Engine::new(&mut store, &source, budget(2)).repos("stellar", &fresh)?;
+    let replaced = Engine::new(&mut store, &source, budget(2)).ranked_repos("stellar", &fresh)?;
     assert!(!replaced.partial);
     assert_eq!(repo_names(&replaced), [REPO]);
     assert_eq!(replaced.total, 1);
@@ -2243,11 +2245,11 @@ fn repo_catalogue_keeps_its_pages_when_wave_fails_mid_fetch() -> Result<()> {
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     let error = engine
-        .repos("stellar", &RepoOptions::default())
+        .ranked_repos("stellar", &RepoOptions::default())
         .unwrap_err();
     assert!(error.to_string().contains("HTTP 500"), "{error:#}");
     // The failed page is the only one the rerun requests.
-    let resumed = engine.repos("stellar", &RepoOptions::default())?;
+    let resumed = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert!(!resumed.partial);
     assert_eq!(repo_names(&resumed), [REPO, "mid/repo"]);
     source.complete();
@@ -2274,7 +2276,7 @@ fn repo_catalogue_shorter_than_waves_count_is_never_complete() -> Result<()> {
         catalogue_page(None, 5, 3, false, Vec::new()),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    let stalled = engine.repos("stellar", &RepoOptions::default())?;
+    let stalled = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&stalled), [REPO, "mid/repo"]);
     assert!(stalled.partial && !stalled.total_exact);
     assert!(
@@ -2284,7 +2286,7 @@ fn repo_catalogue_shorter_than_waves_count_is_never_complete() -> Result<()> {
         "{:?}",
         stalled.warnings
     );
-    let short = engine.repos("stellar", &RepoOptions::default())?;
+    let short = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&short), [REPO, "mid/repo"]);
     assert!(short.partial && !short.total_exact);
     assert!(
@@ -2295,7 +2297,7 @@ fn repo_catalogue_shorter_than_waves_count_is_never_complete() -> Result<()> {
         short.warnings
     );
     // Nothing was stored as complete: offline it is still unfinished.
-    let offline = engine.repos(
+    let offline = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -2340,7 +2342,7 @@ fn ranking_over_budget_does_not_offer_a_repo_flag_that_repos_lacks() -> Result<(
         probe(),
     ]);
     let error = Engine::new(&mut store, &source, config())
-        .repos("stellar", &ranked_by(RepoOrder::Available))
+        .ranked_repos("stellar", &ranked_by(RepoOrder::Available))
         .unwrap_err();
     let message = format!("{error:#}");
     assert!(
@@ -2411,7 +2413,7 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
         page(100, None, None, 5, issues),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    let plain = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&plain), [REPO, "idle/repo", "mid/repo"]);
     assert!(plain
         .data
@@ -2419,7 +2421,7 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
         .all(|record| record[AVAILABLE_FIELD].is_null()));
     assert!(source.queries().is_empty());
 
-    let ranked = engine.repos("stellar", &ranked_by(RepoOrder::Available))?;
+    let ranked = engine.ranked_repos("stellar", &ranked_by(RepoOrder::Available))?;
     assert_eq!(repo_names(&ranked), ["mid/repo", REPO, "idle/repo"]);
     assert!(!ranked.partial);
     assert!(ranked.warnings.is_empty(), "{:?}", ranked.warnings);
@@ -2446,15 +2448,15 @@ fn repos_join_available_issues_from_the_cached_scope_and_rank_by_them() -> Resul
     assert_eq!(synced[1].assigned_applicant, Some(false));
 
     // Every later listing joins the same scope from the cache.
-    let weighted = engine.repos("stellar", &ranked_by(RepoOrder::Weighted))?;
+    let weighted = engine.ranked_repos("stellar", &ranked_by(RepoOrder::Weighted))?;
     assert_eq!(repo_names(&weighted), ["mid/repo", REPO, "idle/repo"]);
-    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    let plain = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&plain), [REPO, "idle/repo", "mid/repo"]);
     assert_eq!(counts(&plain, 0), (1, 100, 400));
     assert_eq!(counts(&plain, 2), (3, 150, 600));
     assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
 
-    let fresh = engine.repos(
+    let fresh = engine.ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Fresh,
@@ -2483,7 +2485,7 @@ fn ranked_repos_fetch_the_program_once_when_it_is_missing_or_stale() -> Result<(
         Reply::Program,
     ]);
     let ranked = ranked_by(RepoOrder::Available);
-    let cold = Engine::new(&mut store, &source, EngineConfig::default()).repos(
+    let cold = Engine::new(&mut store, &source, EngineConfig::default()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Fresh,
@@ -2501,7 +2503,7 @@ fn ranked_repos_fetch_the_program_once_when_it_is_missing_or_stale() -> Result<(
         program_ttl: Duration::ZERO,
         ..EngineConfig::default()
     };
-    let stale = Engine::new(&mut store, &source, stale_program).repos("stellar", &ranked)?;
+    let stale = Engine::new(&mut store, &source, stale_program).ranked_repos("stellar", &ranked)?;
     assert_eq!(stale.data[0][AVAILABLE_FIELD]["issues"], 1);
     assert!(
         !stale.partial && stale.warnings.is_empty(),
@@ -2533,7 +2535,7 @@ fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()
     };
     let ranked = ranked_by(RepoOrder::Weighted);
     let error = Engine::new(&mut store, &source, tight.clone())
-        .repos("stellar", &ranked)
+        .ranked_repos("stellar", &ranked)
         .unwrap_err();
     let message = format!("{error:#}");
     assert!(
@@ -2550,7 +2552,7 @@ fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()
         )
     };
     let plain = Engine::new(&mut store, &source, tight.clone())
-        .repos("stellar", &RepoOptions::default())?;
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(repo_names(&plain), [REPO]);
     assert_eq!(plain.warnings, [hint("about 9 requests")]);
     let filter = available_filter();
@@ -2567,7 +2569,7 @@ fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()
         listing_ttl: Duration::ZERO,
         ..tight.clone()
     };
-    let stale = Engine::new(&mut store, &source, expired.clone()).repos(
+    let stale = Engine::new(&mut store, &source, expired.clone()).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -2582,7 +2584,7 @@ fn ranking_by_available_issues_obeys_the_budget_and_offline_rules() -> Result<()
     let explained = Engine::new(&mut store, &source, expired).explain("stellar", &filter, sync)?;
     assert_eq!(explained.next_run.and_then(|run| run.requests), Some(10));
     // Offline cannot sync: the order falls back to Wave's count, as partial.
-    let offline = Engine::new(&mut store, &source, tight).repos(
+    let offline = Engine::new(&mut store, &source, tight).ranked_repos(
         "stellar",
         &RepoOptions {
             freshness: Freshness::Offline,
@@ -2654,7 +2656,7 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
     // The first page alone would undercount, so nothing is joined yet. The
     // sync resumes from its cursor: the one page left, no probe.
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
-    let plain = engine.repos("stellar", &RepoOptions::default())?;
+    let plain = engine.ranked_repos("stellar", &RepoOptions::default())?;
     assert!(plain.data[0][AVAILABLE_FIELD].is_null());
     assert!(!plain.partial);
     assert_eq!(
@@ -2663,7 +2665,7 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
             "available-issue counts are unknown until that scope is synced; run: {SYNC_AVAILABLE} (about 1 request)"
         )]
     );
-    let ranked = engine.repos("stellar", &ranked_by(RepoOrder::Available))?;
+    let ranked = engine.ranked_repos("stellar", &ranked_by(RepoOrder::Available))?;
     assert_eq!(ranked.data[0][AVAILABLE_FIELD]["issues"], 2);
     assert_eq!(ranked.data[0][AVAILABLE_FIELD]["weighted_points"], 600);
     assert!(!ranked.partial && ranked.warnings.is_empty());
@@ -2673,8 +2675,8 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
         listing_ttl: Duration::ZERO,
         ..EngineConfig::default()
     };
-    let stale =
-        Engine::new(&mut store, &source, expired).repos("stellar", &RepoOptions::default())?;
+    let stale = Engine::new(&mut store, &source, expired)
+        .ranked_repos("stellar", &RepoOptions::default())?;
     assert_eq!(stale.data[0][AVAILABLE_FIELD]["issues"], 2);
     assert!(!stale.partial);
     let [warning] = stale.warnings.as_slice() else {
