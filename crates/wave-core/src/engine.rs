@@ -2553,10 +2553,10 @@ mod repo_progress_tests {
         };
         let source = Source(RefCell::default());
         let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
-        let prefix = engine.repos("stellar", &options)?;
+        let prefix = engine.ranked_repos("stellar", &options)?;
         assert_eq!(names(&prefix), ["first/repo"]);
         assert!(prefix.partial && !prefix.total_exact);
-        let complete = engine.repos("stellar", &options)?;
+        let complete = engine.ranked_repos("stellar", &options)?;
         assert_eq!(names(&complete), ["other/repo", "first/repo"]);
         assert!(!complete.partial && complete.total_exact);
         Ok(())
@@ -2585,9 +2585,9 @@ mod repo_progress_tests {
             ..RepoOptions::default()
         };
         // The two refreshes disagree on which repository ranks first.
-        let first = engine.repos("stellar", &options)?;
+        let first = engine.ranked_repos("stellar", &options)?;
         options.page = 2;
-        let second = engine.repos("stellar", &options)?;
+        let second = engine.ranked_repos("stellar", &options)?;
         assert_eq!(*source.0.borrow(), [2]);
         assert_eq!(names(&first), ["other/repo"]);
         assert_eq!(names(&second), ["first/repo"]);
