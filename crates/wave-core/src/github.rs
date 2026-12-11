@@ -609,6 +609,14 @@ struct CachedPage {
     next: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct RestRead {
+    freshness: Freshness,
+    now: DateTime<Utc>,
+    /// Pages older than an interrupted refresh require revalidation.
+    retry_since: Option<DateTime<Utc>>,
+}
+
 /// The `owner/repo` and issue number a Wave issue points at on GitHub.
 pub fn issue_reference(issue: &Value) -> Option<(String, u64)> {
     Some((repo_name(issue)?.to_owned(), github_issue_number(issue)?))
@@ -763,12 +771,14 @@ impl GitHubClient {
                     } else {
                         let cached = read_status(store, key)?;
                         let stopped = batch.budget_exhausted || self.halted.get().is_some();
-                        if facts.is_some_and(|facts| {
-                            cached.as_ref().is_none_or(|cached| !facts.fit(cached))
-                        }) {
+                        if let Some(facts) = facts
+                            .filter(|facts| cached.as_ref().is_none_or(|cached| !facts.fit(cached)))
+                        {
                             // The fresh issue or a timeline prefix superseded
                             // the old answer, including one still in flight.
-                            invalidate_status(store, key, now)?;
+                            // A failed retry must not invalidate its own
+                            // already refreshed issue and timeline prefix.
+                            invalidate_status(store, key, facts.fetched_at)?;
                         } else if let Some(cached) = cached.filter(|cached| {
                             stopped
                                 && !Freshness::Default.allows_fetch(
@@ -1002,13 +1012,27 @@ impl GitHubClient {
         &self,
         store: &Store,
         url: &str,
-        freshness: Freshness,
-        now: DateTime<Utc>,
+        read: RestRead,
         result: &mut GitHubResult,
     ) -> Result<Option<CachedPage>> {
+        let RestRead {
+            freshness,
+            now,
+            retry_since,
+        } = read;
         let cached = read_cache(store, url)?;
-        let as_of = cached.as_ref().map(|page| page.fetched_at);
+        // Keep the original ETag for conditional requests, but never
+        // combine a pre-refresh page with newly observed facts offline.
+        let as_of = cached
+            .as_ref()
+            .map(|page| page.fetched_at)
+            .filter(|at| retry_since.is_none_or(|since| *at >= since));
         if !freshness.allows_fetch(as_of, self.ttl, now) {
+            if as_of.is_none() && cached.is_some() {
+                result.partial = true;
+                result.warn("cached GitHub response predates an incomplete refresh; rerun online to finish the check".into());
+                return Ok(None);
+            }
             match &cached {
                 Some(page) if Freshness::Default.allows_fetch(as_of, self.ttl, now) => {
                     result.warn(format!("using stale GitHub cache from {}", page.fetched_at));
@@ -1136,6 +1160,7 @@ impl GitHubSource for GitHubClient {
 struct IssueFacts {
     state: String,
     assignees: BTreeSet<String>,
+    fetched_at: DateTime<Utc>,
     timeline_read: bool,
 }
 
@@ -1179,7 +1204,20 @@ impl GitHubClient {
     ) -> Result<(GitHubResult, Option<IssueFacts>)> {
         let mut result = GitHubResult::default();
         let issue_url = issue_url(repo, number)?;
-        let Some(issue) = self.page(store, &issue_url, freshness, now, &mut result)? else {
+        // A direct REST read can also name numbers outside GraphQL's range,
+        // for which there is no derived status key.
+        let retry_since = match status_key(repo, number) {
+            Ok(key) => read_cache(store, &key)?
+                .filter(|page| page.body["retry"] == true)
+                .map(|page| page.fetched_at),
+            Err(_) => None,
+        };
+        let read = RestRead {
+            freshness,
+            now,
+            retry_since,
+        };
+        let Some(issue) = self.page(store, &issue_url, read, &mut result)? else {
             return Ok((result, None));
         };
         result.as_of = Some(issue.fetched_at);
@@ -1206,17 +1244,12 @@ impl GitHubClient {
             assignees.insert(assignee.to_owned());
         }
         let read_at = result.as_of;
-        let (links, timeline_read) = self.timeline(
-            store,
-            &issue_url,
-            (repo, number),
-            freshness,
-            now,
-            &mut result,
-        )?;
+        let (links, timeline_read) =
+            self.timeline(store, &issue_url, (repo, number), read, &mut result)?;
         let facts = current.then(|| IssueFacts {
             state: state.to_ascii_lowercase(),
             assignees: assignees.clone(),
+            fetched_at: issue.fetched_at,
             timeline_read,
         });
         // The pull requests were not all read as they are now. A closed or
@@ -1254,8 +1287,7 @@ impl GitHubClient {
         store: &Store,
         issue_url: &str,
         (repo, number): (&str, u64),
-        freshness: Freshness,
-        now: DateTime<Utc>,
+        policy: RestRead,
         result: &mut GitHubResult,
     ) -> Result<(Option<PrLinks>, bool)> {
         let mut next = Some(format!("{issue_url}/timeline?per_page=100"));
@@ -1268,7 +1300,7 @@ impl GitHubClient {
                 result.warn("GitHub supplied an invalid timeline pagination link".to_string());
                 return Ok((None, read));
             }
-            let Some(page) = self.page(store, &url, freshness, now, result)? else {
+            let Some(page) = self.page(store, &url, policy, result)? else {
                 return Ok((None, read));
             };
             result.as_of = result.as_of.map(|time| time.min(page.fetched_at));
@@ -4065,6 +4097,106 @@ mod tests {
                 exchange(TIMELINE, 200, None, None, link, json!([mention])),
             ],
         )
+    }
+
+    #[test]
+    fn a_retry_after_reassignment_cannot_reuse_the_old_timeline() -> Result<()> {
+        retry_an_incomplete_rest_refresh(false)
+    }
+
+    #[test]
+    fn a_retry_after_a_timeline_prefix_cannot_reuse_the_old_last_page() -> Result<()> {
+        retry_an_incomplete_rest_refresh(true)
+    }
+
+    fn retry_an_incomplete_rest_refresh(paged: bool) -> Result<()> {
+        let store = Store::memory()?;
+        let issues = [("o/r", 17)];
+        let open = |assigned| {
+            let assignees = if assigned {
+                json!([{"login":"al"}])
+            } else {
+                json!([])
+            };
+            exchange(
+                ISSUE,
+                200,
+                None,
+                None,
+                None,
+                json!({"state":"open", "assignees":assignees}),
+            )
+        };
+        let prefix = |events| {
+            exchange(
+                TIMELINE,
+                200,
+                None,
+                None,
+                Some(format!("<{PAGE_TWO}>; rel=\"next\"")),
+                events,
+            )
+        };
+        let last = if paged { PAGE_TWO } else { TIMELINE };
+        let etag = "\"last\"";
+        let mut original = vec![open(!paged)];
+        let mut refresh = vec![open(false)];
+        if paged {
+            original.push(prefix(json!([])));
+            let closed = rest_event(
+                "cross-referenced",
+                "https://github.com/o/r/pull/9",
+                "closed",
+            );
+            refresh.push(prefix(json!([closed])));
+        }
+        original.push(exchange(last, 200, None, Some(etag), None, json!([])));
+        let first = scripted(3, None, original)?;
+        let batch = first.statuses(&store, &issues, Freshness::Default, time())?;
+        assert!(batch.results[0].verified());
+        assert_eq!(
+            batch.results[0].status.as_ref().unwrap().available,
+            Some(paged)
+        );
+
+        // The fresh issue or first timeline page supersedes the old verdict.
+        // The last page is still inside its TTL but was not refreshed.
+        let later = time() + TimeDelta::minutes(1);
+        let stopped = scripted(refresh.len() as u32, None, refresh)?;
+        let batch = stopped.statuses(&store, &issues, Freshness::Fresh, later)?;
+        assert!(batch.budget_exhausted && !batch.results[0].verified());
+        let retry = later + TimeDelta::minutes(1);
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            let blocked = scripted(0, None, [])?;
+            let batch = blocked.statuses(&store, &issues, freshness, retry)?;
+            let result = &batch.results[0];
+            assert!(
+                result.partial && !result.verified() && !result.missing,
+                "{freshness:?}: {result:?}"
+            );
+            assert!(result
+                .status
+                .as_ref()
+                .is_none_or(|status| status.available.is_none()));
+        }
+
+        // A single request can finish the check. Retain the refreshed
+        // prefix and revalidate the older page using its original ETag.
+        let resumed = scripted(
+            1,
+            None,
+            [exchange(last, 304, Some(etag), None, None, Value::Null)],
+        )?;
+        let now = retry + TimeDelta::minutes(1);
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let batch = resumed.statuses(&store, &issues, freshness, now)?;
+            assert!(batch.results[0].verified());
+            let status = batch.results[0].status.as_ref().unwrap();
+            assert_eq!(status.available, Some(true));
+            assert_eq!(status.linked_prs.len(), usize::from(paged));
+        }
+        assert_eq!(resumed.requests(), 1);
+        Ok(())
     }
 
     #[test]
