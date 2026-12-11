@@ -86,7 +86,7 @@ pub struct RepoQuery {
     pub search: Option<String>,
     /// Primary languages; Wave matches any of them.
     pub languages: Vec<String>,
-    /// `None` keeps Wave's own (search relevance) order.
+    /// `None` leaves the order to Wave.
     pub sort: Option<RepoSort>,
     pub limit: u32,
     /// One-based page number.

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::engine::Freshness;
 use crate::filter::is_present;
-use crate::github::{GhIssueStatus, GitHubClient};
+use crate::github::{issue_reference, GhIssueStatus, GitHubClient, GitHubResult};
 use crate::source::{BudgetExhausted, WaveSource};
 use crate::store::{record_id, Cached, Store};
 
@@ -161,6 +161,8 @@ impl<'a> Watcher<'a> {
 
     pub fn check(&mut self, github: Option<&GitHubClient>) -> Result<WatchCheck> {
         let mut result = WatchCheck::default();
+        // The issues Wave answered for, each with its observation time.
+        let mut observed = Vec::new();
         for entry in self.store.watchlist()? {
             let id = &entry.issue_id;
             let mut cached = self.store.cached_watch_observation(id)?;
@@ -212,33 +214,57 @@ impl<'a> Watcher<'a> {
             };
             let (issue, as_of) = (cached.data, cached.fetched_at);
             result.observe(as_of);
+            observed.push((entry.issue_id, issue, as_of));
+        }
+
+        // Every watched issue Wave still lists shares one batched GitHub check.
+        let mut enriched: Vec<Option<GitHubResult>> = Vec::new();
+        enriched.resize_with(observed.len(), || None);
+        if let Some(github) = github {
+            let listed: Vec<_> = observed
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, issue, _))| Some((index, issue.as_ref()?)))
+                .collect();
+            let references: Vec<_> = listed
+                .iter()
+                .map(|(_, issue)| issue_reference(issue))
+                .collect();
+            match github.statuses(self.store, &references, self.freshness, self.now) {
+                Ok(batch) => {
+                    for ((index, _), status) in listed.into_iter().zip(batch.results) {
+                        enriched[index] = Some(status);
+                    }
+                }
+                Err(error) if !listed.is_empty() => {
+                    result.partial = true;
+                    result.warn(format!(
+                        "GitHub enrichment failed for watched issues: {error}"
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        for ((id, issue, as_of), enriched) in observed.into_iter().zip(enriched) {
             let mut snapshot = Snapshot::from_issue(issue.as_ref(), as_of);
-            if let (Some(github), Some(issue)) = (github, issue.as_ref()) {
-                match github.enrich_issue(self.store, issue, self.freshness, self.now) {
-                    Ok(enriched) => {
-                        if !enriched.partial {
-                            snapshot.github = enriched.status;
-                            snapshot.github_as_of = enriched.as_of;
-                            if let Some(as_of) = enriched.as_of {
-                                result.observe(as_of);
-                            }
-                        }
-                        result.partial |= enriched.partial;
-                        for warning in enriched.warnings {
-                            result.warn(warning);
-                        }
+            if let Some(enriched) = enriched {
+                // What GitHub confirmed is recorded even when it leaves the
+                // verdict open; only a check that failed changes nothing.
+                if let Some(status) = enriched.observed() {
+                    snapshot.github = Some(status.clone());
+                    snapshot.github_as_of = enriched.as_of;
+                    if let Some(as_of) = enriched.as_of {
+                        result.observe(as_of);
                     }
-                    Err(error) => {
-                        result.partial = true;
-                        result.warn(format!(
-                            "GitHub enrichment failed for watched issue {id}: {error}"
-                        ));
-                    }
+                }
+                result.partial |= enriched.partial;
+                for warning in enriched.warnings {
+                    result.warn(warning);
                 }
             }
             result
                 .changes
-                .extend(self.store.record_watch_snapshot(id, self.now, snapshot)?);
+                .extend(self.store.record_watch_snapshot(&id, self.now, snapshot)?);
         }
         Ok(result)
     }
@@ -489,7 +515,7 @@ fn events(
         });
     }
     match (&previous.github, &current.github) {
-        (Some(from), Some(to)) if from != to => push(ChangeKind::GitHubChanged {
+        (Some(from), Some(to)) if from.differs_from(to) => push(ChangeKind::GitHubChanged {
             from: from.clone(),
             to: to.clone(),
         }),
@@ -502,11 +528,14 @@ fn events(
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
     use chrono::TimeDelta;
     use serde_json::json;
 
     use super::*;
+    use crate::gateway::{Gateway, HostPolicy};
+    use crate::github::{cache_status, GhPr};
     use crate::source::{Issue, Page, Program, RemoteQuery, Wave};
 
     const ID: &str = "12fd5c8a-7fbe-4875-988e-6486ac9d7848";
@@ -710,11 +739,7 @@ mod tests {
         store.watch_add(ID, None, time)?;
         let wave = json!({"id": ID, "state": "open", "assignees": ["beta", "alpha"]});
         let mut baseline = Snapshot::from_issue(Some(&wave), time);
-        let mut github = GhIssueStatus {
-            state: "open".into(),
-            assignees: vec![],
-            linked_prs: vec![],
-        };
+        let github = GhIssueStatus::new("o/r", "open", [], []);
         baseline.github = Some(github.clone());
         baseline.github_as_of = Some(time);
         assert!(store.record_watch_snapshot(ID, time, baseline)?.is_empty());
@@ -730,9 +755,9 @@ mod tests {
 
         let last = later + TimeDelta::minutes(10);
         let mut snapshot = Snapshot::from_issue(Some(&reordered), last);
-        github
-            .linked_prs
-            .push("https://github.com/o/r/pull/2".into());
+        let pull = GhPr::new("https://github.com/o/r/pull/2", "open", false, Some(true));
+        let github = GhIssueStatus::new("o/r", "open", [], [pull]);
+        assert_eq!(github.linked_prs, ["https://github.com/o/r/pull/2"]);
         snapshot.github = Some(github.clone());
         snapshot.github_as_of = Some(last);
         let changes = store.record_watch_snapshot(ID, last, snapshot)?;
@@ -740,6 +765,200 @@ mod tests {
             matches!(&changes[..], [ChangeEvent { kind: ChangeKind::GitHubChanged { to, .. }, .. }] if to == &github)
         );
         assert_eq!(serde_json::to_value(&changes[0])?["type"], "github_changed");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_from_before_pull_request_states_do_not_look_changed() -> Result<()> {
+        let mut store = Store::memory()?;
+        let time = now();
+        store.watch_add(ID, None, time)?;
+        // A snapshot as 0.3.1 stored it: the GitHub status has no `prs`.
+        let url = "https://github.com/o/r/pull/2";
+        let old = json!({
+            "present": true, "wave_as_of": time, "pending_applications_count": 1,
+            "assigned_applicant": null, "assignees": [], "pr_link": null,
+            "state": "open", "points": 100,
+            "github": {"state": "open", "assignees": [], "linked_prs": [url]},
+            "github_as_of": time,
+        });
+        store.conn.execute(
+            "INSERT INTO snapshots(issue_id,taken_at,data) VALUES(?1,?2,?3)",
+            params![ID, db_time(time), old.to_string()],
+        )?;
+
+        let wave = json!({"id": ID, "state": "open", "pendingApplicationsCount": 1, "points": 100});
+        let observe = |at: DateTime<Utc>, pull_state: &str| {
+            let mut snapshot = Snapshot::from_issue(Some(&wave), at);
+            let pull = GhPr::new(url, pull_state, false, Some(true));
+            snapshot.github = Some(GhIssueStatus::new("o/r", "open", [], [pull]));
+            snapshot.github_as_of = Some(at);
+            snapshot
+        };
+        // The same pull request, now with its state: nothing changed.
+        let upgraded = time + TimeDelta::minutes(40);
+        assert!(store
+            .record_watch_snapshot(ID, upgraded, observe(upgraded, "open"))?
+            .is_empty());
+        let log = store.watch_log(Some(ID), None)?;
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|entry| entry.changes.is_empty()));
+        assert_eq!(log[1].snapshot.github.as_ref().unwrap().prs, None);
+        assert_eq!(log[1].snapshot.github.as_ref().unwrap().linked_prs, [url]);
+
+        // A later merge is a real change.
+        let merged = upgraded + TimeDelta::minutes(40);
+        let changes = store.record_watch_snapshot(ID, merged, observe(merged, "merged"))?;
+        let [ChangeEvent {
+            kind: ChangeKind::GitHubChanged { from, to },
+            ..
+        }] = &changes[..]
+        else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(from.prs.as_ref().unwrap()[0].state, "open");
+        assert_eq!(to.prs.as_ref().unwrap()[0].state, "merged");
+        assert_eq!(to.available, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn watch_check_reads_every_github_status_through_the_cached_batch() -> Result<()> {
+        const OTHER: &str = "22fd5c8a-7fbe-4875-988e-6486ac9d7848";
+        const UNCHECKED: &str = "32fd5c8a-7fbe-4875-988e-6486ac9d7848";
+        let mut store = Store::memory()?;
+        let source = Fixture(RefCell::new(VecDeque::new()));
+        let time = now();
+        for (id, number) in [(ID, 1), (OTHER, 2), (UNCHECKED, 3)] {
+            store.watch_add(id, None, time)?;
+            store.upsert_issue(
+                &json!({
+                    "id": id, "state": "open", "gitHubIssueNumber": number,
+                    "repo": {"gitHubRepoFullName": "o/r"},
+                }),
+                time,
+            )?;
+        }
+        let pull = GhPr::new("https://github.com/o/r/pull/9", "open", false, Some(true));
+        let taken = GhIssueStatus::new("o/r", "open", [], [pull]);
+        cache_status(
+            &store,
+            "o/r",
+            1,
+            Some(&GhIssueStatus::new("o/r", "open", [], [])),
+            time,
+        )?;
+        cache_status(&store, "o/r", 2, Some(&taken), time)?;
+
+        let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
+        let github =
+            GitHubClient::with_token(Arc::clone(&gateway), Duration::from_secs(1800), None);
+        let check = Watcher::new(&mut store, &source, time, TTL, Freshness::Offline)
+            .check(Some(&github))?;
+        assert_eq!(gateway.metrics().requests, 0);
+        assert!(check.partial && check.changes.is_empty());
+        assert_eq!(
+            check.warnings,
+            ["no cached GitHub response in offline mode"]
+        );
+        let status = |id: &str| -> Result<Option<GhIssueStatus>> {
+            Ok(store.watch_log(Some(id), None)?[0].snapshot.github.clone())
+        };
+        assert_eq!(status(ID)?.unwrap().available, Some(true));
+        assert_eq!(status(OTHER)?, Some(taken));
+        assert_eq!(status(UNCHECKED)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_facts_are_recorded_while_the_verdict_stays_unknown() -> Result<()> {
+        let mut store = Store::memory()?;
+        let source = Fixture(RefCell::new(VecDeque::new()));
+        let start = now();
+        store.watch_add(ID, None, start)?;
+        store.upsert_issue(
+            &json!({
+                "id": ID, "state": "open", "gitHubIssueNumber": 1,
+                "repo": {"gitHubRepoFullName": "o/r"},
+            }),
+            start,
+        )?;
+        // A busy issue: one check reads only its latest link events.
+        let busy = |assignees: &[&str], prs: Vec<GhPr>| GhIssueStatus {
+            truncated: true,
+            ..GhIssueStatus::new(
+                "o/r",
+                "open",
+                assignees.iter().map(|login| (*login).to_owned()),
+                prs,
+            )
+        };
+        let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
+        let github =
+            GitHubClient::with_token(Arc::clone(&gateway), Duration::from_secs(1800), None);
+        let mut check = |minute: i64, status: &GhIssueStatus| -> Result<WatchCheck> {
+            let time = start + chrono::TimeDelta::minutes(minute);
+            cache_status(&store, "o/r", 1, Some(status), time)?;
+            Watcher::new(&mut store, &source, time, TTL, Freshness::Offline).check(Some(&github))
+        };
+        const DOUBT: &str = "GitHub issue o/r#1 has more linked activity than one check reads (100 events); an older pull request may still mention it";
+
+        // Assigned, so taken whatever the older events hold.
+        let baseline = check(0, &busy(&["alice"], vec![]))?;
+        assert!(!baseline.partial && baseline.changes.is_empty());
+
+        // The assignee leaves. GitHub confirms that nobody is assigned,
+        // though not that the issue is free: the fact is recorded and
+        // reported, and the verdict stays open.
+        let left = check(1, &busy(&[], vec![]))?;
+        assert!(left.partial);
+        assert_eq!(left.warnings, [DOUBT]);
+        let [ChangeEvent {
+            kind: ChangeKind::GitHubChanged { from, to },
+            ..
+        }] = &left.changes[..]
+        else {
+            panic!("{:?}", left.changes);
+        };
+        assert_eq!(from.assignees, ["alice"]);
+        assert_eq!(from.available, Some(false));
+        assert!(to.assignees.is_empty() && to.truncated);
+        assert_eq!((to.available, to.taken_by), (None, None));
+
+        // Nothing changed since: no event, and still no verdict.
+        let same = check(2, &busy(&[], vec![]))?;
+        assert!(same.partial && same.changes.is_empty());
+
+        // An open pull request of the repository mentions the issue: new
+        // activity that takes it. Then the mention leaves the window of
+        // events that are read, which is no change: it may still be open.
+        let mention = GhPr::new("https://github.com/o/r/pull/9", "open", false, Some(false));
+        let mentioned = check(3, &busy(&[], vec![mention]))?;
+        assert!(!mentioned.partial);
+        let [ChangeEvent {
+            kind: ChangeKind::GitHubChanged { from, to },
+            ..
+        }] = &mentioned.changes[..]
+        else {
+            panic!("{:?}", mentioned.changes);
+        };
+        assert_eq!((from.available, to.available), (None, Some(false)));
+        let slid = check(4, &busy(&[], vec![]))?;
+        assert!(slid.partial && slid.changes.is_empty());
+        assert_eq!(gateway.metrics().requests, 0);
+
+        // A check that fails keeps the last confirmed facts.
+        let time = start + chrono::TimeDelta::hours(2);
+        let gateway = Arc::new(Gateway::new(1, HostPolicy::default())?);
+        let github = GitHubClient::with_token(gateway, Duration::from_secs(60), None);
+        let failed = Watcher::new(&mut store, &source, time, TTL, Freshness::Offline)
+            .check(Some(&github))?;
+        assert!(failed.changes.is_empty());
+        let log = store.watch_log(Some(ID), None)?;
+        assert_eq!(
+            log[0].snapshot.github.as_ref().unwrap().assignees,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use wave_core::{
     config::{parse_duration, validate_filter},
     engine::Freshness,
     filter::{Bounds, Filter, Sort},
-    source::RepoSort,
+    repos::RepoOrder,
 };
 
 #[derive(Parser)]
@@ -71,13 +71,15 @@ pub enum Command {
     /// Show or change the selected Wave program.
     #[command(subcommand)]
     Program(ProgramCommand),
-    /// List waves in the selected program.
+    /// List waves in the selected program, with start and end in local time and a countdown
+    /// (--json keeps UTC).
     Waves {
         /// Show only the current wave.
         #[arg(long)]
         current: bool,
     },
     /// Find repositories in the selected program to pass to `issues --repo`.
+    #[command(after_help = REPOS_COLUMNS)]
     Repos(ReposArgs),
     /// Refresh the cache for a query scope.
     Sync(SyncArgs),
@@ -100,6 +102,20 @@ pub enum Command {
     Config(ConfigCommand),
 }
 
+const REPOS_COLUMNS: &str = "\
+Columns:
+  ALL OPEN      Wave's own count of the repository's open issues, including
+                assigned ones and ones that already have a PR
+  AVAILABLE     Open issues with no assignee and no PR, counted from the cached
+                issue scope (`dwave sync --unassigned --no-pr`); `-` until it
+                is synced
+  WEIGHTED PTS  Points of those available issues times the repository multiplier
+  POINTS LEFT   The repository's remaining points budget
+  MULT          The repository's points multiplier
+
+JSON keeps each Wave record and adds `dwave_available` ({issues, points,
+weighted_points, as_of}, or null while that scope is not synced).";
+
 #[derive(Subcommand)]
 pub enum ProgramCommand {
     /// Show a program and its details.
@@ -120,9 +136,13 @@ pub struct IssuesArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
 
-    /// Sort by updated time, creation time, or points, descending.
-    #[arg(long, value_enum, default_value = "updated")]
-    pub sort: SortArg,
+    /// Sort issues by updated time, creation time, or points, descending;
+    /// ties fall back to the other timestamp, then repository and issue number
+    /// [default: updated]. With --group-by, orders the groups instead: points
+    /// by total points, updated/created by each group's newest issue; without
+    /// --sort, groups are ordered by issue count.
+    #[arg(long, value_enum)]
+    pub sort: Option<SortArg>,
 
     /// Number of issues per page [default: 20]. With --group-by, the number
     /// of groups per page [default: all].
@@ -134,14 +154,22 @@ pub struct IssuesArgs {
     pub page: u32,
 
     /// Count matches per group over the whole matching set (synced like
-    /// `dwave sync`), one row per group.
-    #[arg(long, value_enum, value_name = "KEY", conflicts_with_all = ["new_since_last", "github"])]
+    /// `dwave sync`), one row per group, ordered by issue count, weighted
+    /// points, then name unless --sort is given. With --github, which then
+    /// needs --no-pr or --unassigned, counts only issues GitHub shows as
+    /// available.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "KEY",
+        conflicts_with = "new_since_last"
+    )]
     pub group_by: Option<GroupByArg>,
 
     /// Return every matching issue (synced like `dwave sync`); pair with --ndjson.
     #[arg(
         long,
-        conflicts_with_all = ["limit", "page", "group_by", "new_since_last", "github"]
+        conflicts_with_all = ["limit", "page", "group_by", "new_since_last"]
     )]
     pub all: bool,
 
@@ -149,7 +177,20 @@ pub struct IssuesArgs {
     #[arg(long)]
     pub new_since_last: bool,
 
-    /// Cross-check each displayed issue with GitHub.
+    /// Check issues against GitHub: one request per 100 issues with a token
+    /// (GITHUB_TOKEN, GH_TOKEN, or `gh auth login`), cached for github_ttl.
+    ///
+    /// With a filter that asks for open issues nobody has taken (--no-pr,
+    /// --unassigned, or a preset with either, without --has-pr, --assigned,
+    /// or another --state), GitHub decides: the whole matching set is read
+    /// (synced like `dwave sync`) and only issues GitHub shows as open,
+    /// unassigned, and without an open pull request are listed. An open pull
+    /// request counts when it closes the issue or is in the same repository
+    /// and mentions it. Issues GitHub could not check are left out and the
+    /// result is partial. With --new-since-last they remain queued for retry.
+    /// Definitively missing issues are dropped without making the result
+    /// partial. Other filters keep every row and add its GitHub status.
+    /// Without a token a check typically takes 2 requests per issue.
     #[arg(long)]
     pub github: bool,
 
@@ -157,13 +198,23 @@ pub struct IssuesArgs {
     #[arg(long, conflicts_with = "offline")]
     pub full: bool,
 
-    /// Show the query plan using cached estimates.
+    /// Show the plan and its request cost instead of running it.
+    ///
+    /// A scoped sync of unknown size is measured with one probe request, plus
+    /// the program record and --repo lookup when those are not cached. The
+    /// next run reuses them. With --offline, --explain makes no requests.
+    /// With --github it also states the GitHub requests, without making any.
     #[arg(long)]
     pub explain: bool,
 }
 
 impl IssuesArgs {
     pub const DEFAULT_LIMIT: u32 = 20;
+
+    /// The issue sort, defaulting to updated time.
+    pub fn sort(&self) -> Sort {
+        self.sort.map_or(Sort::Updated, Sort::from)
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -175,6 +226,8 @@ pub enum GroupByArg {
 #[derive(Args)]
 pub struct ReposArgs {
     /// Fuzzy-match repository names and descriptions (for example, owner/repo).
+    /// Without --sort, exact and closest name matches are listed first, ranked
+    /// locally over every match.
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
 
@@ -182,12 +235,16 @@ pub struct ReposArgs {
     #[arg(long = "language", value_name = "LANG")]
     pub languages: Vec<String>,
 
-    /// Sort by open issues, stars, or forks, descending. With --search, this
-    /// orders Wave's best matches rather than the whole program.
-    #[arg(long, value_enum, default_value = "issues")]
-    pub sort: RepoSortArg,
+    /// Sort every matching repository, descending, before paging: issues
+    /// (Wave's open-issue count), stars, forks, available (open issues with no
+    /// assignee and no PR), or weighted (their points times the multiplier).
+    /// available and weighted first sync that issue scope, like `dwave sync
+    /// --unassigned --no-pr`; the other keys only read it from the cache.
+    /// Defaults to issues; with --search the default is best name match first.
+    #[arg(long, value_enum)]
+    pub sort: Option<RepoSortArg>,
 
-    /// Number of repositories to show, up to 100.
+    /// Number of repositories per page, up to 100.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub limit: u32,
 
@@ -201,14 +258,18 @@ pub enum RepoSortArg {
     Issues,
     Stars,
     Forks,
+    Available,
+    Weighted,
 }
 
-impl From<RepoSortArg> for RepoSort {
+impl From<RepoSortArg> for RepoOrder {
     fn from(sort: RepoSortArg) -> Self {
         match sort {
             RepoSortArg::Issues => Self::Issues,
             RepoSortArg::Stars => Self::Stars,
             RepoSortArg::Forks => Self::Forks,
+            RepoSortArg::Available => Self::Available,
+            RepoSortArg::Weighted => Self::Weighted,
         }
     }
 }
@@ -226,7 +287,11 @@ pub struct SyncArgs {
     #[arg(long, conflicts_with = "offline")]
     pub full: bool,
 
-    /// Show the query plan using cached estimates.
+    /// Show the plan and its request cost instead of running it.
+    ///
+    /// A scoped sync of unknown size is measured with one probe request, plus
+    /// the program record and --repo lookup when those are not cached. The
+    /// next run reuses them. With --offline, --explain makes no requests.
     #[arg(long)]
     pub explain: bool,
 }
@@ -238,7 +303,8 @@ pub enum IssueCommand {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,
 
-        /// Cross-check the issue with GitHub.
+        /// Show the issue's GitHub state, assignees, and linked pull
+        /// requests, and whether it is still available.
         #[arg(long)]
         github: bool,
     },
@@ -266,7 +332,7 @@ pub enum WatchCommand {
     List,
     /// Refresh and compare watched issues. Exit 10 when changes are found.
     Check {
-        /// Cross-check watched issues with GitHub.
+        /// Cross-check watched issues with GitHub, 100 issues per request.
         #[arg(long)]
         github: bool,
     },

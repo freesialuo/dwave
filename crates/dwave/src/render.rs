@@ -1,5 +1,5 @@
 use crate::args::Cli;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Offset, TimeDelta, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -10,6 +10,8 @@ use wave_core::{
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
+    github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
+    repos::AVAILABLE_FIELD,
 };
 
 pub enum View {
@@ -23,7 +25,10 @@ pub enum View {
         issues: u64,
     },
     Issue,
-    Waves,
+    /// `now` places each wave on the timeline (`starts in`, `ends in`, `ended ... ago`).
+    Waves {
+        now: DateTime<Utc>,
+    },
     Repos,
     WatchList,
     WatchRemoved,
@@ -37,8 +42,66 @@ pub struct Meta {
     pub as_of: Option<DateTime<Utc>>,
     pub partial: bool,
     pub warnings: Vec<String>,
+    /// What `issues --github` found, when it checked anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_check: Option<GitHubCheck>,
     #[serde(flatten)]
     pub metrics: Metrics,
+}
+
+/// The outcome of checking a listing's issues against GitHub.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GitHubCheck {
+    /// GitHub decided the result (the filter asked for available issues):
+    /// issues it shows as taken are left out.
+    pub filtered: bool,
+    /// Which issues were handed to the check.
+    pub scope: CheckScope,
+    /// How many issues that is.
+    pub issues: u64,
+    /// Issues whose GitHub status is known.
+    pub verified: u64,
+    /// Verified issues GitHub shows as taken.
+    pub taken: u64,
+    pub taken_by: TakenCounts,
+    /// Taken issues left out of the result; 0 unless `filtered`.
+    pub removed: u64,
+    /// Issues GitHub definitively has no record of: deleted, really a pull
+    /// request, in a repository that is gone or out of reach, or without a
+    /// usable GitHub reference on Wave. Left out when `filtered`, and never
+    /// a reason to call the result partial: asking again changes nothing.
+    pub missing: u64,
+    /// Issues whose GitHub status could not be read this time, or that the
+    /// request budget did not reach. Left out when `filtered`, so that
+    /// every issue listed is confirmed available; a new one waits for the
+    /// next run. Each issue handed to the check is exactly one of
+    /// `verified`, `missing`, `unverified`, and `unchecked`.
+    pub unverified: u64,
+    /// Matching issues that were not checked because the requested page was
+    /// already full; they belong to later pages.
+    pub unchecked: u64,
+}
+
+/// The issues a GitHub check looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckScope {
+    /// The rows of the listing, which the check only annotates.
+    #[default]
+    Listed,
+    /// Every issue matching the filter in Wave.
+    Matching,
+    /// The issues `--new-since-last` found.
+    New,
+}
+
+/// Taken issues by reason; an issue counts once, under the first that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TakenCounts {
+    pub closed: u64,
+    pub assignee: u64,
+    pub closing_pr: u64,
+    pub referencing_pr: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -46,17 +109,46 @@ pub struct Page {
     pub page: u32,
     pub limit: u32,
     pub total: u64,
-    /// An unfinished title search reports the number of confirmed matches.
+    /// False for a partial count or one that includes unchecked candidates.
     #[serde(skip_serializing_if = "is_true")]
     pub total_exact: bool,
     /// Total number of pages; 0 when nothing matched.
     pub pages: u64,
     /// The page to request next, or `null` on the last page.
     pub next_page: Option<u32>,
+    /// What `total` counts while it is not exact.
+    #[serde(skip)]
+    pub counted: Counted,
 }
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+/// What an inexact [`Page::total`] is, so that the output can call it that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Counted {
+    /// The matches confirmed so far; there may be more.
+    #[default]
+    Confirmed,
+    /// Includes queue positions outside the page this run verified.
+    Candidates,
+    /// The total Wave reported before the requested page was filled.
+    Wave,
+    /// The count of a listing that was read only in part.
+    Unfinished,
+}
+
+impl Counted {
+    /// What follows the noun of an inexact total: `4 issue(s) confirmed so far`.
+    fn qualifier(self) -> &'static str {
+        match self {
+            Self::Confirmed => " confirmed so far",
+            Self::Candidates => " across queue pages",
+            Self::Wave => " (Wave total, listing incomplete)",
+            Self::Unfinished => " (listing incomplete)",
+        }
+    }
 }
 
 impl Page {
@@ -67,6 +159,7 @@ impl Page {
             limit,
             total,
             total_exact: true,
+            counted: Counted::default(),
             pages: total.div_ceil(per_page),
             next_page: (u64::from(page) * per_page < total)
                 .then(|| page.checked_add(1))
@@ -199,10 +292,11 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         View::Fields => fields(out, data),
         View::Setting => writeln!(out, "{}", cell(&data["value"])),
         View::Presets => {
+            let width = name_width(rows.iter().map(|row| &row["name"]), 18);
             heading(
                 out,
                 color,
-                &format!("{:<18} {:<21} FILTER", "PRESET", "COST"),
+                &format!("{:<width$} {:<21} FILTER", "PRESET", "COST"),
             )?;
             for row in rows {
                 let mut filters = Vec::new();
@@ -220,7 +314,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 writeln!(
                     out,
-                    "{:<18} {:<21} {}",
+                    "{:<width$} {:<21} {}",
                     cell(&row["name"]),
                     cell(&row["estimated_cost"]),
                     filters.join(", ")
@@ -233,13 +327,10 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             writeln!(out, "Mode: {}", cell(&plan["mode"]))?;
             writeln!(out, "Remote query: {}", cell(&plan["remote"]))?;
             writeln!(out, "Local filters: {}", cell(&plan["local"]))?;
-            writeln!(
-                out,
-                "Estimated requests: {}",
-                plan["estimated_requests"]
-                    .as_u64()
-                    .map_or_else(|| "unknown".to_owned(), |estimate| estimate.to_string())
-            )?;
+            writeln!(out, "{}", plan_size(plan))?;
+            if let Some(line) = measured(plan) {
+                writeln!(out, "{line}")?;
+            }
             if let Some(total) = data["total"].as_u64() {
                 writeln!(out, "Matching issues: {total}")?;
             }
@@ -256,6 +347,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             if let Some(next) = plan["next_sync"].as_str() {
                 writeln!(out, "Next run: {}", next_run(next, plan))?;
+            }
+            if let Some(line) = github_cost(plan) {
+                writeln!(out, "GitHub check: {line}")?;
             }
             if let Some(budget) = plan["max_requests"].as_u64() {
                 writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
@@ -307,21 +401,21 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if let Some(page) = &report.page {
-                let qualifier = if page.total_exact {
-                    ""
-                } else {
-                    " confirmed so far"
+                let (kind, qualifier) = match (page.total_exact, page.counted) {
+                    (true, _) => ("", ""),
+                    (false, Counted::Candidates) => ("candidate ", page.counted.qualifier()),
+                    (false, counted) => ("", counted.qualifier()),
                 };
                 writeln!(
                     out,
-                    "{} · {} of {} issue(s){qualifier}{}",
+                    "{} · {} of {} {kind}issue(s){qualifier}{}",
                     page.label(),
                     rows.len(),
                     page.total,
                     page.next_hint()
                 )?;
             }
-            Ok(())
+            github_footer(out, report)
         }
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
@@ -352,7 +446,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             match &report.page {
                 Some(page) if !page.total_exact && issues == 0 => {
-                    writeln!(out, "No matching issues confirmed so far")?
+                    writeln!(out, "No matching issues{}", page.counted.qualifier())?
                 }
                 _ if issues == 0 => writeln!(out, "No matching issues")?,
                 Some(page) => {
@@ -364,7 +458,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     let qualifier = if page.total_exact {
                         ""
                     } else {
-                        " confirmed so far"
+                        page.counted.qualifier()
                     };
                     writeln!(
                         out,
@@ -375,7 +469,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 None => {}
             }
-            Ok(())
+            github_footer(out, report)
         }
         View::Issue => {
             heading(out, color, &cell(&data["title"]))?;
@@ -403,53 +497,50 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     clean(repo)
                 )?;
             }
-            if data.get("github").is_some() {
-                writeln!(out, "GitHub status: {}", cell(&data["github"]))?;
+            if let Some(github) = data.get("github") {
+                if data["github_missing"] == true {
+                    writeln!(out, "GitHub: not found (see warnings)")?;
+                } else {
+                    for line in github_lines(github, repo_name(data)) {
+                        writeln!(out, "{line}")?;
+                    }
+                }
                 writeln!(out, "GitHub as of: {}", cell(&data["github_as_of"]))?;
             }
             Ok(())
         }
-        View::Waves => {
-            heading(
-                out,
-                color,
-                &format!(
-                    "{:<7} {:<14} {:>12}  {:<25} END",
-                    "WAVE", "STATUS", "BUDGET", "START"
-                ),
-            )?;
-            for row in rows {
-                writeln!(
-                    out,
-                    "{:<7} {:<14} {:>12}  {:<25} {}",
-                    cell(&row["waveNumber"]),
-                    cell(&row["status"]),
-                    usd(&row["budgetUSD"]),
-                    cell(&row["startDate"]),
-                    cell(&row["endDate"])
-                )?;
-            }
-            if rows.is_empty() {
-                writeln!(out, "No matching waves")?;
-            }
-            Ok(())
-        }
+        View::Waves { now } => waves(out, color, rows, now, &Local),
         View::Repos => {
+            // Never truncate: the name is what `issues --repo` takes, so the
+            // column widens to the longest one instead.
+            let width = name_width(
+                rows.iter().map(|row| &row["repo"]["gitHubRepoFullName"]),
+                40,
+            );
             heading(
                 out,
                 color,
                 &format!(
-                    "{:<40} {:>5} {:>11} {:>5}  {:<28} TAGS",
-                    "REPO", "OPEN", "POINTS LEFT", "MULT", "LANGUAGES"
+                    "{:<width$} {:>8} {:>9} {:>12} {:>11} {:>5}  {:<28} TAGS",
+                    "REPO",
+                    "ALL OPEN",
+                    "AVAILABLE",
+                    "WEIGHTED PTS",
+                    "POINTS LEFT",
+                    "MULT",
+                    "LANGUAGES"
                 ),
             )?;
             for row in rows {
+                // Null until the available-issue scope is synced.
+                let available = &row[AVAILABLE_FIELD];
                 writeln!(
                     out,
-                    "{:<40} {:>5} {:>11} {:>5}  {:<28} {}",
-                    // Never truncate: the name is what `issues --repo` takes.
+                    "{:<width$} {:>8} {:>9} {:>12} {:>11} {:>5}  {:<28} {}",
                     cell(&row["repo"]["gitHubRepoFullName"]),
                     cell(&row["issueCount"]),
+                    cell(&available["issues"]),
+                    cell(&available["weighted_points"]),
                     cell(&row["pointsRemaining"]),
                     multiplier(&row["pointsMultiplier"]),
                     fit(&languages(&row["repo"]["languages"]), 28),
@@ -457,20 +548,32 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             match &report.page {
+                Some(page) if rows.is_empty() && !page.total_exact => writeln!(
+                    out,
+                    "No repositories on page {} of the {} listed so far",
+                    page.page, page.total
+                )?,
                 Some(page) if rows.is_empty() && page.total > 0 => writeln!(
                     out,
                     "No repositories on page {} of {}",
                     page.page, page.pages
                 )?,
                 _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
-                Some(page) => writeln!(
-                    out,
-                    "{} · {} of {} repositories{} · use one with: dwave issues --repo OWNER/REPO",
-                    page.label(),
-                    rows.len(),
-                    page.total,
-                    page.next_hint()
-                )?,
+                Some(page) => {
+                    let qualifier = if page.total_exact {
+                        ""
+                    } else {
+                        " listed so far"
+                    };
+                    writeln!(
+                        out,
+                        "{} · {} of {} repositories{qualifier}{} · use one with: dwave issues --repo OWNER/REPO",
+                        page.label(),
+                        rows.len(),
+                        page.total,
+                        page.next_hint()
+                    )?
+                }
                 None => {}
             }
             Ok(())
@@ -525,7 +628,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     "{}  {}  {}",
                     cell(&row["taken_at"]),
                     cell(&row["issue_id"]),
-                    cell(&row["snapshot"])
+                    snapshot_cell(&row["snapshot"])
                 )?;
                 if let Some(changes) = row["changes"].as_array() {
                     for row in changes {
@@ -558,7 +661,12 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
         cell(&row["type"]).replace('_', " ")
     )?;
     if row.get("from").is_some() || row.get("to").is_some() {
-        write!(out, "  {} → {}", cell(&row["from"]), cell(&row["to"]))?;
+        let side: fn(&Value) -> String = if row["type"] == "github_changed" {
+            github_summary
+        } else {
+            cell
+        };
+        write!(out, "  {} → {}", side(&row["from"]), side(&row["to"]))?;
     }
     for key in ["who", "url"] {
         if let Some(value) = row.get(key) {
@@ -568,37 +676,129 @@ fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
     writeln!(out)
 }
 
-/// How the next run fills the plan's scope, with its listing request cost.
-fn next_run(next: &str, plan: &Value) -> String {
-    let estimate = plan["estimated_requests"].as_u64();
-    match next {
-        "none" => "makes no listing requests".into(),
-        "pages" => "fetches result pages".into(),
-        "resume" => "continues the unfinished sync from its cursor".into(),
-        "incremental" => "incremental sync of recently updated issues".into(),
-        "full" => match estimate {
-            Some(pages) => {
-                // The engine compares the estimate with what is left after
-                // the program refresh, any repo lookup, and the probe.
-                let fits = match plan["page_budget"].as_u64() {
-                    Some(budget) => pages <= budget,
-                    None => plan["max_requests"]
-                        .as_u64()
-                        .is_none_or(|budget| pages < budget),
-                };
-                format!(
-                    "full sync (1 probe + ~{pages} page requests){}",
-                    if fits {
-                        ""
-                    } else {
-                        "; exceeds the request budget, raise --max-requests"
-                    }
-                )
-            }
-            None => "full sync (1 probe + pages; the probe reveals the count)".into(),
-        },
-        other => clean(other),
+fn count(number: u64, noun: &str) -> String {
+    format!("{number} {noun}{}", if number == 1 { "" } else { "s" })
+}
+
+/// How big a plan's scope is: the pages of a full sync, or of an uncached
+/// page listing. The next run can cost far less; `next_run` says how much.
+fn plan_size(plan: &Value) -> String {
+    let pages = plan["estimated_requests"].as_u64();
+    if plan["mode"] != "scoped_sync" {
+        return match pages {
+            Some(pages) => format!("Uncached fetch size: {}", count(pages, "page")),
+            None => "Uncached fetch size: unknown (a title search reads pages until it has enough matches)".into(),
+        };
     }
+    let Some(pages) = pages else {
+        return "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)".into();
+    };
+    let (at_most, source) = match plan["estimate_basis"].as_str() {
+        Some("upper_bound") => (
+            "at most ",
+            Some("bound from a broader scope's cached total"),
+        ),
+        Some("listing") => ("", Some("from the cached listing total")),
+        Some("scope") => ("", Some("from this scope's last probe")),
+        _ => ("", None),
+    };
+    let notes: Vec<_> = plan["estimated_issues"]
+        .as_u64()
+        .map(|issues| format!("{} in scope", count(issues, "issue")))
+        .into_iter()
+        .chain(source.map(str::to_owned))
+        .collect();
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    };
+    format!("Full sync size: {at_most}{}{notes}", count(pages, "page"))
+}
+
+/// The requests an explain itself spent to measure the scope, if any.
+fn measured(plan: &Value) -> Option<String> {
+    let measured = &plan["measured"];
+    let requests = measured["requests"].as_u64().filter(|spent| *spent > 0)?;
+    let mut parts = Vec::new();
+    if measured["program"].as_bool() == Some(true) {
+        parts.push("program record");
+    }
+    if measured["repo_lookup"]
+        .as_u64()
+        .is_some_and(|spent| spent > 0)
+    {
+        parts.push("repository lookup");
+    }
+    if measured["probe"].as_bool() == Some(true) {
+        parts.push("size probe");
+    }
+    // A failed request is counted too, but leaves nothing to reuse.
+    let stored = if parts.is_empty() {
+        "nothing stored, see the warnings".to_owned()
+    } else {
+        format!("stored for the next run: {}", parts.join(" + "))
+    };
+    Some(format!(
+        "Measured with: {} ({stored})",
+        count(requests, "request")
+    ))
+}
+
+/// What the next run fetches and how many requests that takes in all.
+fn next_run(next: &str, plan: &Value) -> String {
+    let run = &plan["next_run"];
+    let bound = run["bound"].as_str();
+    let what = match next {
+        "none" if plan["fresh"].as_bool() == Some(false) => "offline: only the cache is read",
+        "none" => "cache is fresh",
+        "pages" => "fetches result pages",
+        "resume" => "continues the unfinished sync from its cursor",
+        "incremental" => "incremental sync of recently updated issues",
+        "full" => "full sync",
+        other => return clean(other),
+    };
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("program", "program record"),
+        ("repo_lookup", "repository lookup"),
+        ("probe", "probe"),
+    ] {
+        if let Some(spent) = run[key].as_u64().filter(|spent| *spent > 0) {
+            parts.push(format!("{spent} {label}"));
+        }
+    }
+    match run["pages"].as_u64() {
+        Some(0) => {}
+        Some(pages) if bound == Some("at_least") => parts.push(format!("{pages} or more pages")),
+        Some(pages) => parts.push(count(pages, "page")),
+        None => parts.push("an unmeasured number of pages".into()),
+    }
+    let amount = match (run["requests"].as_u64(), bound) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), Some("at_least")) => format!("{requests} or more requests"),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let detail = if parts.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{}; {what}", parts.join(" + "))
+    };
+    let budget = match (plan["suggested_max_requests"].as_u64(), next, bound) {
+        (None, ..) => String::new(),
+        (Some(enough), "full", Some("at_most")) => {
+            format!("; may exceed the request budget, --max-requests {enough} is enough")
+        }
+        (Some(enough), "full", _) => {
+            format!("; exceeds the request budget, rerun with --max-requests {enough}")
+        }
+        (Some(enough), ..) => format!(
+            "; more than the request budget: rerun to continue, or use --max-requests {enough}"
+        ),
+    };
+    format!("{amount} ({detail}){budget}")
 }
 
 fn assignee(issue: &Value) -> String {
@@ -688,6 +888,99 @@ fn tags(value: &Value) -> String {
     }
 }
 
+/// The waves table in time zone `tz`. Every date carries its UTC offset, and
+/// `WHEN` says where `now` falls, so a start date cannot be misread as UTC.
+fn waves<Tz: TimeZone>(
+    out: &mut impl Write,
+    color: bool,
+    rows: &[Value],
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> io::Result<()>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    heading(
+        out,
+        color,
+        &format!(
+            "{:<7} {:<14} {:>12}  {:<27}  {:<27}  WHEN",
+            "WAVE", "STATUS", "BUDGET", "START", "END"
+        ),
+    )?;
+    for row in rows {
+        let start = wave_time(&row["startDate"]);
+        let end = wave_time(&row["endDate"]);
+        writeln!(
+            out,
+            "{:<7} {:<14} {:>12}  {:<27}  {:<27}  {}",
+            cell(&row["waveNumber"]),
+            cell(&row["status"]),
+            usd(&row["budgetUSD"]),
+            start.map_or_else(|| cell(&row["startDate"]), |time| local_time(time, tz)),
+            end.map_or_else(|| cell(&row["endDate"]), |time| local_time(time, tz)),
+            wave_when(start, end, now)
+        )?;
+    }
+    if rows.is_empty() {
+        writeln!(out, "No matching waves")?;
+    } else {
+        writeln!(
+            out,
+            "Times are local (UTC{} now); --json and --ndjson keep Wave's UTC timestamps",
+            tz.offset_from_utc_datetime(&now.naive_utc()).fix()
+        )?;
+    }
+    Ok(())
+}
+
+fn wave_time(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// `2026-12-16 Wed 22:00 +08:00`: the weekday and offset make the day unambiguous.
+fn local_time<Tz: TimeZone>(time: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    time.with_timezone(tz)
+        .format("%Y-%m-%d %a %H:%M %:z")
+        .to_string()
+}
+
+/// Where `now` falls relative to a wave: `starts in 5d 22h`, `ends in 3d 4h`,
+/// `ended 12d 1h ago`; `-` when neither date is known.
+fn wave_when(
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> String {
+    match (start, end) {
+        (Some(start), _) if now < start => format!("starts in {}", span(start - now)),
+        (_, Some(end)) if now >= end => format!("ended {} ago", span(now - end)),
+        (_, Some(end)) => format!("ends in {}", span(end - now)),
+        (Some(start), None) => format!("started {} ago", span(now - start)),
+        (None, None) => "-".into(),
+    }
+}
+
+/// Whole units, rounded down: `5d 22h`, `3h 7m`, `42m`, or `<1m`.
+fn span(delta: TimeDelta) -> String {
+    let minutes = delta.num_minutes();
+    let (days, hours, minutes) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        "<1m".into()
+    }
+}
+
 /// Wave sends budgets as decimal strings such as `"75000.00"`; show `$75,000`.
 fn usd(value: &Value) -> String {
     let raw = match value {
@@ -735,17 +1028,259 @@ fn issue_ref(issue: &Value) -> String {
     }
 }
 
+/// The verdict on an issue row: `[GitHub: available]`, `[GitHub: taken:
+/// open PR #12]`, `[GitHub: not found]` when GitHub has no such issue, or
+/// `[GitHub unavailable]` when the check failed.
 fn github_label(issue: &Value) -> String {
-    match issue.get("github") {
-        Some(Value::Null) => " [GitHub unavailable]".into(),
-        Some(status) => format!(
+    let Some(github) = issue.get("github") else {
+        return String::new();
+    };
+    let status = github_status(github);
+    match status
+        .as_ref()
+        .and_then(|status| status.verdict(repo_name(issue)))
+    {
+        Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        None if issue["github_missing"] == true => " [GitHub: not found]".into(),
+        None if github.is_null() => " [GitHub unavailable]".into(),
+        // A record without a verdict, as stored before 0.3.2.
+        None => format!(
             " [GitHub: {}, {} assignee(s), {} PR(s)]",
-            cell(&status["state"]),
-            status["assignees"].as_array().map_or(0, Vec::len),
-            status["linked_prs"].as_array().map_or(0, Vec::len),
+            cell(&github["state"]),
+            github["assignees"].as_array().map_or(0, Vec::len),
+            github["linked_prs"].as_array().map_or(0, Vec::len),
         ),
-        None => String::new(),
     }
+}
+
+/// A `github` value as the status it stores, if it is one.
+fn github_status(value: &Value) -> Option<GhIssueStatus> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// One linked pull request: `#12 open draft, closes this issue`. Pull
+/// requests of `repo` are named by number alone.
+fn pull_request(pr: &GhPr, repo: Option<&str>) -> String {
+    let draft = if pr.draft { " draft" } else { "" };
+    let role = match (pr.closes, pr.claims) {
+        (Some(true), _) => ", closes this issue",
+        (_, true) => ", mentions this issue",
+        _ => "",
+    };
+    clean(&format!("{} {}{draft}{role}", pr.label(repo), pr.state))
+}
+
+/// `issue show --github`: the verdict first, then the facts behind it.
+fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
+    let Some(status) = github_status(github) else {
+        return vec![if github.is_null() {
+            "GitHub: unavailable (see warnings)".into()
+        } else {
+            format!("GitHub: {}", github_summary(github))
+        }];
+    };
+    let mut lines = Vec::new();
+    if let Some(verdict) = status.verdict(repo) {
+        lines.push(format!("GitHub: {}", clean(&verdict)));
+    }
+    lines.push(format!("GitHub state: {}", clean(&status.state)));
+    lines.push(format!(
+        "GitHub assignees: {}",
+        if status.assignees.is_empty() {
+            "none".into()
+        } else {
+            clean(&status.assignees.join(", "))
+        }
+    ));
+    match &status.prs {
+        Some(prs) if !prs.is_empty() => {
+            for pr in prs {
+                lines.push(format!(
+                    "GitHub PR: {}  {}",
+                    pull_request(pr, repo),
+                    clean(&pr.url)
+                ));
+            }
+        }
+        None if !status.linked_prs.is_empty() => {
+            for url in &status.linked_prs {
+                lines.push(format!("GitHub PR: {}", clean(url)));
+            }
+        }
+        // The issue is taken whatever they are, and they could not be read.
+        None if status.truncated => lines.push("GitHub PRs: not read".into()),
+        _ if status.truncated => {
+            lines.push(format!("GitHub PRs: none found ({})", timeline_note()))
+        }
+        _ => lines.push("GitHub PRs: none".into()),
+    }
+    // GitHub also supplies closing pull requests independently of this window.
+    if status.truncated && status.prs.as_ref().is_some_and(|prs| !prs.is_empty()) {
+        lines.push(format!("GitHub PRs: {}", timeline_note()));
+    }
+    lines
+}
+
+/// What a list of pull requests may lack when the issue's timeline is
+/// longer than one check reads.
+fn timeline_note() -> String {
+    format!(
+        "only the last {TIMELINE_EVENTS} timeline link events were read, so older mentions may be missing"
+    )
+}
+
+/// A GitHub status on one line, for change and history rows:
+/// `open; no assignee; PR o/r#12 open, closes this issue; taken: open PR o/r#12`.
+fn github_summary(github: &Value) -> String {
+    let Some(status) = github_status(github) else {
+        return if github.is_null() {
+            "-".into()
+        } else {
+            cell(github)
+        };
+    };
+    let mut parts = vec![
+        status.state.clone(),
+        if status.assignees.is_empty() {
+            "no assignee".into()
+        } else {
+            format!("assigned to {}", status.assignees.join(", "))
+        },
+    ];
+    let prs: Vec<_> = match &status.prs {
+        Some(prs) => prs.iter().map(|pr| pull_request(pr, None)).collect(),
+        None => status.linked_prs.clone(),
+    };
+    parts.push(match (prs.is_empty(), status.truncated) {
+        (true, false) => "no PR".into(),
+        (true, true) if status.prs.is_none() => "PRs not read".into(),
+        (true, true) => format!("no PR found ({})", timeline_note()),
+        (false, false) => format!("PR {}", prs.join(", PR ")),
+        (false, true) => format!("PR {} ({})", prs.join(", PR "), timeline_note()),
+    });
+    parts.extend(status.verdict(None));
+    clean(&parts.join("; "))
+}
+
+/// A watch snapshot with its GitHub status in words instead of nested JSON.
+fn snapshot_cell(snapshot: &Value) -> String {
+    let mut snapshot = snapshot.clone();
+    if let Some(github) = snapshot
+        .get_mut("github")
+        .filter(|github| !github.is_null())
+    {
+        *github = Value::String(github_summary(github));
+    }
+    cell(&snapshot)
+}
+
+/// What the GitHub check did to an issue listing or rollup.
+fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    let Some(check) = &report.meta.github_check else {
+        return Ok(());
+    };
+    let scope = match check.scope {
+        CheckScope::Listed => "listed",
+        CheckScope::Matching => "matching",
+        CheckScope::New => "new",
+    };
+    let mut parts = vec![format!(
+        "{} of {} {scope} issue(s) checked",
+        check.verified, check.issues
+    )];
+    if check.taken > 0 {
+        let reasons: Vec<_> = [
+            (check.taken_by.closing_pr, "open PR"),
+            (check.taken_by.referencing_pr, "PR mention"),
+            (check.taken_by.assignee, "assigned"),
+            (check.taken_by.closed, "closed"),
+        ]
+        .into_iter()
+        .filter(|(issues, _)| *issues > 0)
+        .map(|(issues, reason)| format!("{issues} {reason}"))
+        .collect();
+        parts.push(format!(
+            "{} taken{} ({})",
+            check.taken,
+            if check.filtered { " and left out" } else { "" },
+            reasons.join(", ")
+        ));
+    } else {
+        parts.push("none taken".into());
+    }
+    if check.missing > 0 {
+        parts.push(format!(
+            "{} not found on GitHub{}",
+            check.missing,
+            if check.filtered { " and left out" } else { "" }
+        ));
+    }
+    if check.unverified > 0 {
+        parts.push(format!(
+            "{} could not be checked{}",
+            check.unverified,
+            match check.scope {
+                CheckScope::Matching => " and left out",
+                CheckScope::New => " and wait for the next run",
+                CheckScope::Listed => "",
+            }
+        ));
+    }
+    if check.unchecked > 0 {
+        parts.push(format!(
+            "{} not checked yet (use --all or --group-by repo to check every match)",
+            check.unchecked
+        ));
+    }
+    writeln!(out, "GitHub: {}", parts.join(" · "))
+}
+
+/// The GitHub requests a `--github` run adds to the Wave ones.
+fn github_cost(plan: &Value) -> Option<String> {
+    let cost = plan["next_run"].get("github")?;
+    let batch = cost["batch_size"].as_u64().unwrap_or(100);
+    let amount = match (cost["requests"].as_u64(), cost["bound"].as_str()) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), Some("at_least")) => format!("{requests} or more requests"),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let mut notes = Vec::new();
+    match cost["issues"].as_u64() {
+        Some(issues) => notes.push(format!(
+            "{} to check, {} of them cached",
+            count(issues, "issue"),
+            cost["cached"].as_u64().unwrap_or(0)
+        )),
+        None => notes.push("the matching issues are not cached yet".into()),
+    }
+    let authenticated = cost["authenticated"].as_bool() == Some(true);
+    notes.push(if authenticated {
+        format!("{batch} issues per request")
+    } else {
+        "no GitHub token: about 2 requests per issue".into()
+    });
+    let wave = plan["next_run"]["requests"].as_u64();
+    let budget = match (
+        cost["requests"].as_u64(),
+        wave,
+        plan["max_requests"].as_u64(),
+    ) {
+        (Some(github), Some(wave), Some(budget)) if github > 0 && github + wave > budget => {
+            let warning = if authenticated {
+                "with the Wave requests that is more than the request budget"
+            } else {
+                "the estimated total including Wave requests exceeds the request budget"
+            };
+            format!(
+                "; {warning}: rerun to continue, or use --max-requests {}",
+                (github + wave).next_multiple_of(10)
+            )
+        }
+        _ => String::new(),
+    };
+    Some(format!("{amount} ({}){budget}", notes.join("; ")))
 }
 
 pub fn clean(value: &str) -> String {
@@ -761,6 +1296,15 @@ fn cell(value: &Value) -> String {
         Value::Null => "-".to_owned(),
         other => clean(&other.to_string()),
     }
+}
+
+/// The width of a name column that fits its longest cell.
+fn name_width<'a>(names: impl Iterator<Item = &'a Value>, min: usize) -> usize {
+    names
+        .map(|name| cell(name).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(min)
 }
 
 fn fit(text: &str, max: usize) -> String {
@@ -784,6 +1328,7 @@ fn heading(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::FixedOffset;
     use serde_json::json;
 
     #[test]
@@ -828,6 +1373,94 @@ mod tests {
     }
 
     #[test]
+    fn repo_table_widens_for_long_names_and_keeps_every_column_aligned() {
+        let long_repo = "organization-with-a-long-name/repository-with-a-long-name";
+        assert!(long_repo.len() > 40);
+        let report = Report::new(
+            View::Repos,
+            json!([
+                {
+                    "issueCount": 301,
+                    "pointsRemaining": 24400,
+                    "pointsMultiplier": 2,
+                    "repo": { "gitHubRepoFullName": long_repo, "languages": { "Rust": 1 } },
+                    "dwave_available": { "issues": 18, "weighted_points": 3600 },
+                },
+                {
+                    "issueCount": 7,
+                    "pointsRemaining": 950,
+                    "repo": { "gitHubRepoFullName": "owner/repo", "languages": { "Go": 1 } },
+                    "dwave_available": null,
+                },
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        let end_of =
+            |line: &str, text: &str| line.find(text).map(|start| start + text.chars().count());
+
+        // The name is never cut, so it can be pasted into `issues --repo`.
+        assert!(lines[1].starts_with(&format!("{long_repo} ")), "{output}");
+        for (line, cells, language) in [
+            (lines[1], ["301", "18", "3600", "24400", "2x"], "Rust"),
+            (lines[2], ["7", "-", "-", "950", "-"], "Go"),
+        ] {
+            assert_eq!(
+                line.split_whitespace().skip(1).take(5).collect::<Vec<_>>(),
+                cells
+            );
+            // Numbers end under their right-aligned headers.
+            let headers = [
+                " ALL OPEN ",
+                " AVAILABLE ",
+                " WEIGHTED PTS ",
+                " POINTS LEFT ",
+                " MULT ",
+            ];
+            let mut from = long_repo.len();
+            for (header, value) in headers.into_iter().zip(cells) {
+                let value = format!(" {value} ");
+                let end = from + end_of(&line[from..], &value).unwrap();
+                assert_eq!(Some(end), end_of(lines[0], header), "{header}\n{output}");
+                from = end - 1;
+            }
+            assert_eq!(line.find(language), lines[0].find("LANGUAGES"), "{output}");
+        }
+    }
+
+    #[test]
+    fn preset_table_widens_for_long_preset_names() {
+        let long_name = "a-preset-name-longer-than-eighteen";
+        let report = Report::new(
+            View::Presets,
+            json!([
+                { "name": long_name, "estimated_cost": "scoped", "filter": { "state": "open" } },
+                { "name": "repo", "estimated_cost": "repository-dependent", "filter": {} },
+            ]),
+            None,
+        );
+        let mut out = Vec::new();
+        human(&mut out, &report, false).unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert!(lines[1].starts_with(&format!("{long_name} ")), "{output}");
+        assert_eq!(lines[1].find("scoped"), lines[0].find("COST"), "{output}");
+        assert_eq!(
+            lines[2].find("repository-dependent"),
+            lines[0].find("COST"),
+            "{output}"
+        );
+        assert_eq!(
+            lines[1].find("state=open"),
+            lines[0].find("FILTER"),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn issue_table_keeps_wave_ids_copyable_without_a_github_reference() {
         let id = "7c4bb135-e268-4f05-8c7b-a295195ae2db";
         let report = Report::new(
@@ -859,6 +1492,455 @@ mod tests {
             );
             assert_eq!(line.find(title), lines[0].find("TITLE"));
         }
+    }
+
+    fn rendered(report: &Report) -> String {
+        let mut out = Vec::new();
+        human(&mut out, report, false).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn pull(number: u64, state: &str, draft: bool, closes: Option<bool>) -> GhPr {
+        let url = format!("https://github.com/org/project/pull/{number}");
+        GhPr::new(url, state, draft, closes)
+    }
+
+    fn github(state: &str, assignees: &[&str], prs: Vec<GhPr>) -> Value {
+        let assignees = assignees.iter().map(|login| (*login).to_owned());
+        serde_json::to_value(GhIssueStatus::new("org/project", state, assignees, prs)).unwrap()
+    }
+
+    fn github_part(output: &str) -> Vec<&str> {
+        output
+            .lines()
+            .filter(|line| line.starts_with("GitHub") && !line.starts_with("GitHub issue:"))
+            .collect()
+    }
+
+    #[test]
+    fn issue_show_prints_the_github_status_as_lines_with_a_verdict() {
+        let issue = |github: Value| {
+            Report::new(
+                View::Issue,
+                json!({
+                    "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db", "title": "Fix it",
+                    "repo": { "gitHubRepoFullName": "Org/Project" }, "gitHubIssueNumber": 7,
+                    "github": github, "github_as_of": "2026-12-10T08:00:00Z",
+                }),
+                None,
+            )
+        };
+        let mut elsewhere = pull(3, "merged", false, Some(false));
+        elsewhere.url = "https://github.com/else/where/pull/3".into();
+        let taken = rendered(&issue(github(
+            "open",
+            &[],
+            vec![
+                pull(12, "open", true, Some(true)),
+                pull(9, "closed", false, Some(true)),
+                pull(14, "open", false, Some(false)),
+                elsewhere,
+            ],
+        )));
+        assert_eq!(
+            github_part(&taken),
+            [
+                "GitHub: taken: open draft PR #12",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PR: else/where#3 merged  https://github.com/else/where/pull/3",
+                "GitHub PR: #12 open draft, closes this issue  https://github.com/org/project/pull/12",
+                "GitHub PR: #14 open, mentions this issue  https://github.com/org/project/pull/14",
+                "GitHub PR: #9 closed, closes this issue  https://github.com/org/project/pull/9",
+                "GitHub as of: 2026-12-10T08:00:00Z",
+            ]
+        );
+        assert!(
+            !taken.contains('{') && !taken.contains("linked_prs"),
+            "{taken}"
+        );
+
+        // Names come from GitHub: control characters never reach the terminal.
+        let assigned = rendered(&issue(github("open", &["al\u{1b}[31m", "bo"], vec![])));
+        assert_eq!(
+            github_part(&assigned),
+            [
+                "GitHub: taken: assigned to al [31m, bo",
+                "GitHub state: open",
+                "GitHub assignees: al [31m, bo",
+                "GitHub PRs: none",
+                "GitHub as of: 2026-12-10T08:00:00Z",
+            ]
+        );
+        let free = rendered(&issue(github(
+            "open",
+            &[],
+            vec![pull(9, "merged", false, Some(true))],
+        )));
+        assert_eq!(github_part(&free)[0], "GitHub: available on GitHub");
+        let closed = rendered(&issue(github("closed", &[], vec![])));
+        assert_eq!(github_part(&closed)[0], "GitHub: taken: closed on GitHub");
+        // GitHub did not say whether the open pull request closes the issue.
+        let mut outside = pull(7, "open", false, None);
+        outside.url = "https://github.com/else/where/pull/7".into();
+        let unknown = rendered(&issue(github("open", &[], vec![outside])));
+        assert_eq!(
+            github_part(&unknown)[..4],
+            [
+                "GitHub: unknown: open PR else/where#7 may close this issue",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PR: else/where#7 open  https://github.com/else/where/pull/7",
+            ]
+        );
+        assert!(!unknown.contains("available"), "{unknown}");
+
+        // Only the latest link events of a busy issue are read, so the list
+        // of pull requests says that it may not be all of them.
+        let busy = |assignees: &[&str], prs: Vec<GhPr>| {
+            let mut github = github("open", assignees, prs);
+            github["truncated"] = json!(true);
+            github["available"] = Value::Null;
+            rendered(&issue(github))
+        };
+        let none = busy(&[], vec![]);
+        assert_eq!(
+            github_part(&none)[..4],
+            [
+                "GitHub: unknown: more linked activity than one check reads",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub PRs: none found (only the last 100 timeline link events were read, so older mentions may be missing)",
+            ]
+        );
+        let some = busy(&[], vec![pull(9, "merged", false, Some(true))]);
+        assert_eq!(
+            github_part(&some)[3..5],
+            [
+                "GitHub PR: #9 merged, closes this issue  https://github.com/org/project/pull/9",
+                // The pull request closes the issue, which GitHub reports
+                // apart from the timeline: the note is about what was read,
+                // not about where each line came from.
+                "GitHub PRs: only the last 100 timeline link events were read, so older mentions may be missing",
+            ]
+        );
+        for line in github_part(&free).iter().chain(&github_part(&closed)) {
+            assert!(!line.contains("link events"), "{line}");
+        }
+        // A closed or assigned issue whose pull requests could not be read.
+        let mut unread = github("closed", &[], vec![]);
+        unread["truncated"] = json!(true);
+        unread["prs"] = Value::Null;
+        assert_eq!(
+            github_part(&rendered(&issue(unread.clone())))[..4],
+            [
+                "GitHub: taken: closed on GitHub",
+                "GitHub state: closed",
+                "GitHub assignees: none",
+                "GitHub PRs: not read",
+            ]
+        );
+        assert_eq!(
+            github_summary(&unread),
+            "closed; no assignee; PRs not read; taken: closed on GitHub"
+        );
+
+        let mut failed = issue(Value::Null);
+        failed.data["github_as_of"] = Value::Null;
+        assert_eq!(
+            github_part(&rendered(&failed)),
+            ["GitHub: unavailable (see warnings)", "GitHub as of: -"]
+        );
+        failed.data["github_missing"] = json!(true);
+        assert_eq!(
+            github_part(&rendered(&failed)),
+            ["GitHub: not found (see warnings)", "GitHub as of: -"]
+        );
+        // A record from before 0.3.2 has no verdict to print.
+        let old = rendered(&issue(json!({
+            "state": "open", "assignees": ["al"],
+            "linked_prs": ["https://github.com/org/project/pull/9"],
+        })));
+        assert_eq!(
+            github_part(&old)[..3],
+            [
+                "GitHub state: open",
+                "GitHub assignees: al",
+                "GitHub PR: https://github.com/org/project/pull/9",
+            ]
+        );
+        // Without --github nothing is printed about it.
+        let mut plain = issue(Value::Null);
+        plain.data.as_object_mut().unwrap().remove("github");
+        assert!(github_part(&rendered(&plain)).is_empty());
+    }
+
+    #[test]
+    fn issue_table_shows_the_github_verdict_and_the_check_summary() {
+        let row = |github: Option<Value>| {
+            let mut row = json!({
+                "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db", "title": "Row",
+                "repo": { "gitHubRepoFullName": "org/project" }, "gitHubIssueNumber": 7,
+            });
+            if let Some(github) = github {
+                row["github"] = github;
+            }
+            row
+        };
+        let label = |github: Option<Value>| github_label(&row(github));
+        assert_eq!(label(None), "");
+        assert_eq!(label(Some(Value::Null)), " [GitHub unavailable]");
+        // GitHub's answer that there is no such issue is not a failure.
+        let mut gone = row(Some(Value::Null));
+        gone["github_missing"] = json!(true);
+        assert_eq!(github_label(&gone), " [GitHub: not found]");
+        assert_eq!(
+            label(Some(github("open", &[], vec![]))),
+            " [GitHub: available]"
+        );
+        assert_eq!(
+            label(Some(github(
+                "open",
+                &[],
+                vec![pull(12, "open", false, Some(true))]
+            ))),
+            " [GitHub: taken: open PR #12]"
+        );
+        assert_eq!(
+            label(Some(github(
+                "open",
+                &[],
+                vec![pull(12, "open", false, None)]
+            ))),
+            " [GitHub: taken: open PR #12 mentions this issue]"
+        );
+        assert_eq!(
+            label(Some(github("open", &["al"], vec![]))),
+            " [GitHub: taken: assigned to al]"
+        );
+        assert_eq!(
+            label(Some(github("closed", &[], vec![]))),
+            " [GitHub: taken: closed]"
+        );
+        // An open pull request elsewhere that may or may not close the
+        // issue, as a check without a token sees it: no verdict to show.
+        let mut outside = pull(7, "open", false, None);
+        outside.url = "https://github.com/else/where/pull/7".into();
+        let unsettled = github("open", &[], vec![outside]);
+        assert_eq!(unsettled["available"], Value::Null);
+        assert_eq!(
+            label(Some(unsettled.clone())),
+            " [GitHub: unknown: open PR else/where#7 may close this issue]"
+        );
+        // A check that did not complete keeps its facts without a verdict.
+        let mut incomplete = github("open", &["al"], vec![]);
+        incomplete["available"] = Value::Null;
+        incomplete["taken_by"] = Value::Null;
+        assert_eq!(label(Some(incomplete)), " [GitHub: unknown (see warnings)]");
+        assert_eq!(
+            label(Some(
+                json!({"state": "open", "assignees": [], "linked_prs": ["u"]})
+            )),
+            " [GitHub: open, 0 assignee(s), 1 PR(s)]"
+        );
+
+        let mut report = Report::new(
+            View::Issues,
+            json!([row(Some(github("open", &[], vec![])))]),
+            None,
+        );
+        report.page = Some(Page::new(1, 20, 1));
+        report.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::Matching,
+            issues: 10,
+            verified: 7,
+            taken: 6,
+            taken_by: TakenCounts {
+                closed: 1,
+                assignee: 2,
+                closing_pr: 2,
+                referencing_pr: 1,
+            },
+            removed: 6,
+            missing: 1,
+            unverified: 1,
+            unchecked: 1,
+        });
+        let output = rendered(&report);
+        let lines: Vec<_> = output.lines().collect();
+        assert!(lines[1].ends_with(" Row [GitHub: available]"), "{output}");
+        assert_eq!(lines[2], "Page 1 of 1 · 1 of 1 issue(s)");
+        assert_eq!(
+            lines[3],
+            "GitHub: 7 of 10 matching issue(s) checked · 6 taken and left out (2 open PR, 1 PR mention, 2 assigned, 1 closed) · 1 not found on GitHub and left out · 1 could not be checked and left out · 1 not checked yet (use --all or --group-by repo to check every match)"
+        );
+
+        // Annotating keeps every row, and a rollup carries the same summary.
+        let mut rollup = Report::new(
+            View::RepoRollup { issues: 3 },
+            json!([{ "repo": "org/project", "issues": 3, "points": 300, "weighted_points": 300 }]),
+            None,
+        );
+        rollup.page = Some(Page::new(1, 1, 1));
+        rollup.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::Matching,
+            issues: 3,
+            verified: 3,
+            ..GitHubCheck::default()
+        });
+        assert!(rendered(&rollup)
+            .ends_with("\nGitHub: 3 of 3 matching issue(s) checked · none taken\n"));
+        let annotated = GitHubCheck {
+            issues: 2,
+            verified: 1,
+            taken: 1,
+            taken_by: TakenCounts {
+                closed: 1,
+                ..TakenCounts::default()
+            },
+            unverified: 1,
+            ..GitHubCheck::default()
+        };
+        report.meta.github_check = Some(annotated.clone());
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 1 of 2 listed issue(s) checked · 1 taken (1 closed) · 1 could not be checked\n"
+        ));
+        // New issues GitHub could not check are held back for the next run.
+        report.meta.github_check = Some(GitHubCheck {
+            filtered: true,
+            scope: CheckScope::New,
+            removed: 1,
+            ..annotated
+        });
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 1 of 2 new issue(s) checked · 1 taken and left out (1 closed) · 1 could not be checked and wait for the next run\n"
+        ));
+    }
+
+    #[test]
+    fn watch_changes_and_history_describe_github_in_words() {
+        let id = "7c4bb135-e268-4f05-8c7b-a295195ae2db";
+        let before = github("open", &[], vec![]);
+        let after = github("open", &["al"], vec![pull(12, "open", false, Some(true))]);
+        let change = json!({
+            "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+            "type": "github_changed", "from": before, "to": after,
+        });
+        let words = "open; no assignee; no PR; available on GitHub → open; assigned to al; PR org/project#12 open, closes this issue; taken: assigned to al";
+        let changes = rendered(&Report::new(View::Changes, json!([change]), None));
+        assert_eq!(
+            changes,
+            format!("2026-12-10T08:00:00Z  {id}  github changed  {words}\n")
+        );
+        // Other changes keep their plain cells.
+        let applications = json!({
+            "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+            "type": "applications_changed", "from": 0, "to": 2,
+        });
+        assert!(
+            rendered(&Report::new(View::Changes, json!([applications]), None))
+                .ends_with("applications changed  0 → 2\n")
+        );
+
+        let history = rendered(&Report::new(
+            View::History,
+            json!([{
+                "issue_id": id, "taken_at": "2026-12-10T08:00:00Z",
+                "snapshot": { "present": true, "state": "open", "github": after, "github_as_of": "2026-12-10T08:00:00Z" },
+                "changes": [change],
+            }]),
+            None,
+        ));
+        let lines: Vec<_> = history.lines().collect();
+        assert_eq!(lines.len(), 2, "{history}");
+        assert!(
+            lines[0].contains(r#""github":"open; assigned to al; PR org/project#12 open, closes this issue; taken: assigned to al""#),
+            "{history}"
+        );
+        assert!(lines[0].contains(r#""present":true"#), "{history}");
+        assert!(lines[1].ends_with(words), "{history}");
+        for raw in ["linked_prs", "taken_by", "\"prs\""] {
+            assert!(
+                !history.contains(raw) && !changes.contains(raw),
+                "{raw}: {history}"
+            );
+        }
+        // Snapshots without a GitHub check, and old records, still print.
+        assert_eq!(
+            snapshot_cell(&json!({"present": true, "github": null})),
+            r#"{"github":null,"present":true}"#
+        );
+        assert_eq!(
+            github_summary(&json!({"state": "open", "assignees": [], "linked_prs": ["u"]})),
+            "open; no assignee; PR u"
+        );
+        assert_eq!(github_summary(&Value::Null), "-");
+        // A busy issue's summary says that its list may not be complete.
+        let busy = |prs: Vec<GhPr>| {
+            let mut github = github("open", &["al"], prs);
+            github["truncated"] = json!(true);
+            github_summary(&github)
+        };
+        assert_eq!(
+            busy(vec![]),
+            concat!(
+                "open; assigned to al; no PR found (only the last 100 timeline link events ",
+                "were read, so older mentions may be missing); taken: assigned to al"
+            )
+        );
+        assert_eq!(
+            busy(vec![pull(9, "merged", false, Some(false))]),
+            concat!(
+                "open; assigned to al; PR org/project#9 merged (only the last 100 timeline link ",
+                "events were read, so older mentions may be missing); taken: assigned to al"
+            )
+        );
+    }
+
+    #[test]
+    fn plan_states_the_github_requests_next_to_the_wave_ones() {
+        let plan = |github: Value, wave: u64| {
+            json!({
+                "max_requests": 50,
+                "next_run": { "requests": wave, "bound": "exact", "github": github },
+            })
+        };
+        let cost =
+            |requests: Value, bound: &str, issues: Value, cached: u64, authenticated: bool| {
+                json!({
+                    "requests": requests, "bound": bound, "issues": issues, "cached": cached,
+                    "authenticated": authenticated, "batch_size": 100,
+                })
+            };
+        assert_eq!(github_cost(&json!({ "next_run": { "requests": 1 } })), None);
+        assert_eq!(
+            github_cost(&plan(cost(json!(1), "at_most", json!(39), 0, true), 1)).as_deref(),
+            Some(
+                "at most 1 request (39 issues to check, 0 of them cached; 100 issues per request)"
+            )
+        );
+        assert_eq!(
+            github_cost(&plan(cost(json!(0), "exact", json!(39), 39, true), 0)).as_deref(),
+            Some("0 requests (39 issues to check, 39 of them cached; 100 issues per request)")
+        );
+        assert_eq!(
+            github_cost(&plan(cost(json!(78), "about", json!(39), 0, false), 1)).as_deref(),
+            Some("~78 requests (39 issues to check, 0 of them cached; no GitHub token: about 2 requests per issue); the estimated total including Wave requests exceeds the request budget: rerun to continue, or use --max-requests 80")
+        );
+        assert_eq!(
+            github_cost(&plan(cost(Value::Null, "unknown", Value::Null, 0, true), 3)).as_deref(),
+            Some("unknown (the matching issues are not cached yet; 100 issues per request)")
+        );
+        let report = Report::new(
+            View::Plan,
+            plan(cost(json!(24), "about", json!(2400), 12, true), 2),
+            None,
+        );
+        assert!(rendered(&report).contains(
+            "\nGitHub check: ~24 requests (2400 issues to check, 12 of them cached; 100 issues per request)\n"
+        ));
     }
 
     #[test]
@@ -895,21 +1977,144 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_hint_compares_pages_with_the_budget_left_after_the_probe() {
-        let plan = |pages: u64, page_budget: Option<u64>| {
-            let mut plan = json!({ "estimated_requests": pages, "max_requests": 50 });
-            if let Some(budget) = page_budget {
-                plan["page_budget"] = json!(budget);
-            }
-            plan
-        };
-        let exceeds = "; exceeds the request budget, raise --max-requests";
-        // A stale program costs one request before the probe: 48 pages remain.
-        assert!(next_run("full", &plan(49, Some(48))).ends_with(exceeds));
-        assert!(!next_run("full", &plan(48, Some(48))).ends_with(exceeds));
-        // Without the engine's figure, only the probe is set aside.
-        assert!(!next_run("full", &plan(49, None)).ends_with(exceeds));
-        assert!(next_run("full", &plan(50, None)).ends_with(exceeds));
+    fn plan_keeps_the_full_sync_size_apart_from_the_next_run_cost() {
+        // A fresh cache: the scope is 25 pages, the next run costs nothing.
+        let fresh = json!({
+            "mode": "scoped_sync", "estimated_requests": 25, "estimated_issues": 2412,
+            "estimate_basis": "scope", "fresh": true, "max_requests": 50,
+            "next_run": { "requests": 0, "bound": "exact", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 0 },
+        });
+        assert_eq!(
+            plan_size(&fresh),
+            "Full sync size: 25 pages (2412 issues in scope; from this scope's last probe)"
+        );
+        assert_eq!(next_run("none", &fresh), "0 requests (cache is fresh)");
+        assert_eq!(measured(&fresh), None);
+
+        let mut stale_program = fresh.clone();
+        stale_program["next_run"] = json!({ "requests": 1, "bound": "exact", "program": 1, "repo_lookup": 0, "probe": 0, "pages": 0 });
+        assert_eq!(
+            next_run("none", &stale_program),
+            "1 request (1 program record; cache is fresh)"
+        );
+        let mut offline = fresh.clone();
+        offline["fresh"] = json!(false);
+        assert_eq!(
+            next_run("none", &offline),
+            "0 requests (offline: only the cache is read)"
+        );
+    }
+
+    #[test]
+    fn plan_says_what_an_explain_measured_and_what_the_run_then_needs() {
+        let measured_plan = json!({
+            "mode": "scoped_sync", "estimated_requests": 81, "estimated_issues": 8063,
+            "estimate_basis": "probe", "fresh": false, "max_requests": 50,
+            "measured": { "requests": 2, "program": true, "repo_lookup": 0, "probe": true },
+            "next_run": { "requests": 81, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 81 },
+            "suggested_max_requests": 90,
+        });
+        assert_eq!(
+            plan_size(&measured_plan),
+            "Full sync size: 81 pages (8063 issues in scope)"
+        );
+        assert_eq!(
+            measured(&measured_plan).as_deref(),
+            Some(
+                "Measured with: 2 requests (stored for the next run: program record + size probe)"
+            )
+        );
+        assert_eq!(
+            next_run("full", &measured_plan),
+            "~81 requests (81 pages; full sync); exceeds the request budget, rerun with --max-requests 90"
+        );
+
+        // One probe request, and a sync that fits the budget.
+        let small = json!({
+            "mode": "scoped_sync", "estimated_requests": 1, "estimated_issues": 7,
+            "estimate_basis": "listing",
+            "measured": { "requests": 1, "program": false, "repo_lookup": 0, "probe": true },
+            "next_run": { "requests": 3, "bound": "about", "program": 1, "repo_lookup": 0, "probe": 1, "pages": 1 },
+        });
+        assert_eq!(
+            plan_size(&small),
+            "Full sync size: 1 page (7 issues in scope; from the cached listing total)"
+        );
+        assert_eq!(
+            measured(&small).as_deref(),
+            Some("Measured with: 1 request (stored for the next run: size probe)")
+        );
+        // A probe that failed was still spent, but there is nothing to reuse.
+        let failed = json!({
+            "measured": { "requests": 1, "program": false, "repo_lookup": 0, "probe": false },
+        });
+        assert_eq!(
+            measured(&failed).as_deref(),
+            Some("Measured with: 1 request (nothing stored, see the warnings)")
+        );
+        assert_eq!(
+            next_run("full", &small),
+            "~3 requests (1 program record + 1 probe + 1 page; full sync)"
+        );
+    }
+
+    #[test]
+    fn plan_labels_bounds_and_unknown_sizes_honestly() {
+        let bounded = json!({
+            "mode": "scoped_sync", "estimated_requests": 81, "estimated_issues": 8063,
+            "estimate_basis": "upper_bound",
+            "next_run": { "requests": 82, "bound": "at_most", "program": 0, "repo_lookup": 0, "probe": 1, "pages": 81 },
+            "suggested_max_requests": 90,
+        });
+        assert_eq!(
+            plan_size(&bounded),
+            "Full sync size: at most 81 pages (8063 issues in scope; bound from a broader scope's cached total)"
+        );
+        assert_eq!(
+            next_run("full", &bounded),
+            "at most 82 requests (1 probe + 81 pages; full sync); may exceed the request budget, --max-requests 90 is enough"
+        );
+
+        let unknown = json!({
+            "mode": "scoped_sync", "estimated_requests": null,
+            "next_run": { "requests": null, "bound": "unknown", "program": 1, "repo_lookup": 0, "probe": 1, "pages": null },
+        });
+        assert_eq!(
+            plan_size(&unknown),
+            "Full sync size: unknown (not measured; --explain without --offline measures it with 1 probe request)"
+        );
+        assert_eq!(
+            next_run("full", &unknown),
+            "unknown (1 program record + 1 probe + an unmeasured number of pages; full sync)"
+        );
+
+        let incremental = json!({
+            "mode": "scoped_sync", "estimated_requests": 25,
+            "next_run": { "requests": 1, "bound": "at_least", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 1 },
+        });
+        assert_eq!(
+            next_run("incremental", &incremental),
+            "1 or more requests (1 or more pages; incremental sync of recently updated issues)"
+        );
+        let resume = json!({
+            "mode": "scoped_sync", "estimated_requests": 81,
+            "next_run": { "requests": 60, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 60 },
+            "suggested_max_requests": 70,
+        });
+        assert_eq!(
+            next_run("resume", &resume),
+            "~60 requests (60 pages; continues the unfinished sync from its cursor); more than the request budget: rerun to continue, or use --max-requests 70"
+        );
+
+        let passthrough = json!({
+            "mode": "passthrough", "estimated_requests": 1,
+            "next_run": { "requests": 1, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 1 },
+        });
+        assert_eq!(plan_size(&passthrough), "Uncached fetch size: 1 page");
+        assert_eq!(
+            next_run("pages", &passthrough),
+            "~1 request (1 page; fetches result pages)"
+        );
     }
 
     #[test]
@@ -935,6 +2140,100 @@ mod tests {
         assert_eq!(tags(&json!(["plain"])), "plain");
         assert_eq!(tags(&json!([])), "-");
         assert_eq!(tags(&Value::Null), "-");
+    }
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn wave_dates_show_the_local_calendar_day_with_its_offset() {
+        let pacific = FixedOffset::west_opt(8 * 3600).unwrap();
+        let kiribati = FixedOffset::east_opt(14 * 3600).unwrap();
+        // Dec 16 in UTC is still Dec 15 west of Greenwich...
+        let time = utc("2026-12-16T02:00:35.145Z");
+        assert_eq!(local_time(time, &pacific), "2026-12-15 Tue 18:00 -08:00");
+        assert_eq!(local_time(time, &Utc), "2026-12-16 Wed 02:00 +00:00");
+        // ...and Dec 15 in UTC is already Dec 16 far east of it.
+        let time = utc("2026-12-15T12:00:00Z");
+        assert_eq!(local_time(time, &kiribati), "2026-12-16 Wed 02:00 +14:00");
+        let half_hour = FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
+        assert_eq!(local_time(time, &half_hour), "2026-12-15 Tue 17:30 +05:30");
+    }
+
+    #[test]
+    fn wave_countdown_places_now_on_the_timeline() {
+        let start = Some(utc("2026-12-16T14:00:00Z"));
+        let end = Some(utc("2026-12-30T14:00:00Z"));
+        let when = |now: &str| wave_when(start, end, utc(now));
+        assert_eq!(when("2026-12-10T16:00:00Z"), "starts in 5d 22h");
+        assert_eq!(when("2026-12-16T13:00:00Z"), "starts in 1h 0m");
+        assert_eq!(when("2026-12-16T13:59:00Z"), "starts in 1m");
+        assert_eq!(when("2026-12-16T13:59:30Z"), "starts in <1m");
+        assert_eq!(when("2026-12-16T14:00:00Z"), "ends in 14d 0h");
+        assert_eq!(when("2026-12-27T09:53:00Z"), "ends in 3d 4h");
+        assert_eq!(when("2026-12-30T13:17:00Z"), "ends in 43m");
+        assert_eq!(when("2026-12-30T14:00:00Z"), "ended <1m ago");
+        assert_eq!(when("2027-01-11T15:30:00Z"), "ended 12d 1h ago");
+        let now = utc("2026-12-20T00:00:00Z");
+        assert_eq!(wave_when(start, None, now), "started 3d 10h ago");
+        assert_eq!(wave_when(None, end, now), "ends in 10d 14h");
+        assert_eq!(wave_when(None, None, now), "-");
+    }
+
+    #[test]
+    fn wave_table_shows_local_times_countdowns_and_raw_unparseable_dates() {
+        let rows = [
+            json!({ "waveNumber": 11, "status": "closed", "budgetUSD": "50000.00",
+                    "startDate": "2026-11-18T14:00:35.145Z", "endDate": "2026-12-02T14:00:00.000Z" }),
+            json!({ "waveNumber": 12, "status": "upcoming", "budgetUSD": "75000.00",
+                    "startDate": "2026-12-16T02:00:00.000Z", "endDate": "2026-12-30T02:00:00.000Z" }),
+            json!({ "waveNumber": 13, "status": null, "budgetUSD": null,
+                    "startDate": "soon", "endDate": null }),
+        ];
+        let pacific = FixedOffset::west_opt(8 * 3600).unwrap();
+        let mut out = Vec::new();
+        waves(
+            &mut out,
+            false,
+            &rows,
+            utc("2026-12-10T16:00:00Z"),
+            &pacific,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert!(
+            lines[0].starts_with("WAVE    STATUS               BUDGET  START "),
+            "{text}"
+        );
+        assert!(lines[0].ends_with(" WHEN"), "{text}");
+        assert_eq!(lines[1].split_whitespace().nth(2), Some("$50,000"));
+        assert!(
+            lines[1].contains(
+                "2026-11-18 Wed 06:00 -08:00  2026-12-02 Wed 06:00 -08:00  ended 8d 2h ago"
+            ),
+            "{text}"
+        );
+        assert!(
+            lines[2].contains(
+                "2026-12-15 Tue 18:00 -08:00  2026-12-29 Tue 18:00 -08:00  starts in 5d 10h"
+            ),
+            "{text}"
+        );
+        assert!(lines[3].contains("soon"), "{text}");
+        assert!(lines[3].ends_with(" -"), "{text}");
+        assert_eq!(
+            lines[4],
+            "Times are local (UTC-08:00 now); --json and --ndjson keep Wave's UTC timestamps"
+        );
+
+        let mut out = Vec::new();
+        waves(&mut out, false, &[], utc("2026-12-10T16:00:00Z"), &Utc).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .ends_with("No matching waves\n"));
     }
 
     #[test]

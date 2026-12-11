@@ -78,10 +78,89 @@ pub enum NextSync {
     Pages,
     /// An unfinished scope sync continues from its cursor.
     Resume,
-    /// A probe and every page of the scope.
+    /// Every page of the scope, after a probe unless a recent one is stored.
     Full,
     /// Recently updated pages only.
     Incremental,
+}
+
+/// Where the size of a scope's full sync is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateBasis {
+    /// This scope's size probe, stored within the listing TTL and not yet
+    /// used: the next full sync will not send another.
+    Probe,
+    /// The probe of this scope's last full sync, or one that has expired.
+    Scope,
+    /// The total a page listing of the same remote query recorded.
+    Listing,
+    /// The total of a broader cached scope: the real size is at most this.
+    UpperBound,
+}
+
+/// How firm a request forecast is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound {
+    Exact,
+    About,
+    AtMost,
+    AtLeast,
+    Unknown,
+}
+
+/// The requests the next run of the explained command is expected to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NextRun {
+    /// Every Wave request of the run; `None` when the size is unknown.
+    pub requests: Option<u64>,
+    /// How `requests` relates to the real count.
+    pub bound: Bound,
+    /// Fetching a missing or stale program record.
+    pub program: u64,
+    /// Resolving a single `--repo` to its Wave UUID; rarely more than one.
+    pub repo_lookup: u64,
+    /// The `limit=1` size probe before a full sync, unless a recent one is stored.
+    pub probe: u64,
+    /// Listing pages; `None` when the size is unknown.
+    pub pages: Option<u64>,
+    /// With `--github`: the GitHub requests of the run, which `requests`
+    /// leaves out. They draw on the same request budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubCost>,
+}
+
+/// The GitHub requests a `--github` run is expected to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GitHubCost {
+    /// `None` when the issues to check are not known yet.
+    pub requests: Option<u64>,
+    /// How `requests` relates to the real count. Statuses cached meanwhile
+    /// and a page that fills early make the run cheaper.
+    pub bound: Bound,
+    /// Issues the check covers; `None` when the scope is not cached.
+    pub issues: Option<u64>,
+    /// Those whose GitHub status is cached within the GitHub TTL.
+    pub cached: u64,
+    /// A token is available, so one request checks `batch_size` issues.
+    /// Without one, the estimate assumes two REST requests per issue.
+    pub authenticated: bool,
+    pub batch_size: u64,
+}
+
+/// What an explain itself fetched to measure a scope of unknown size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Measured {
+    /// Requests spent, as counted in the run's request metrics, including
+    /// any that failed.
+    pub requests: u64,
+    /// The uncached program record was fetched and stored.
+    pub program: bool,
+    /// Repository-search requests sent to resolve `--repo` to its UUID.
+    pub repo_lookup: u64,
+    /// The `limit=1` size probe was answered and stored.
+    pub probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +169,9 @@ pub struct Plan {
     pub remote: RemoteQuery,
     /// Filters the remote query cannot express; applied to cached rows.
     pub local: LocalFilter,
+    /// The page requests of a full sync of this scope, or of an uncached
+    /// passthrough listing. It is a size, not the cost of the next run: see
+    /// `next_run`.
     pub estimated_requests: Option<u64>,
     /// The listing returns every match instead of one page.
     pub all: bool,
@@ -106,9 +188,25 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_sync: Option<NextSync>,
     /// Explain only, for a full sync: the requests left for listing pages
-    /// after any program refresh, `--repo` lookup, and the probe.
+    /// after any program refresh, `--repo` lookup, and a probe still to send.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_budget: Option<u64>,
+    /// Explain only: where a scoped sync's `estimated_requests` comes from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_basis: Option<EstimateBasis>,
+    /// Explain only: the issue total behind a scoped sync's estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_issues: Option<u64>,
+    /// Explain only: what this explain fetched to measure the scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Measured>,
+    /// Explain only: the requests the next run would make.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<NextRun>,
+    /// Explain only: a `--max-requests` that lets the next run finish its
+    /// sync, when the current budget does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_max_requests: Option<u64>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -181,6 +279,11 @@ impl Filter {
             fresh: None,
             next_sync: None,
             page_budget: None,
+            estimate_basis: None,
+            estimated_issues: None,
+            measured: None,
+            next_run: None,
+            suggested_max_requests: None,
         }
     }
 
@@ -267,13 +370,63 @@ impl Filter {
 }
 
 impl Sort {
+    /// Orders issues by the sort key, descending, with a deterministic
+    /// tie-break chain: the other timestamp (newest first), then repository
+    /// name (case-insensitive), issue number, and Wave ID, ascending. Missing
+    /// or unparsable values sort after present ones at every step.
     pub(crate) fn compare(self, left: &Value, right: &Value) -> Ordering {
-        let result = match self {
-            Self::Updated => issue_time(right, "updatedAt").cmp(&issue_time(left, "updatedAt")),
-            Self::Created => issue_time(right, "createdAt").cmp(&issue_time(left, "createdAt")),
-            Self::Points => right["points"].as_u64().cmp(&left["points"].as_u64()),
+        let updated = || newest_first(left, right, "updatedAt");
+        let created = || newest_first(left, right, "createdAt");
+        let primary = match self {
+            Self::Updated => updated().then_with(created),
+            Self::Created => created().then_with(updated),
+            Self::Points => present_first(points(left), points(right), |left, right| {
+                right.total_cmp(&left)
+            })
+            .then_with(updated)
+            .then_with(created),
         };
-        result.then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+        primary
+            .then_with(|| {
+                present_first(
+                    repo_name(left).map(str::to_lowercase),
+                    repo_name(right).map(str::to_lowercase),
+                    |left, right| left.cmp(&right),
+                )
+            })
+            .then_with(|| {
+                present_first(
+                    github_issue_number(left),
+                    github_issue_number(right),
+                    |left, right| left.cmp(&right),
+                )
+            })
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    }
+}
+
+/// Points as a number, including fractional values; null or missing is None.
+fn points(issue: &Value) -> Option<f64> {
+    issue["points"].as_f64().filter(|points| points.is_finite())
+}
+
+/// Newer timestamps first; a missing or unparsable timestamp sorts last.
+fn newest_first(left: &Value, right: &Value, field: &str) -> Ordering {
+    // `None < Some`, so comparing right to left puts None last.
+    issue_time(right, field).cmp(&issue_time(left, field))
+}
+
+/// Compares present values with `compare` and puts missing values last.
+fn present_first<T>(
+    left: Option<T>,
+    right: Option<T>,
+    compare: impl FnOnce(T, T) -> Ordering,
+) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => compare(left, right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }
 
@@ -333,5 +486,146 @@ pub(crate) fn is_present(value: &Value) -> bool {
         Value::Array(values) => !values.is_empty(),
         Value::Object(fields) => !fields.is_empty(),
         Value::Number(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn issue(id: &str, points: Value, updated: &str, created: &str) -> Value {
+        json!({
+            "id": id,
+            "points": points,
+            "updatedAt": updated,
+            "createdAt": created,
+            "repo": { "gitHubRepoFullName": "org/repo" },
+            "gitHubIssueNumber": 1,
+        })
+    }
+
+    fn order(sort: Sort, mut issues: Vec<Value>) -> Vec<String> {
+        issues.sort_by(|left, right| sort.compare(left, right));
+        issues
+            .iter()
+            .map(|issue| issue["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    const OLD: &str = "2026-01-01T00:00:00Z";
+    const MID: &str = "2026-02-01T00:00:00Z";
+    const NEW: &str = "2026-03-01T00:00:00Z";
+
+    #[test]
+    fn points_sort_orders_fractional_values_numerically_and_missing_last() {
+        let mut missing = issue("missing", Value::Null, OLD, OLD);
+        missing.as_object_mut().unwrap().remove("points");
+        let issues = vec![
+            missing,
+            issue("null", Value::Null, NEW, NEW),
+            issue("seven", json!(7), OLD, OLD),
+            issue("seven-and-a-half", json!(7.5), OLD, OLD),
+            issue("hundred", json!(100), OLD, OLD),
+            issue("zero", json!(0), OLD, OLD),
+        ];
+        // The null and missing rows tie on points, so updatedAt decides.
+        assert_eq!(
+            order(Sort::Points, issues),
+            [
+                "hundred",
+                "seven-and-a-half",
+                "seven",
+                "zero",
+                "null",
+                "missing"
+            ]
+        );
+    }
+
+    #[test]
+    fn points_ties_break_by_updated_then_created_then_repo_number_and_id() {
+        let mut other_repo = issue("other-repo", json!(5), MID, MID);
+        other_repo["repo"]["gitHubRepoFullName"] = json!("Alpha/repo");
+        let mut later_number = issue("later-number", json!(5), MID, MID);
+        later_number["gitHubIssueNumber"] = json!(9);
+        let mut no_repo = issue("no-repo", json!(5), MID, MID);
+        no_repo.as_object_mut().unwrap().remove("repo");
+        let issues = vec![
+            no_repo,
+            issue("b-id", json!(5), MID, MID),
+            later_number,
+            issue("a-id", json!(5), MID, MID),
+            other_repo,
+            issue("older-created", json!(5), MID, OLD),
+            issue("newer-updated", json!(5), NEW, OLD),
+            issue("more-points", json!(6), OLD, OLD),
+        ];
+        assert_eq!(
+            order(Sort::Points, issues),
+            [
+                "more-points",
+                "newer-updated",
+                // Same points and updatedAt: newer createdAt first.
+                "other-repo", // "alpha/repo" sorts before "org/repo"
+                "a-id",
+                "b-id",
+                "later-number",
+                "no-repo",
+                "older-created",
+            ]
+        );
+    }
+
+    #[test]
+    fn updated_sort_breaks_ties_by_created_then_repo_number_and_id() {
+        let mut other_repo = issue("other-repo", json!(1), MID, MID);
+        other_repo["repo"]["gitHubRepoFullName"] = json!("zed/repo");
+        let mut unparsable = issue("unparsable", json!(1), NEW, NEW);
+        unparsable["updatedAt"] = json!("yesterday");
+        let issues = vec![
+            unparsable,
+            other_repo,
+            issue("b", json!(900), MID, MID),
+            issue("a", json!(1), MID, MID),
+            issue("old-created", json!(1), MID, OLD),
+            issue("new", json!(1), NEW, OLD),
+        ];
+        assert_eq!(
+            order(Sort::Updated, issues),
+            ["new", "a", "b", "other-repo", "old-created", "unparsable"]
+        );
+    }
+
+    #[test]
+    fn created_sort_breaks_ties_by_updated_then_repo_number_and_id() {
+        let mut later_number = issue("later-number", json!(1), MID, MID);
+        later_number["gitHubIssueNumber"] = json!(2);
+        let issues = vec![
+            later_number,
+            issue("b", json!(1), MID, MID),
+            issue("a", json!(1), MID, MID),
+            issue("old-updated", json!(1), OLD, MID),
+            issue("new", json!(1), OLD, NEW),
+            issue("no-created", json!(1), NEW, ""),
+        ];
+        assert_eq!(
+            order(Sort::Created, issues),
+            ["new", "a", "b", "later-number", "old-updated", "no-created"]
+        );
+    }
+
+    #[test]
+    fn timestamps_compare_as_instants_across_offsets_and_precision() {
+        let issues = vec![
+            // 10:00Z expressed with an offset is later than 09:30Z.
+            issue("offset", json!(1), "2026-02-01T12:00:00+02:00", OLD),
+            issue("fraction", json!(1), "2026-02-01T09:30:00.5Z", OLD),
+            issue("plain", json!(1), "2026-02-01T09:30:00Z", OLD),
+        ];
+        assert_eq!(
+            order(Sort::Updated, issues),
+            ["offset", "fraction", "plain"]
+        );
     }
 }

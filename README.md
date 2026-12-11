@@ -52,18 +52,20 @@ cargo run --release -p dwave -- --help
 ## Quick Start
 
 ```sh
-# Select a Wave program and view its active wave.
+# Select a Wave program and view its active wave (dates in local time, with a countdown).
 dwave program use stellar
 dwave waves --current
 
 # Find a repository, then query it (a single --repo keeps queries to a few requests).
 dwave repos --search wallet --language Rust
-dwave repos --limit 100 --page 2                      # page through every repository
+dwave repos --limit 100 --page 2                      # 0 requests once the catalogue is cached
 dwave issues --repo owner/repo --preset untouched --limit 20
 
 # Count open, unassigned, no-PR issues per repository (one 26-request sync, then free).
 dwave sync --scope unassigned
+dwave repos --sort available                          # rank repositories by available issues (Wave's view)
 dwave issues --preset unassigned --group-by repo
+dwave issues --preset unassigned --repo owner/repo --group-by repo --github  # GitHub-verified count
 dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
 # Inspect a specific issue with GitHub cross-checking, then watch it.
@@ -85,17 +87,17 @@ Run `dwave <command> --help` for full option details on any subcommand.
 |---|---|
 | `dwave program show [<slug>]` | Show details for `<slug>` or the active program |
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
-| `dwave waves [--current]` | List waves in the selected program with their USD budget (`--current` filters to active waves) |
-| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks] [--limit <n>] [--page <n>]` | List the program's repositories with points multipliers and tags (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
-| `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale) |
-| `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set |
+| `dwave waves [--current]` | List waves in the selected program with their USD budget, start and end in local time, and a countdown (`--current` filters to active waves) |
+| `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks\|available\|weighted] [--limit <n>] [--page <n>]` | List the program's repositories with open and available issue counts, points left, multipliers, and tags, sorted over every matching repository (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
+| `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale); `--github` keeps only GitHub-verified available issues when the filter asks for them, and otherwise annotates each row |
+| `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set (with `--github`, only issues GitHub shows as available) |
 | `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
 | `dwave sync [--scope <preset>] [filters] [--full] [--explain]` | Populate or refresh the local cache for a scope |
-| `dwave issue show <ref> [--github]` | Inspect one issue (with optional GitHub state, assignees, and timeline PRs) |
+| `dwave issue show <ref> [--github]` | Inspect one issue (with optional GitHub state, assignees, linked PRs, and whether it is still available) |
 | `dwave watch add <ref>... [--note <text>]` | Add one or more issues to the local watchlist |
 | `dwave watch rm <ref>...` | Remove one or more issues from the watchlist |
 | `dwave watch list` | List watched issues and their notes |
-| `dwave watch check [--github]` | Refresh watched issues and report changes since the last snapshot |
+| `dwave watch check [--github]` | Refresh watched issues and report changes since the last snapshot (`--github` checks 100 issues per request) |
 | `dwave watch log [<ref>] [--since <dur>]` | Show snapshot and change history (default `--since 7d`) |
 | `dwave preset list` | List built-in and saved filter presets with estimated costs |
 | `dwave preset save <name> [filters]` | Save a custom filter preset in `config.toml` |
@@ -122,27 +124,39 @@ Run `dwave <command> --help` for full option details on any subcommand.
 
 To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
 
+**Waves.** The `dwave waves` table has the columns `WAVE`, `STATUS`, `BUDGET`, `START`, `END`, and `WHEN`. `START` and `END` are in the machine's local time zone as `YYYY-MM-DD Ddd HH:MM ±HH:MM` (each date carries its own offset, so rows on either side of a daylight-saving change can differ). `WHEN` says where now falls: `starts in …`, `ends in …`, `started … ago`, or `ended … ago` (rounded down to `Nd Hh`, `Hh Mm`, `Mm`, or `<1m`), or `-` when neither date is known. A footer names the current local offset. `--json` and `--ndjson` keep Wave's raw UTC `startDate` and `endDate`. When no wave is active, `waves --current` prints `No matching waves`.
+
 ### Filtering, Presets, and Query Modes
 
-`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
+`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`, descending; ties fall back to the other timestamp, then repository name, issue number, and Wave ID, and issues without points sort last under `points`; a passthrough page listing keeps Wave's order), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
 
 **Server-pushed vs. local filters:**
 
-- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely, and `--explain` (which makes no requests) shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
+- **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely. `--explain` resolves the UUID only when it has to measure a scope of unknown size (see below); otherwise, and always with `--offline`, it shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
 - **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned` (`--unassigned` also narrows the synced scope to issues with no Wave applicant assigned; the local check also counts GitHub assignees), `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|created`.
 
 **Title search.** `issues --search TEXT` matches a case-insensitive, literal substring of the issue title. For example, `--search Card` matches `ProposalCard`. Use a single `--repo OWNER/REPO` to keep the scan small. Searches share cached listings across keywords. A complete program-wide search with `--all` can exceed the default request budget, so use `--explain` to inspect its cost.
 
-**Execution modes (inspect with `--explain` without making requests; the plan lists the `remote` query, the `local` filters applied to cached rows, the estimated requests, whether the cache is fresh, what the next run would fetch, and the request budget):**
+**Execution modes (inspect with `--explain`, described below):**
 
-- **Passthrough**: When every active filter and sort is server-pushable (and `--full`, `--new-since-last`, `--group-by`, and `--all` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`. A paged program-wide title search scans issues in update order until it confirms a match on the next page, exhausts the scope, or reaches its request budget. After a budget stop, repeat the query to continue from the saved cursor. For a paged program-wide search, `--fresh` restarts at the newest issues.
+- **Passthrough**: When every active filter and sort is server-pushable (and `--full`, `--new-since-last`, `--group-by`, `--all`, and a verifying `--github` are not set), `dwave` fetches only enough pages to satisfy `--limit` and `--page`. A paged program-wide title search scans issues in update order until it confirms a match on the next page, exhausts the scope, or reaches its request budget. After a budget stop, repeat the query to continue from the saved cursor. For a paged program-wide search, `--fresh` restarts at the newest issues.
 - **Scoped sync**: For repository title searches, whole-set queries, and filters or sorts that require a synced listing, `dwave` syncs the narrowest remote scope into SQLite. Subsequent runs within `listing_ttl` make zero requests; afterwards they run incremental `updatedAt` syncs with an overlap window (`overlap`) and an automatic full resync every `full_interval` (24h) when the estimated page count fits the remaining budget. If `--max-requests` is hit mid-sync, `dwave` saves the cursor so the next run resumes and marks `meta.partial = true`. If a scope's full sync cannot fit the remaining budget, the error suggests a concrete value: rerun once with `--max-requests N` (later runs sync incrementally), or narrow with `--repo OWNER/REPO`. Overlapping runs in separate processes take an advisory scope lock and fall back to cached results with a warning rather than fetching twice.
+
+**Explaining a query (`--explain` on `issues` and `sync`).** The plan lists the mode, the `remote` query, the `local` filters applied to cached rows, the scope's size, whether the cache is fresh, what the next run would fetch and what that costs, and the request budget. Size and cost are reported separately:
+
+- `Full sync size: N pages (M issues in scope)` is what a complete sync of the scope takes (`Uncached fetch size: N pages` for a passthrough listing), whatever the cache holds.
+- `Next run:` is what the next run would actually spend: `0 requests (cache is fresh)`, a page or two for an incremental sync, or a full sync plus any program record, `--repo` lookup, and size probe it still needs. When a full sync will not fit the budget, it adds `exceeds the request budget, rerun with --max-requests S`.
+- `Measured with: N requests (stored for the next run: …)` appears only when the explain itself made requests.
+
+Before spending a request, `--explain` uses what the cache already knows: the scope's own stored probe, the exact total of a cached page listing with the same filters, or an upper bound (`at most`) from a broader cached scope. A scoped sync whose next run is a full sync of unknown (or only bounded) size is then measured with one `limit=1` probe request, plus the program record if it was never cached and usually one repository lookup for a single `--repo` whose UUID is unknown. These requests count against `--max-requests` and are stored, so a run within `listing_ttl` does not repeat them and the measurement costs nothing extra overall; a probe that finds a never-synced scope empty has already synced it. Passthrough listings and scopes of known size are never probed, and `--offline --explain` never makes a request (an unmeasured scope then shows `Full sync size: unknown`). For example, all open Stellar issues take about 81 pages: a cold `dwave issues --state open --sort points --explain` spends 2 requests (program record and probe) and suggests `--max-requests 90`, after which the run spends 81 requests. If a real run hits the same limit, its error reads `scope needs about N page requests …; rerun once with --max-requests S`, and the rerun does not probe again within `listing_ttl`.
+
+With `issues --github --explain`, the plan adds a `GitHub check:` line computed from the cache, such as `at most 1 request (39 issues to check, 0 of them cached; 100 issues per request)`. Without a token, positive request counts are estimates (`bound: "about"`). A missing issue or a resumed check can take just one request, while a long timeline can take several. It never calls GitHub, and when the matching issues are not cached yet it says so instead of counting them. If the Wave and GitHub requests together exceed the budget, the line suggests a `--max-requests` value.
 
 **Built-in presets (`dwave preset list`):**
 
 | Preset | Filter | Cost on a fresh cache (program-wide) | Notes |
 |---|---|---|---|
-| `untouched` | `state=open`, `--never-applied`, `--no-pr` | 1 page (passthrough); ~38 pages when synced (`--new-since-last`, `--full`, `--sort points\|created`) | Open issues with no Wave PR link |
+| `untouched` | `state=open`, `--never-applied`, `--no-pr` | 1 page (passthrough); ~38 pages when synced (`--new-since-last`, `--full`, `--sort points\|created`, `--github`) | Open issues with no Wave PR link |
 | `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | ~25 pages | Same results as `unassigned` in practice (see below) |
 | `unassigned` | `state=open`, `--unassigned`, `--no-pr` | ~25 pages | Open unassigned issues with no Wave PR link |
 | `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | ~32 pages | Fits the default budget of 50 requests. Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
@@ -151,7 +165,7 @@ To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE
 Page counts are rough figures for the Stellar program (about 930 repositories and 8,000 open issues, 100 issues per page) and grow with the program. Adding a single `--repo OWNER/REPO` makes any preset cheap (about 2–3 requests on a fresh cache). Later runs within `listing_ttl` are free, and incremental syncs usually take a few requests.
 
 - **Applications are invisible.** The public API reports no applications (pending counts are always `0`, and `--has-applications` matches nothing), so `--pending`, `--never-applied` / `--has-applications`, and `open-pending-0` cannot tell whether anyone has applied. Check the issue on Wave before applying.
-- **Wave PR status lags GitHub.** In a sample of 238 untouched issues, about 4–6% already had an open GitHub PR that closes them (mostly days to two weeks old), because a new PR does not refresh the Wave issue. `issues` queries that filter on no PR (`--no-pr`, `untouched`, `unassigned`, `open-pending-0`) without `--github` add a warning when they list results (on `stderr`, or in `meta.warnings` with `--json`); verify candidates with `--github` before applying.
+- **Wave PR status lags GitHub.** In a sample of 238 untouched issues, about 4–6% already had an open GitHub PR that closes them (mostly days to two weeks old), because a new PR does not refresh the Wave issue. `issues` queries that filter on no PR (`--no-pr`, `untouched`, `unassigned`, `open-pending-0`) without `--github` add a warning when they list results (on `stderr`, or in `meta.warnings` with `--json`). Add `--github` to these queries to list only the issues GitHub confirms are still available (see [GitHub Cross-Checking](#github-cross-checking--caveats)).
 
 When saving a preset with `dwave preset save`, omitted `--state` defaults to `open`; pass `--state all` to match any state.
 
@@ -160,24 +174,39 @@ When saving a preset with `dwave preset save`, omitted `--state` defaults to `op
 ```sh
 dwave repos --search wallet --language Rust        # fuzzy over repo names; caches repo UUIDs
 dwave issues --repo owner/name --preset high-value  # ~2-3 requests instead of ~34
-dwave issue show 'owner/name#123' --github         # confirm no open PR on GitHub
+dwave issue show 'owner/name#123' --github         # confirm it is still available on GitHub
 dwave watch add 'owner/name#123'                   # track one issue, or poll the repo:
 dwave issues --repo owner/name --preset untouched --new-since-last
 ```
 
-`dwave repos` shows each repository's open issue count, points remaining, points multiplier, languages, and tags; it supports `--json` / `--ndjson`, is cached for `listing_ttl` per page, and honors `--fresh`, `--offline`, and `--max-requests`. Each page costs one request (at most `--limit 100` repositories); the footer and the JSON `page` object (`pages`, `next_page`) say which `--page` to request next.
+`dwave repos` shows one row per repository with these columns (`-` means unknown, `0` a known zero; the `REPO` column widens to the longest name and is never truncated):
+
+| Column | Meaning |
+|---|---|
+| `ALL OPEN` | Wave's own count of the repository's open issues (`issueCount`), including assigned issues and issues that already have a PR |
+| `AVAILABLE` | Open issues with no assignee and no Wave PR link, counted from the cached `unassigned` scope; `-` until that scope is completely synced |
+| `WEIGHTED PTS` | Points of those available issues times the repository's multiplier |
+| `POINTS LEFT` | The repository's remaining points budget (`pointsRemaining`) |
+| `MULT` | The repository's points multiplier |
+
+`AVAILABLE` and `WEIGHTED PTS` are Wave-based and not verified against GitHub. They rely on Wave's PR flag, which can lag GitHub (see **Wave PR status lags GitHub** above), so they can include issues that already have an open PR or an assignee on GitHub. For GitHub-verified counts per repository, run `dwave issues --preset unassigned --group-by repo --github` (add `--repo OWNER/REPO` to keep it cheap).
+
+`dwave repos` fetches every repository matching the program, `--search`, and `--language` (one request per 100 repositories, plus the program record when it is not cached: about 11 requests for Stellar's ~930 repositories on a cold cache), sorts that whole set locally, and then pages it. `--sort issues|stars|forks|available|weighted` orders by `ALL OPEN`, stars, forks, `AVAILABLE`, or `WEIGHTED PTS`, all descending (ties fall back to the other availability column for `available` and `weighted`, then `ALL OPEN`, then the name). Without `--sort`, the order is `issues`, except with `--search`: Wave's search is a loose fuzzy match over names and descriptions with no relevance order, so `dwave` ranks every match locally by how closely the repository name matches the text (case-insensitive): the full `owner/name` equal to it, then the bare name equal to it, then either starting with it, then the full name containing every word of it, then everything else Wave matched. Within a tier, `ALL OPEN` then the name decide. Use `dwave repos --search <name>` to find a repository's exact name for `issues --repo`; `--search` with an explicit `--sort` orders every match by that key instead. `--limit` sets the page size (1–100) and `--page N` continues exactly where page N-1 stopped; the footer and the JSON `page` object (`total` repositories sorted, `pages`, `next_page`) say which `--page` to request next. The catalogue is cached for `listing_ttl` per program, search, and language set, so changing `--sort`, `--limit`, or `--page` afterwards costs 0 requests.
+
+`--sort issues`, `stars`, and `forks` never request issues: they read `AVAILABLE` and `WEIGHTED PTS` from the cache, and when those counts are older than `listing_ttl` they still show them with an "as of" warning. Fill or refresh them with `dwave sync --scope unassigned` (the same scope as `dwave sync --unassigned --no-pr`; about 26 requests on a cold Stellar cache, incremental afterwards). `--sort available` and `--sort weighted` sync that scope themselves first (about 37 requests in all on a cold Stellar cache, within the default budget of 50; at most one program request, `--fresh` included); if the budget cannot cover the sync, the command fails with a `--max-requests` suggestion and the catalogue stays cached. If the budget runs out partway through the catalogue, the result is marked partial with a warning saying how many repositories were listed and sorted; rerun without `--fresh` to continue from the next upstream page. A listing that stays short of Wave's own repository count, or whose pages keep repeating, is never cached as complete: it stays partial with a warning and `page.total_exact: false`. `repos` supports `--json` / `--ndjson`, `--fresh` refetches the catalogue, and `--offline` serves the cached one (an unfinished one as partial).
 
 **Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
 
 ```sh
-dwave issues --preset unassigned --group-by repo --explain  # cost, cache state, and budget; no requests
+dwave issues --preset unassigned --group-by repo --explain  # size, next-run cost, budget; at most 2 requests
 dwave sync --scope unassigned                               # ~26 requests on a fresh cache
 dwave issues --preset unassigned --group-by repo            # 0 requests: issues, points, weighted points per repo
 dwave issues --preset unassigned --repo owner/name          # 0 requests: drill into one repository
+dwave issues --preset unassigned --group-by repo --github   # GitHub-verified counts: 1 GitHub request per 100 issues
 dwave --ndjson issues --preset unassigned --all             # every matching issue, one envelope per line
 ```
 
-Groups are ordered by issue count; `--limit` / `--page` page the groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--github` or `--new-since-last`. If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
+Groups are ordered by issue count, then weighted points, then name; with `--sort points` by total points (then weighted points and issue count), and with `--sort updated` or `--sort created` by each group's most recently updated or created issue. This costs no extra requests. `--limit` / `--page` page the sorted groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--new-since-last`. Both work with `--github`: `--all --github` verifies or annotates like any `--github` query, and `--group-by repo --github` counts only the issues GitHub shows as available, so it needs an availability filter (`--no-pr` or `--unassigned`, or a preset with either; otherwise it exits with code `2`). If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
 
 ## JSON Output, Watch Events, and Automation
 
@@ -209,7 +238,27 @@ Passing `--json` outputs a single JSON document; `--ndjson` emits one envelope p
 }
 ```
 
-For title searches, `page.total_exact: false` means `total` counts confirmed matches so far and `pages` is a lower bound. The field is omitted once the total is exact. A search advertises `next_page` only after confirming a match on that page. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
+The CLI omits `page.total_exact` when the total is exact. A value of `false` means the count may change. An unfinished title search counts confirmed matches so far and advertises `next_page` only after finding a match on that page. An incomplete scoped sync or `repos` catalogue counts the rows read so far. A passthrough listing can show Wave's reported total even when only a prefix was read. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
+
+`dwave repos` records are Wave's program-repository records with one added field, `dwave_available`: `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
+
+With `--explain`, `data` is the plan. `estimated_requests` is the page requests of a full sync of the scope (or of an uncached passthrough listing), not the cost of the next run. Explain-only fields, omitted when they do not apply:
+
+- `estimate_basis`: where the size comes from: `probe` (a stored probe within `listing_ttl` that the next full sync reuses), `scope` (the probe of this scope's last full sync, or an expired one), `listing` (a cached page listing with the same filters), or `upper_bound` (a broader cached scope, so the size is an upper bound).
+- `estimated_issues`: the issue total behind the size.
+- `next_run`: `{"requests", "bound", "program", "repo_lookup", "probe", "pages"}`, the requests the next run would make in all and by kind; `bound` is `exact`, `about`, `at_most`, `at_least`, or `unknown` (then `requests` and `pages` are `null`).
+- `measured`: `{"requests", "program", "repo_lookup", "probe"}`, what this explain itself fetched and stored (`program` and `probe` are booleans).
+- `suggested_max_requests`: a `--max-requests` value that lets the next run finish its sync when the current budget does not.
+- `next_run.github` (with `--github`): `{"requests", "bound", "issues", "cached", "authenticated", "batch_size"}`, the GitHub requests the run would make (`bound` as above; `issues` is `null` when the matching issues are not cached yet), the issues whose status is already cached, whether a token is available, and the issues per request.
+
+With `--github`, each issue gains `github` and `github_as_of`. `github` is `null` when the check failed (see the warnings) or when there is definitively nothing to check, which `github_missing: true` (omitted otherwise) marks; otherwise it holds `state`, `assignees`, `linked_prs` (the 0.3.1 list built from timeline events alone, excluding PRs since unlinked), and the fields below. Use `prs` to include PRs that appear only in GitHub's list of closing PRs.
+
+- `prs`: `[{"url", "state", "draft", "closes", "claims"}]`, with `state` one of `open`, `closed`, `merged`, or `unknown`, `closes` `true`, `false`, or `null` (unknown), and `claims` true when the PR takes the issue. This field is `null` in older records and when REST confirms an issue is closed or assigned but cannot read its PRs (`truncated: true`).
+- `available`: `true`, `false`, or `null` when GitHub did not settle it (the check of this issue is incomplete, see the warnings; never read `null` as available) or for a record stored before availability was derived.
+- `taken_by`: `closed`, `assignee`, `closing_pr`, `referencing_pr`, or `null`.
+- `truncated` is `true` when GitHub has more than 100 timeline link events, so older mentions may be missing. GraphQL also supplies up to 25 closing PRs independently of the timeline. `truncated` is also `true` when REST could not read the PRs (`prs: null`). Otherwise the field is omitted.
+
+`issues --github` also adds `meta.github_check` when it checked at least one issue: `filtered` (GitHub decided which rows stay), `scope` (`matching`, `listed`, or `new`), `issues` (handed to the check), `verified`, `taken`, `taken_by` (`{"closed", "assignee", "closing_pr", "referencing_pr"}`), `removed`, `missing` (GitHub definitively has no such issue, see verify mode below), `unverified` (status unknown this time, or not reached by the budget), and `unchecked` (left for later pages); `issues` is always `verified + missing + unverified + unchecked`. In verify mode `page.total` counts confirmed issues, or repositories containing them with `--group-by repo`. For a multi-page discovery queue it includes candidates from other pages.
 
 Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
 
@@ -223,7 +272,7 @@ Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating
 - `pr_linked` (`url`) / `pr_unlinked` (`url`)
 - `state_changed` (`from`, `to`)
 - `points_changed` (`from`, `to`)
-- `github_changed` (`from`, `to`)
+- `github_changed` (`from`, `to`; compares state, assignees, and `linked_prs`, which every version records, plus each PR's state where both snapshots have `prs`; for a `truncated` status it compares state, assignees, the verdict (becoming unknown is not a change; unknown becoming taken is), the PRs both list, and closing PRs, not the lists themselves, and only state and assignees when its PRs were not read). When GitHub confirms the facts but they leave the verdict open (`available: null`), the snapshot still records them and the run is partial.
 - `disappeared` / `reappeared`
 
 The first successful `watch check` for an issue seeds its baseline snapshot without emitting changes. Similarly, `issues --new-since-last` seeds its baseline on the first complete run (returning no items) and delivers newly seen matches on subsequent runs, retaining any matches not yet delivered across pages. Seeding a program-wide scope is heavy: `issues --preset untouched --new-since-last` took about 40 requests (~11 MB) on a fresh cache, then about 3 requests (~0.7 MB) per run afterwards. Add `--repo OWNER/REPO` for a narrow watch that seeds in a few requests, or give the seeding run a larger `--max-requests` if needed.
@@ -268,7 +317,7 @@ Durations accept `<n>s`, `<n>m`, `<n>h`, `<n>d`, or `<n>w`.
 | `waves_ttl` | `"6h"` | Cache TTL for wave listings |
 | `listing_ttl` | `"10m"` | Cache TTL for issue query scopes |
 | `issue_ttl` | `"5m"` | Cache TTL for single-issue refreshes (`issue show`, `watch check`) |
-| `github_ttl` | `"30m"` | Cache TTL for GitHub issue and timeline checks |
+| `github_ttl` | `"30m"` | Cache TTL for each issue's GitHub status (`--github`) |
 | `overlap` | `"10m"` | Lookback overlap for incremental `updatedAt` syncs |
 | `full_interval` | `"24h"` | Interval for automatic full resyncs when within request budget |
 | `max_requests` | `50` | Default per-invocation HTTP request budget |
@@ -279,15 +328,26 @@ Durations accept `<n>s`, `<n>m`, `<n>h`, `<n>d`, or `<n>w`.
 
 ### GitHub Cross-Checking & Caveats
 
-- **Token resolution**: When a GitHub API request is needed, `dwave` uses the first nonempty value from `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token --hostname github.com`. Without a token it makes anonymous requests (60 requests/hour) and emits a warning.
-- **Conditional caching**: `--github` fetches `/repos/{owner}/{repo}/issues/{n}` and `/timeline` using `If-None-Match` (`ETag` / `304 Not Modified`) and caches results in SQLite.
+- **Token resolution**: When a GitHub API request is needed, `dwave` uses the first nonempty value from `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token --hostname github.com` (so `gh auth login` is enough).
+- **Cost**: With a token, `--github` checks up to 100 issues in one GraphQL request. Without one it falls back to the REST API (`/repos/{owner}/{repo}/issues/{n}` and `/timeline`, with `ETag` / `304 Not Modified`), typically using 2 requests per uncached issue, and warns `GitHub is unauthenticated (60 requests/hour)` with a hint that a token makes checks about 100 times cheaper. Every GitHub request counts against `--max-requests`. `issues --github`, `issue show --github`, and `watch check --github` share the same batched check. A rejected token (HTTP 401), another refusal, a rate limit, or an unreachable GitHub stops the check after that request with one warning naming the cause, such as ``GitHub rejected the token (HTTP 401); check GITHUB_TOKEN/GH_TOKEN or run `gh auth login`…``; a rejected token does not fall back to the REST API. The check reports the cause once even if the cache answers every issue. A separate warning identifies the fallback to cached statuses, and `github_as_of` gives the age of each result.
+- **Caching**: Each issue's GitHub status is cached in SQLite for `github_ttl` (default `30m`). `--offline` never contacts GitHub and uses the cache, warning `using stale GitHub cache from …` past the TTL; `--fresh` refetches. Fresh issue data takes precedence over the cache. A closed or assigned issue is taken even if its PRs could not be read. An issue that GitHub returned cannot be counted as missing. A newer inconclusive observation supersedes an earlier verdict, including when a timeline read stops partway through.
+- **Availability rule**: An issue is available when GitHub shows it open, with no assignee, and with no claiming PR. A PR claims the issue while it is open (draft or not) and either closes it (closing keyword or manual link) or is in the issue's own repository and mentions it (unlinking a manually linked PR removes the link, not its mention). Closed and merged PRs, and open PRs in other repositories that only mention the issue, do not claim it. When several reasons apply, `taken_by` reports the first of closed, assignee, closing PR, referencing PR.
+- **Limits**: The check reads the first 20 assignees, the first 25 closing PRs, and the last 100 cross-reference and link events of each issue. The REST fallback cannot tell whether a mention closes the issue (`closes: null`), so an otherwise free issue that an open PR in another repository mentions is reported as unknown, not available: `available: null`, a partial result, and a warning that a token is needed to tell. An otherwise free issue with more than 100 link events is unknown too (`truncated: true`). GitHub timeline signals and visibility depend on token permissions.
+- **Verify mode vs. annotate mode**: When `issues --github` has an availability filter (`--no-pr` and/or `--unassigned`, or a preset with either such as `unassigned` or `untouched`, with the default `--state open` and without `--has-pr` or `--assigned`), GitHub decides: `dwave` reads the whole matching set (synced like `dwave sync`), checks it, and lists only the issues GitHub confirms are available. Taken issues are left out; issues GitHub could not check are left out too and make the result partial, with a warning such as `GitHub verified N of M matching issues; the K it could not check are not listed: the request budget ran out, so rerun to continue (checked issues stay cached) or raise --max-requests`. An exact total requires a complete Wave listing and a check of every candidate (`meta.github_check.unverified` and `unchecked` both zero). A paged run can stop early once it has enough confirmed issues, in which case `page.total` counts those confirmed so far and `page.total_exact` is `false`. `--all` and `--group-by repo` attempt every candidate and also report `page.total_exact: false` for incomplete results. Groups count repositories containing confirmed issues.
+- **Discovery with `--new-since-last --github`** checks only the requested page of new matches in verify mode. Taken issues leave the queue. An issue GitHub could not check stays queued for the next run and makes the result partial (exit `1` when there are no confirmed new issues). Overlapping checks may report the same issue twice. An interrupted check leaves unacknowledged issues pending. `page.pages` and `page.next_page` follow the whole queue even if every issue on this page was removed. `page.total` subtracts only rows filtered out on this page. When other pages exist, their positions still count as candidates and `page.total_exact` is `false`.
+- **Missing issues** include deleted issues, numbers that identify pull requests, repositories GitHub cannot find, and Wave rows without a usable GitHub reference. Verify mode counts them in `meta.github_check.missing`, omits them, and removes them from discovery without making the result partial. Rate limits, refusals, server errors, timeouts and spent budgets leave issues unverified. With other filters (including `--state all --no-pr`), `--github` only annotates rows. Missing issues stay listed with `github: null` and `github_missing: true`.
+- **Human output**: Issue rows end with a verdict such as `[GitHub: available]`, `[GitHub: taken: open PR #12]`, `[GitHub: taken: assigned to al]`, `[GitHub: taken: closed]`, `[GitHub: unknown: open PR else/where#7 may close this issue]`, `[GitHub: not found]`, or `[GitHub unavailable]` (the check failed), and a footer summarizes the check, for example `GitHub: 39 of 39 matching issue(s) checked · 11 taken and left out (11 open PR)`. The page line names an inexact total for what it is: `4 of 12 issue(s) confirmed so far` (GitHub-confirmed issues or title-search matches), `1 of 3 candidate issue(s) across queue pages` (new issues), or `1 of 100 issue(s) (Wave total, listing incomplete)` (a listing read only in part). `issue show --github` prints `GitHub: <verdict>`, `GitHub state`, `GitHub assignees`, one `GitHub PR:` line per PR (or `GitHub PRs: none`; for a `truncated` status a line says `GitHub PRs: only the last 100 timeline link events were read, so older mentions may be missing`, or `GitHub PRs: not read`), and `GitHub as of`; `watch check` and `watch log` describe `github_changed` events with a readable summary instead of raw JSON.
 - **Cold reference lookups**: Resolving an uncached `OWNER/REPO#N` or GitHub issue URL may fetch the public GitHub issue title even without `--github` to narrow Wave's search before verifying an exact repo/number match. `--offline` suppresses that lookup.
-- **Wave snapshot caveats**: Wave data can change between requests, and a missing Wave `prLink` does not prove no PR exists on GitHub. Always check `--github` and verify availability on Wave and GitHub before applying.
+- **Wave snapshot caveats**: Wave data can change between requests, and a missing Wave `prLink` does not prove no PR exists on GitHub. `dwave repos` availability columns are Wave-based only. Verify candidates with `--github` and confirm availability on Wave before applying.
 
 ## Companion Agent Skill & Rust Library
 
 - **Agent Skill**: [`skills/dwave/SKILL.md`](https://github.com/freesialuo/dwave/blob/main/skills/dwave/SKILL.md) provides concise rules and JSON recipes for AI coding agents driving `dwave`.
 - **Rust Library (`wave-core`)**: [`crates/wave-core`](https://github.com/freesialuo/dwave/tree/main/crates/wave-core) exposes the synchronous `Engine`, `HttpWaveSource`, `Gateway` (budget, rate limiting, retries), SQLite `Store`, `Watcher`, `GitHubClient`, and typed `Issue`, `IssueState`, `Program`, `Repo`, `Wave`, and `WaveStatus` projections (`TryFrom<&serde_json::Value>`) that retain unrecognized fields in `extra`.
+
+**Upgrading from 0.3.1**
+
+Run `dwave repos` online once for each query you need offline. The CLI now caches a whole catalogue and cannot reuse individual repository pages from 0.3.1. Rust callers constructing `ListingOptions` can use `..Default::default()` for the new `hold_new` field. When constructing an ordinary `Listing` directly, set `held: None`.
 
 ## Development
 

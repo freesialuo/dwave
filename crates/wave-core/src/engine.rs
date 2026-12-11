@@ -1,8 +1,12 @@
 use crate::filter::{
-    github_issue_number, issue_time, repo_name, Filter, Mode, NextSync, Plan, Sort,
+    github_issue_number, issue_time, repo_name, Bound, EstimateBasis, Filter, Measured, Mode,
+    NextRun, NextSync, Plan, Sort,
 };
-use crate::source::{BudgetExhausted, Page, RemoteQuery, RepoQuery, WaveSource, PAGE_LIMIT};
-use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
+use crate::repos::{self, available_filter, Availability, RepoOrder};
+use crate::source::{
+    BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource, PAGE_LIMIT,
+};
+use crate::store::{record_id, Cached, DiscoveryPage, Scan, ScanKind, ScopeState, Store};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -80,6 +84,11 @@ pub struct ListingOptions {
     pub limit: u32,
     pub page: u32,
     pub new_since_last: bool,
+    /// With `new_since_last`: hand the new issues out without counting them
+    /// as delivered. The caller settles each one it is done with through
+    /// [`Engine::acknowledge_new`]; the next report hands the rest out
+    /// again, as it does when the caller never gets that far.
+    pub hold_new: bool,
     pub full: bool,
     pub sync: bool,
     /// Return every match of the scoped sync instead of one page; `limit`
@@ -95,6 +104,7 @@ impl Default for ListingOptions {
             limit: 20,
             page: 1,
             new_since_last: false,
+            hold_new: false,
             full: false,
             sync: false,
             all: false,
@@ -147,6 +157,19 @@ impl ListingOptions {
     }
 }
 
+/// A first full sync that does not fit the request budget; the message
+/// says what budget does.
+#[derive(Debug)]
+struct ScopeOverBudget(String);
+
+impl std::fmt::Display for ScopeOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, or narrow with --repo OWNER/REPO", self.0)
+    }
+}
+
+impl std::error::Error for ScopeOverBudget {}
+
 #[derive(Debug)]
 pub struct Refresh<T> {
     pub data: T,
@@ -173,9 +196,14 @@ pub struct Listing {
     pub partial: bool,
     pub warnings: Vec<String>,
     pub total: u64,
-    /// False when a title search has only counted matches in a prefix.
+    /// False when the rows served miss part of the scope, or a title search
+    /// has only counted matches in a prefix. A failed program refresh alone
+    /// leaves it true; `partial` reports that.
     pub total_exact: bool,
     pub plan: Plan,
+    /// Original selection for [`Engine::acknowledge_new`] when
+    /// [`ListingOptions::hold_new`] was requested.
+    pub held: Option<DiscoveryPage>,
 }
 
 /// One page of Wave program-repository records, kept verbatim.
@@ -187,6 +215,114 @@ pub struct RepoPage {
     /// omits the total.
     #[serde(default)]
     pub has_next: bool,
+}
+
+/// What [`Engine::ranked_repos`] lists: one locally sorted page of every repository
+/// matching `search` and `languages`.
+#[derive(Debug, Clone)]
+pub struct RepoOptions {
+    pub freshness: Freshness,
+    /// Wave's fuzzy match over repository names and descriptions.
+    pub search: Option<String>,
+    /// Primary languages; Wave matches any of them.
+    pub languages: Vec<String>,
+    /// `None` ranks a search's matches by how closely their names match it
+    /// and sorts by [`RepoOrder::Issues`] otherwise.
+    pub sort: Option<RepoOrder>,
+    pub limit: u32,
+    /// One-based page of the sorted catalogue.
+    pub page: u32,
+}
+
+fn repo_search(search: Option<&str>) -> Option<&str> {
+    search.map(str::trim).filter(|search| !search.is_empty())
+}
+
+fn repo_languages(languages: &[String]) -> Vec<String> {
+    let mut languages: Vec<_> = languages
+        .iter()
+        .map(|language| language.trim().to_lowercase())
+        .filter(|language| !language.is_empty())
+        .collect();
+    languages.sort_unstable();
+    languages.dedup();
+    languages
+}
+
+impl RepoOptions {
+    /// The search text Wave receives, if any.
+    fn search(&self) -> Option<&str> {
+        repo_search(self.search.as_deref())
+    }
+
+    /// The local sort key; `None` ranks a search by name match.
+    fn order(&self) -> Option<RepoOrder> {
+        self.sort
+            .or_else(|| self.search().is_none().then_some(RepoOrder::Issues))
+    }
+}
+
+impl Default for RepoOptions {
+    fn default() -> Self {
+        Self {
+            freshness: Freshness::Default,
+            search: None,
+            languages: Vec::new(),
+            sort: None,
+            limit: 20,
+            page: 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RepoListing {
+    /// Wave program-repository records, verbatim apart from the added
+    /// [`repos::AVAILABLE_FIELD`].
+    pub data: Vec<Value>,
+    pub as_of: Option<DateTime<Utc>>,
+    pub partial: bool,
+    pub warnings: Vec<String>,
+    /// Repositories that were sorted, across every page.
+    pub total: u64,
+    /// False unless the catalogue is complete, so `total` counts every
+    /// matching repository.
+    pub total_exact: bool,
+}
+
+/// Upstream repository pages in a row without a new repository, while Wave
+/// reports no count and still advertises another page, after which a fetch
+/// stops as unfinished.
+const REPO_IDLE_PAGES: u32 = 3;
+
+/// A program's repositories for one search and language set, in fetch order.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RepoCatalogue {
+    data: Vec<Value>,
+    /// Wave's own count of matching repositories.
+    total: Option<u64>,
+    /// Upstream pages fetched so far; an unfinished fetch resumes after them.
+    pages: u32,
+    /// Whether this is the progress of a fetch that has not finished.
+    #[serde(skip)]
+    unfinished: bool,
+    /// The refresh that produced these rows, allocated in order by the
+    /// store; rows from earlier builds have 0. A later refresh supersedes an
+    /// earlier one, whatever their timestamps say.
+    #[serde(default)]
+    generation: u64,
+}
+
+/// Why a catalogue fetch ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogueEnd {
+    /// Every matching repository is listed.
+    Complete,
+    Budget,
+    /// Pages in a row added no repository while Wave advertised more.
+    Idle,
+    /// Wave's last page left the listing short of Wave's own count.
+    Short,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -258,6 +394,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
     /// One page of a program's repositories, cached for the listing TTL.
     /// Every returned repository also teaches the store its UUID for `--repo`.
+    /// For ordering across pages by program slug, see [`Self::ranked_repos`].
     pub fn repos(
         &mut self,
         program_id: &str,
@@ -268,22 +405,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             (1..=PAGE_LIMIT).contains(&query.limit) && query.page > 0,
             "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
         );
-        let mut languages: Vec<_> = query
-            .languages
-            .iter()
-            .map(|language| language.trim().to_lowercase())
-            .filter(|language| !language.is_empty())
-            .collect();
-        languages.sort_unstable();
-        languages.dedup();
         let query = RepoQuery {
-            search: query
-                .search
-                .as_deref()
-                .map(str::trim)
-                .filter(|search| !search.is_empty())
-                .map(str::to_owned),
-            languages,
+            search: repo_search(query.search.as_deref()).map(str::to_owned),
+            languages: repo_languages(&query.languages),
             ..query.clone()
         };
         let key = serde_json::to_string(&(program_id, &query))?;
@@ -331,6 +455,401 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             ttl,
             now,
         ))
+    }
+
+    /// One page of a program's repositories, sorted over the whole matching
+    /// catalogue; a search without a sort key lists the closest name matches
+    /// first. Each record gains [`repos::AVAILABLE_FIELD`] from the cached
+    /// available-issue scope; only an availability sort key may sync that
+    /// scope, so every other listing costs the catalogue requests alone.
+    pub fn ranked_repos(
+        &mut self,
+        program_slug: &str,
+        options: &RepoOptions,
+    ) -> Result<RepoListing> {
+        ensure!(
+            (1..=PAGE_LIMIT).contains(&options.limit) && options.page > 0,
+            "repository listing needs a limit between 1 and {PAGE_LIMIT} and a positive page"
+        );
+        let order = options.order();
+        let ranked = order.is_some_and(RepoOrder::needs_availability);
+        // Fetched at most once: the issue listing below reuses this record.
+        let program = self.program(program_slug, options.freshness)?;
+        let program_id = program.data["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Wave response is missing an ID")
+            .context("program response missing its ID")?
+            .to_owned();
+        let catalogue = self.repo_catalogue(&program_id, options)?;
+        let mut partial = program.partial || catalogue.partial;
+        // Only the rows of a complete catalogue that Wave's count agrees with
+        // count every matching repository, whether or not a refresh failed.
+        let complete = catalogue.as_of.is_some() && !catalogue.data.unfinished;
+        let mut total_exact = complete;
+        let mut warnings = program.warnings;
+        warnings.extend(catalogue.warnings);
+        let mut data = catalogue.data.data;
+        if let Some(total) = catalogue.data.total.filter(|_| complete) {
+            let listed = data.len() as u64;
+            if listed < total {
+                partial = true;
+                total_exact = false;
+                warnings.push(format!(
+                    "Wave counts {total} matching repositories but listed {listed}; its pages may have shifted during the fetch, so rerun with --fresh to list them again"
+                ));
+            }
+        }
+
+        let scope = ListingOptions {
+            freshness: if ranked {
+                options.freshness
+            } else {
+                Freshness::Offline
+            },
+            all: true,
+            ..ListingOptions::default()
+        };
+        // Its staleness and warnings are already this listing's own.
+        let resolved = Refresh {
+            data: program.data.clone(),
+            as_of: program.as_of,
+            partial: false,
+            warnings: Vec::new(),
+        };
+        let available = self
+            .list_with_program(program_slug, resolved, &available_filter(), scope)
+            // `repos` has no --repo flag to narrow the scope with.
+            .map_err(|error| match error.downcast::<ScopeOverBudget>() {
+                Ok(ScopeOverBudget(message)) => anyhow::anyhow!(message),
+                Err(error) => error,
+            })
+            .with_context(|| {
+                if ranked {
+                    "could not sync the available issues that rank the repositories"
+                } else {
+                    "could not read the cached available issues"
+                }
+            })?;
+        let slug = program_slug.trim().to_ascii_lowercase();
+        let sync = format!("dwave sync --unassigned --no-pr --program {slug}");
+        // An unfinished scope undercounts, so only a complete one is joined.
+        let rollup = available
+            .as_of
+            .filter(|_| !available.partial)
+            .map(|as_of| Availability::from_issues(&available.data, as_of));
+        // A ranked online run has just synced the scope or found it fresh.
+        let read_only = !ranked || options.freshness == Freshness::Offline;
+        match &rollup {
+            Some(_)
+                if read_only && is_stale(available.as_of, self.config.listing_ttl, Utc::now()) =>
+            {
+                let as_of = available.as_of.map_or_else(String::new, |as_of| {
+                    as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
+                });
+                warnings.push(format!(
+                    "available-issue counts are as of {as_of}; refresh them with: {sync}"
+                ));
+            }
+            Some(_) => {}
+            None if ranked => {
+                partial = true;
+                warnings.extend(
+                    available
+                        .warnings
+                        .iter()
+                        .map(|warning| format!("available issues: {warning}")),
+                );
+                warnings.push(format!(
+                    "repositories are not ranked by available issues because that scope is not completely synced; rerun to continue, or run: {sync}"
+                ));
+            }
+            None => {
+                // What `--explain` forecasts for that sync's own run.
+                let sync_options = ListingOptions {
+                    sync: true,
+                    limit: 1,
+                    ..ListingOptions::default()
+                };
+                let next_run = self
+                    .explain_within(
+                        program_slug,
+                        &available_filter(),
+                        sync_options,
+                        self.config.max_requests,
+                    )?
+                    .next_run;
+                let cost = match next_run.and_then(|run| run.requests.map(|n| (n, run.bound))) {
+                    Some((requests, bound)) => {
+                        let noun = if requests == 1 { "request" } else { "requests" };
+                        match bound {
+                            Bound::Exact => format!("{requests} {noun}"),
+                            Bound::AtMost => format!("at most {requests} {noun}"),
+                            Bound::AtLeast => format!("{requests} or more requests"),
+                            Bound::About | Bound::Unknown => format!("about {requests} {noun}"),
+                        }
+                    }
+                    None => "1 request per 100 available issues".to_owned(),
+                };
+                warnings.push(format!(
+                    "available-issue counts are unknown until that scope is synced; run: {sync} ({cost})"
+                ));
+            }
+        }
+        Availability::annotate(rollup.as_ref(), &mut data);
+        // Wave's search is a loose filter in its own sort order, so a search
+        // without a sort key ranks its matches by name here.
+        match (order, options.search()) {
+            (Some(order), _) => repos::sort(&mut data, order),
+            (None, Some(search)) => repos::sort_by_name_match(&mut data, search),
+            (None, None) => {}
+        }
+        let total = data.len() as u64;
+        let offset = usize::try_from(u64::from(options.page - 1) * u64::from(options.limit))
+            .unwrap_or(usize::MAX);
+        Ok(RepoListing {
+            data: data
+                .into_iter()
+                .skip(offset)
+                .take(options.limit as usize)
+                .collect(),
+            as_of: catalogue.as_of,
+            partial,
+            warnings,
+            total,
+            total_exact,
+        })
+    }
+
+    /// Every repository matching the options' search and languages. Wave pins
+    /// some repositories ahead of its `sortBy` key, so no upstream page is a
+    /// globally sorted one: all of them are fetched and cached together for
+    /// the listing TTL, independent of sort, limit, and page.
+    fn repo_catalogue(
+        &mut self,
+        program_id: &str,
+        options: &RepoOptions,
+    ) -> Result<Refresh<RepoCatalogue>> {
+        let mut query = RepoQuery {
+            search: options.search().map(str::to_owned),
+            languages: repo_languages(&options.languages),
+            // The key only fixes the fetch order: the busiest repositories
+            // come first, should the budget run out before the last page.
+            sort: Some(RepoSort::Issues),
+            limit: PAGE_LIMIT,
+            page: 1,
+        };
+        let key = |kind: &str| {
+            serde_json::to_string(&(kind, program_id, &query.search, &query.languages))
+        };
+        let (key, unfinished_key, counter_key) = (
+            key("catalogue")?,
+            key("unfinished-catalogue")?,
+            key("catalogue-generation")?,
+        );
+        // Publishing a complete catalogue also retires its progress. Read
+        // both rows together so a concurrent publication cannot hide both.
+        let snapshot = self.store.read_snapshot()?;
+        let cached: Option<Cached<RepoCatalogue>> = self.store.cached_repo_listing(&key)?;
+        let mut unfinished: Option<Cached<RepoCatalogue>> =
+            self.store.cached_repo_listing(&unfinished_key)?;
+        snapshot.commit()?;
+        let now = Utc::now();
+        let ttl = self.config.listing_ttl;
+        // How the fetch of this run ended, if it ran.
+        let mut ended = None;
+        let as_of = cached.as_ref().map(|value| value.fetched_at);
+        let complete_generation = cached.as_ref().map(|value| value.data.generation);
+        // Pages fetched within one TTL by a refresh later than the complete
+        // catalogue belong to the same listing, so a budget-limited fetch
+        // continues instead of starting over.
+        let continues = |progress: &Cached<RepoCatalogue>| {
+            options.freshness != Freshness::Fresh
+                && !is_stale(Some(progress.fetched_at), ttl, now)
+                && complete_generation.is_none_or(|complete| progress.data.generation > complete)
+        };
+        // An online run finishes such a refresh even within the TTL of the
+        // complete catalogue it supersedes.
+        let unfinished_refresh =
+            options.freshness != Freshness::Offline && unfinished.as_ref().is_some_and(&continues);
+        if options.freshness.allows_fetch(as_of, ttl, now) || unfinished_refresh {
+            let resumed = unfinished
+                .take_if(|progress| continues(progress))
+                .map(|progress| (progress.data, progress.fetched_at));
+            let (mut catalogue, started_at) = match resumed {
+                Some(resumed) => resumed,
+                None => {
+                    let generation = self.store.next_repo_generation(
+                        &counter_key,
+                        [&key, &unfinished_key],
+                        now,
+                    )?;
+                    let fresh = RepoCatalogue {
+                        generation,
+                        ..RepoCatalogue::default()
+                    };
+                    (fresh, now)
+                }
+            };
+            let mut seen: HashSet<String> =
+                catalogue.data.iter().filter_map(repo_identity).collect();
+            let mut idle_pages = 0;
+            let end = loop {
+                query.page = catalogue.pages + 1;
+                let Some(result) = self.request(|source| source.program_repos(program_id, &query))
+                else {
+                    break Ok(CatalogueEnd::Budget);
+                };
+                let page = match result {
+                    Ok(page) => page,
+                    Err(error) => break Err(error),
+                };
+                self.store
+                    .save_repo_ids(program_id, &page.data, Utc::now())?;
+                let listed = catalogue.data.len();
+                // Wave can move a repository to a later page between requests.
+                for record in page.data {
+                    if repo_identity(&record).is_none_or(|id| seen.insert(id)) {
+                        catalogue.data.push(record);
+                    }
+                }
+                catalogue.total = page.total.or(catalogue.total);
+                catalogue.pages += 1;
+                let short = catalogue
+                    .total
+                    .is_some_and(|total| (catalogue.data.len() as u64) < total);
+                if page.next_cursor.is_none() {
+                    break Ok(if short {
+                        CatalogueEnd::Short
+                    } else {
+                        CatalogueEnd::Complete
+                    });
+                }
+                if catalogue.data.len() > listed {
+                    idle_pages = 0;
+                } else if catalogue.total.is_some() && !short {
+                    // Wave's count is reached; its extra pages repeat it.
+                    break Ok(CatalogueEnd::Complete);
+                } else {
+                    // Later pages may still hold the missing repositories,
+                    // but a listing that never ends must stop.
+                    idle_pages += 1;
+                    if idle_pages == REPO_IDLE_PAGES {
+                        break Ok(CatalogueEnd::Idle);
+                    }
+                }
+            };
+            if matches!(end, Ok(CatalogueEnd::Complete)) {
+                let published = self.store.publish_repo_catalogue(
+                    &key,
+                    &unfinished_key,
+                    catalogue.generation,
+                    catalogue,
+                    started_at,
+                )?;
+                return Ok(Refresh::fetched(published.data, published.fetched_at));
+            }
+            if catalogue.pages > 0 {
+                self.store
+                    .save_repo_progress(&unfinished_key, &catalogue, started_at)?;
+                unfinished = Some(Cached {
+                    data: catalogue,
+                    fetched_at: started_at,
+                });
+            }
+            ended = Some(end?);
+        }
+        let budget = ended == Some(CatalogueEnd::Budget);
+        // Pages that listed nothing still show a refresh that ran.
+        let progress = unfinished.filter(|progress| progress.data.pages > 0);
+        // Whether this run saved that progress, so a rerun continues it.
+        let resumable = ended.is_some() && progress.is_some();
+        // --fresh always starts over, so only a plain rerun resumes.
+        let rerun = if options.freshness == Freshness::Fresh {
+            "rerun without --fresh"
+        } else {
+            "rerun"
+        };
+        // Why the fetch stopped; `covered` says the listing holds only these.
+        let stopped = |progress: &Cached<RepoCatalogue>, covered: bool| {
+            let listed = progress.data.data.len();
+            let of_total = progress
+                .data
+                .total
+                .map_or_else(String::new, |total| format!(" of {total}"));
+            let covered = if covered {
+                format!("; sorting and paging cover only those {listed}")
+            } else {
+                String::new()
+            };
+            match ended {
+                Some(CatalogueEnd::Idle) => format!(
+                    "Wave listed {REPO_IDLE_PAGES} pages in a row without a new repository but reports more after listing {listed} repositories{covered}; {rerun} to continue"
+                ),
+                Some(CatalogueEnd::Short) => format!(
+                    "Wave counts {} matching repositories but listed {listed}{covered}; its pages may have shifted during the fetch, so rerun with --fresh to list them again",
+                    progress.data.total.unwrap_or_default()
+                ),
+                _ => format!(
+                    "request budget reached after listing {listed}{of_total} repositories{covered}; {rerun} to continue, or raise --max-requests"
+                ),
+            }
+        };
+        // A complete catalogue, even a stale one, beats an unfinished fetch.
+        if cached.is_none() {
+            if let Some(progress) = progress {
+                let listed = progress.data.data.len();
+                let of_total = progress
+                    .data
+                    .total
+                    .map_or_else(String::new, |total| format!(" of {total}"));
+                let mut warnings = Vec::new();
+                if resumable {
+                    warnings.push(stopped(&progress, true));
+                } else {
+                    if budget {
+                        warnings.push(
+                            "request budget reached before refreshing repository listing".into(),
+                        );
+                    }
+                    warnings.push(format!(
+                        "only {listed}{of_total} repositories of an unfinished listing are cached; sorting and paging cover only those {listed}"
+                    ));
+                }
+                return Ok(Refresh {
+                    data: RepoCatalogue {
+                        unfinished: true,
+                        ..progress.data
+                    },
+                    as_of: Some(progress.fetched_at),
+                    partial: true,
+                    warnings,
+                });
+            }
+        }
+        let mut listing = cached_value(
+            cached,
+            RepoCatalogue::default(),
+            budget,
+            "repository listing",
+            ttl,
+            now,
+        );
+        if let Some(progress) = progress.filter(|_| resumable) {
+            // The older complete catalogue stands in until the refresh ends.
+            listing.partial = true;
+            if !budget {
+                listing.warnings.push(
+                    "the repository listing refresh did not finish; serving the previous listing"
+                        .into(),
+                );
+            }
+            listing.warnings.push(format!(
+                "the unfinished refresh: {}",
+                stopped(&progress, false)
+            ));
+        }
+        Ok(listing)
     }
 
     /// Learn the UUID of a single `--repo` so the listing can push `repoId`
@@ -586,11 +1105,153 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok((None, false))
     }
 
+    /// The plan of a listing and what its next run would cost, from the cache
+    /// alone: this never makes a request.
     pub fn explain(
         &self,
         program_slug: &str,
         filter: &Filter,
         options: ListingOptions,
+    ) -> Result<Plan> {
+        self.explain_within(program_slug, filter, options, self.remaining())
+    }
+
+    /// [`Self::explain`] for `--explain`: a scoped sync whose size the cache
+    /// does not know is measured with the `limit=1` probe its full sync would
+    /// send anyway, after the program record and `--repo` lookup that scope
+    /// needs when they are not cached. All of it is stored, so the next run
+    /// does not repeat these requests; for an empty scope the probe already
+    /// is the sync. Returns the plan and any warnings.
+    pub fn explain_measured(
+        &mut self,
+        program_slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<(Plan, Vec<String>)> {
+        // The explained run starts with this budget, whatever is spent here.
+        let budget = self.remaining();
+        let spent_before = (self.calls, self.source.remaining_requests());
+        let mut measured = Measured::default();
+        let mut warnings = Vec::new();
+        let mut plan = self.explain_within(program_slug, filter, options, budget)?;
+        // A bound from a broader scope can be far above the real size.
+        let unsized_full = |plan: &Plan| {
+            options.freshness != Freshness::Offline
+                && plan.mode == Mode::ScopedSync
+                && plan.next_sync == Some(NextSync::Full)
+                && matches!(plan.estimate_basis, None | Some(EstimateBasis::UpperBound))
+        };
+        if unsized_full(&plan) {
+            let slug = program_slug.trim().to_ascii_lowercase();
+            let resolved =
+                self.resolve_scope(&slug, filter, options, &mut measured, &mut warnings)?;
+            // The program or repository may select a scope that is already
+            // cached or sized.
+            plan = self.explain_within(program_slug, filter, options, budget)?;
+            // A budget too small for the lookup here may still afford it in
+            // the run, which would then sync another scope.
+            let lookup_deferred =
+                measured.repo_lookup == 0 && plan.next_run.is_some_and(|run| run.repo_lookup > 0);
+            if resolved && unsized_full(&plan) && !lookup_deferred {
+                self.measure_scope(&plan, &mut measured, &mut warnings)?;
+                plan = self.explain_within(program_slug, filter, options, budget)?;
+                if measured.probe && unsized_full(&plan) {
+                    warnings.push("Wave did not report the size of this scope".into());
+                }
+            }
+            measured.requests = match (spent_before.1, self.source.remaining_requests()) {
+                (Some(before), Some(after)) => before.saturating_sub(after),
+                _ => self.calls - spent_before.0,
+            };
+        }
+        plan.measured = (measured.requests > 0).then_some(measured);
+        Ok((plan, warnings))
+    }
+
+    /// Fetch what selects a never-synced scope, as a listing run does first:
+    /// the program record when none is cached, then the `--repo` UUID. A
+    /// failed program fetch becomes a warning; `false` then says the scope is
+    /// still unknown and cannot be probed.
+    fn resolve_scope(
+        &mut self,
+        slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+        measured: &mut Measured,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool> {
+        if self.store.cached_program(slug)?.is_none() {
+            match self.program(slug, Freshness::Default) {
+                Ok(program) if program.data.is_null() => warnings.push(
+                    "request budget reached before the program record; the scope was not measured"
+                        .into(),
+                ),
+                Ok(_) => measured.program = true,
+                Err(error) => warnings.push(format!("could not measure this scope: {error:#}")),
+            }
+        }
+        let Some(program) = self.store.cached_program(slug)? else {
+            return Ok(false);
+        };
+        let program_id = record_id(&program.data)?.to_owned();
+        let calls = self.calls;
+        let resolution = self.resolve_repo(&program_id, slug, filter, options.freshness);
+        measured.repo_lookup = self.calls - calls;
+        warnings.extend(resolution?);
+        Ok(true)
+    }
+
+    /// Send the size probe of the explained scope and store its result, under
+    /// the scope lock like the sync that will reuse it.
+    fn measure_scope(
+        &mut self,
+        plan: &Plan,
+        measured: &mut Measured,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let key = scope_key(plan)?;
+        let Some(_guard) = self.store.lock_scope(&key, SCOPE_LOCK_WAIT)? else {
+            warnings
+                .push("another process is syncing this scope; its size was not measured".into());
+            return Ok(());
+        };
+        let mut state = self.store.scope_state(&key)?.unwrap_or_default();
+        let now = Utc::now();
+        // Another process may have probed or started the sync meanwhile.
+        if state.run.is_some() || !is_stale(state.probed_at, self.config.listing_ttl, now) {
+            return Ok(());
+        }
+        match self.probe_scope(&plan.remote, &mut state) {
+            Some(Ok(page)) => {
+                measured.probe = true;
+                if empty_scope(&page) && state.as_of.is_none() {
+                    // As in `sync_scope`, this probe is the whole sync of an
+                    // empty, never-synced scope; the run would otherwise
+                    // fetch it again. Explain never replaces synced rows.
+                    state.probed_at = None;
+                    state.run = Some(Scan::new(ScanKind::Full, &state));
+                    self.apply_page(&key, &plan.remote, page, &mut state, None, now)?;
+                } else {
+                    self.store.save_scope_state(&key, &state, now)?;
+                }
+            }
+            Some(Err(error)) => {
+                warnings.push(format!("could not measure this scope: {error:#}"));
+            }
+            None => warnings.push(
+                "request budget reached before the size probe; the scope was not measured".into(),
+            ),
+        }
+        Ok(())
+    }
+
+    /// `budget` is what the explained run may spend.
+    fn explain_within(
+        &self,
+        program_slug: &str,
+        filter: &Filter,
+        options: ListingOptions,
+        budget: u64,
     ) -> Result<Plan> {
         options.validate()?;
         let snapshot = self.store.read_snapshot()?;
@@ -604,8 +1265,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut plan = self.plan(program_key, repo_id.clone(), filter, options)?;
         let key = scope_key(&plan)?;
         let initial = self.store.scope_state(&key)?.unwrap_or_default();
+        let now = Utc::now();
         match plan.mode {
-            Mode::ScopedSync => plan.estimated_requests = initial.estimated_requests,
+            Mode::ScopedSync => {
+                if let Some((pages, issues, basis)) = self.scope_size(&key, &plan, &initial, now)? {
+                    plan.estimated_requests = Some(pages);
+                    plan.estimated_issues = issues;
+                    plan.estimate_basis = Some(basis);
+                }
+            }
             Mode::Passthrough => options.describe_passthrough(filter, &mut plan),
         }
         plan.all = options.all;
@@ -613,7 +1281,6 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
         // Mirror `list` without requests: which cache would answer, and
         // whether this run would have to fetch listing pages first.
-        let now = Utc::now();
         let (key, state) = self
             .offline_listing(&plan, &initial, options.freshness)?
             .unwrap_or((key, initial));
@@ -639,42 +1306,153 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     now,
                 )?,
         );
-        let fetches = options.freshness != Freshness::Offline
-            && self.needs_sync(&key, &plan, &state, filter, options, now)?;
+        let online = options.freshness != Freshness::Offline;
+        let fetches = online && self.needs_sync(&key, &plan, &state, filter, options, now)?;
+        // Mirror `list`: the program record comes first, then `resolve_repo`
+        // spends at least one search request on a single `--repo` without a
+        // cached UUID when that is affordable.
+        let program_request = options.freshness.allows_fetch(
+            program.as_ref().map(|cached| cached.fetched_at),
+            self.config.program_ttl,
+            now,
+        );
+        let mut remaining = budget.saturating_sub(u64::from(program_request));
+        let mut repos = filter.repos.iter();
+        let repo_lookup = online
+            && repos.next().is_some_and(|first| {
+                repos.all(|name| name.eq_ignore_ascii_case(first))
+                    && remaining >= REPO_LOOKUP_MIN_BUDGET
+            })
+            && self
+                .store
+                .repo_id(program_id.unwrap_or(&slug), &filter.repos[0])?
+                .is_none();
+        remaining -= u64::from(repo_lookup);
+        let mut next_run = NextRun {
+            requests: None,
+            bound: if repo_lookup {
+                Bound::About
+            } else {
+                Bound::Exact
+            },
+            program: u64::from(program_request),
+            repo_lookup: u64::from(repo_lookup),
+            probe: 0,
+            pages: Some(0),
+            github: None,
+        };
         plan.next_sync = Some(match plan.mode {
             _ if !fetches => NextSync::Cached,
-            Mode::Passthrough => NextSync::Pages,
-            Mode::ScopedSync => {
-                let program_request = options.freshness.allows_fetch(
-                    program.as_ref().map(|cached| cached.fetched_at),
-                    self.config.program_ttl,
-                    now,
-                );
-                let mut remaining = self.remaining().saturating_sub(u64::from(program_request));
-                // Mirror `resolve_repo`: a single `--repo` without a cached
-                // UUID spends at least one search request when affordable.
-                let mut repos = filter.repos.iter();
-                let repo_lookup = repos.next().is_some_and(|first| {
-                    repos.all(|name| name.eq_ignore_ascii_case(first))
-                        && remaining >= REPO_LOOKUP_MIN_BUDGET
+            Mode::Passthrough => {
+                // Only the pages still missing for the requested window: a
+                // resumable listing continues after the rows it holds. A
+                // local recheck can drop a row and cost one more page.
+                let held = self.passthrough_held(&key, &state, filter, options, now)?;
+                next_run.pages = plan.estimated_requests.map(|_| {
+                    options
+                        .target(filter)
+                        .saturating_sub(held)
+                        .div_ceil(u64::from(PAGE_LIMIT))
                 });
-                if repo_lookup
-                    && self
-                        .store
-                        .repo_id(program_id.unwrap_or(&slug), &filter.repos[0])?
-                        .is_none()
-                {
-                    remaining -= 1;
-                }
+                next_run.bound = Bound::About;
+                NextSync::Pages
+            }
+            Mode::ScopedSync => {
                 let next = self.next_scope_sync(&state, options, remaining, now);
-                if next == NextSync::Full {
-                    plan.page_budget = Some(remaining.saturating_sub(1));
+                // Recently updated pages only: usually one or two.
+                let recent_pages = (Some(1), Bound::AtLeast);
+                let (pages, bound) = match next {
+                    NextSync::Full => {
+                        let probe = is_stale(state.probed_at, self.config.listing_ttl, now);
+                        next_run.probe = u64::from(probe);
+                        remaining = remaining.saturating_sub(u64::from(probe));
+                        plan.page_budget = Some(remaining);
+                        let bound = match plan.estimate_basis {
+                            Some(EstimateBasis::UpperBound) => Bound::AtMost,
+                            _ => Bound::About,
+                        };
+                        (plan.estimated_requests, bound)
+                    }
+                    NextSync::Resume => match &state.run {
+                        Some(run) if run.kind != ScanKind::Incremental => {
+                            let fetched = run.position.max(0) as u64;
+                            let pages = state.total.map(|total| {
+                                total
+                                    .saturating_sub(fetched)
+                                    .div_ceil(u64::from(PAGE_LIMIT))
+                            });
+                            (pages, Bound::About)
+                        }
+                        _ => recent_pages,
+                    },
+                    _ => recent_pages,
+                };
+                next_run.bound = bound;
+                // A probe that finds the scope empty completes the sync;
+                // without one, even the last rows take a page request.
+                next_run.pages = pages.map(|pages| pages.max(u64::from(next_run.probe == 0)));
+                if let Some(pages) =
+                    pages.filter(|pages| bound != Bound::AtLeast && *pages > remaining)
+                {
+                    // Like the hint in `sync_scope`'s budget error: what
+                    // precedes the pages, with a probe, and 5% spare.
+                    let before =
+                        next_run.program + next_run.repo_lookup + u64::from(next == NextSync::Full);
+                    plan.suggested_max_requests =
+                        Some((before + pages + pages.div_ceil(20)).next_multiple_of(10));
                 }
                 next
             }
         });
+        match next_run.pages {
+            Some(pages) => {
+                next_run.requests =
+                    Some(next_run.program + next_run.repo_lookup + next_run.probe + pages);
+            }
+            None => next_run.bound = Bound::Unknown,
+        }
+        plan.next_run = Some(next_run);
         snapshot.commit()?;
         Ok(plan)
+    }
+
+    /// The pages and issue total of a scope's full sync as far as the cache
+    /// knows them without a request: from its own probe, from the total a
+    /// page listing of the same query recorded, or else bounded by the
+    /// smallest total among broader cached scopes.
+    fn scope_size(
+        &self,
+        key: &str,
+        plan: &Plan,
+        state: &ScopeState,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(u64, Option<u64>, EstimateBasis)>> {
+        if let Some(pages) = state.estimated_requests {
+            let basis = if is_stale(state.probed_at, self.config.listing_ttl, now) {
+                EstimateBasis::Scope
+            } else {
+                EstimateBasis::Probe
+            };
+            return Ok(Some((pages, state.total, basis)));
+        }
+        let twin = serde_json::to_string(&(Mode::Passthrough, &plan.remote))?;
+        let mut size = self
+            .store
+            .scope_state(&twin)?
+            .and_then(|twin| twin.total)
+            .map(|total| (total, EstimateBasis::Listing));
+        if size.is_none() {
+            for (other, cached) in self.store.listing_scopes()? {
+                let Some(total) = cached.total.filter(|_| other != key) else {
+                    continue;
+                };
+                let (_, query): (Mode, RemoteQuery) = serde_json::from_str(&other)?;
+                if query.covers(&plan.remote) && size.is_none_or(|(least, _)| total < least) {
+                    size = Some((total, EstimateBasis::UpperBound));
+                }
+            }
+        }
+        Ok(size.map(|(total, basis)| (total.div_ceil(u64::from(PAGE_LIMIT)), Some(total), basis)))
     }
 
     /// The scan `sync_scope` would start or continue, before its probe.
@@ -712,6 +1490,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     ) -> Result<Listing> {
         options.validate()?;
         let program = self.program(program_slug, options.freshness)?;
+        self.list_with_program(program_slug, program, filter, options)
+    }
+
+    /// [`Self::list`] with the program record its run already resolved.
+    fn list_with_program(
+        &mut self,
+        program_slug: &str,
+        program: Refresh<Value>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<Listing> {
         if program.data.is_null() {
             return Ok(Listing {
                 data: Vec::new(),
@@ -719,8 +1508,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 partial: true,
                 warnings: program.warnings,
                 total: 0,
-                total_exact: filter.search.is_none(),
+                total_exact: false,
                 plan: self.explain(program_slug, filter, options)?,
+                held: None,
             });
         }
         let program_id = record_id(&program.data)?;
@@ -833,13 +1623,18 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 ));
             }
         }
-        partial |= as_of.is_none()
+        // Whether the served rows miss part of the scope, whatever else made
+        // the result partial (a program refresh, a busy lock).
+        let unread = as_of.is_none()
+            || (reused_cache && state.run.is_some())
             || match plan.mode {
                 Mode::ScopedSync => state.run.is_some(),
                 Mode::Passthrough => {
                     state.run.is_some() && (matches.len() as u64) < options.target(filter)
                 }
             };
+        partial |= unread;
+        let mut deferred = false;
 
         if partial
             && filter.search.is_some()
@@ -863,20 +1658,32 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.describe_passthrough(filter, &mut plan);
         }
 
+        let mut held = None;
         let (data, total) = if options.new_since_last {
             if partial {
                 warnings.push("discovery was deferred until the scope sync completes".into());
+                deferred = true;
                 (Vec::new(), 0)
             } else {
                 // A learned repo UUID can tighten the remote scope. The
                 // discovery baseline still represents the same user filter.
                 let name = serde_json::to_string(&(program_id, filter.normalized()))?;
                 let ids = matches.iter().map(record_id).collect::<Result<Vec<_>>>()?;
-                let (selected, total) =
-                    self.store
-                        .discover(&name, &ids, options.offset(), options.limit, now)?;
-                matches
-                    .retain(|issue| issue["id"].as_str().is_some_and(|id| selected.contains(id)));
+                let page = self.store.discover(
+                    &name,
+                    &ids,
+                    options.offset(),
+                    options.limit,
+                    options.hold_new,
+                    now,
+                )?;
+                matches.retain(|issue| {
+                    issue["id"]
+                        .as_str()
+                        .is_some_and(|id| page.selected.contains(id))
+                });
+                let total = page.total;
+                held = options.hold_new.then_some(page);
                 (matches, total)
             }
         } else {
@@ -907,8 +1714,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial,
             warnings,
             total,
-            total_exact: filter.search.is_none() || (!partial && state.run.is_none()),
+            // Rows that miss part of the scope count a lower bound; so does an
+            // unfinished title search or a deferred discovery.
+            total_exact: !unread && !deferred && (filter.search.is_none() || state.run.is_none()),
             plan,
+            held,
         })
     }
 
@@ -1003,6 +1813,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 "results cover only the {cached} scope issues cached so far; rerun to continue the sync"
             ),
         })
+    }
+
+    /// Settles the given issues held by this listing ([`ListingOptions::hold_new`]).
+    /// Issues on other pages and those that stopped matching and matched
+    /// again since the listing stay in the queue.
+    pub fn acknowledge_new(&mut self, listing: &Listing, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(page) = &listing.held {
+            self.store.acknowledge_discovered(page, ids)?;
+        }
+        Ok(())
     }
 
     fn listing_repo_id(&self, program_id: &str, filter: &Filter) -> Result<Option<String>> {
@@ -1155,6 +1978,48 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(issues)
     }
 
+    /// The page listing a run continues instead of restarting it.
+    fn resumable_pass(state: &ScopeState, options: ListingOptions, stale: bool) -> Option<&Scan> {
+        state
+            .run
+            .as_ref()
+            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused))
+    }
+
+    /// The matching rows a page listing's next run starts from, as
+    /// [`Self::passthrough`] decides: those of a scan it resumes, else none.
+    fn passthrough_held(
+        &self,
+        key: &str,
+        state: &ScopeState,
+        filter: &Filter,
+        options: ListingOptions,
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        let stale =
+            options
+                .freshness
+                .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
+        let Some(run) = Self::resumable_pass(state, options, stale) else {
+            return Ok(0);
+        };
+        let held: HashSet<String> = self
+            .store
+            .scope_issues(key, run.generation)?
+            .iter()
+            .filter(|issue| filter.matches(issue, now))
+            .map(record_id)
+            .map(|id| id.map(str::to_owned))
+            .collect::<Result<_>>()?;
+        let held = held.len() as u64;
+        // A stale scan that already holds the window restarts.
+        Ok(if stale && held >= options.target(filter) {
+            0
+        } else {
+            held
+        })
+    }
+
     fn passthrough(
         &mut self,
         key: &str,
@@ -1177,11 +2042,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let mut data_version = self.store.data_version()?;
         let mut matched = HashSet::new();
-        let resumable = state
-            .run
-            .as_ref()
-            .filter(|run| options.freshness != Freshness::Fresh && (!stale || run.paused));
-        let restart = if let Some(run) = resumable {
+        let restart = if let Some(run) = Self::resumable_pass(state, options, stale) {
             add_matches(&mut matched, self.store.scope_issues(key, run.generation)?)?;
             // Resume a budget-limited search across TTL expiry only if it needs more rows.
             stale && matched.len() as u64 >= target
@@ -1267,36 +2128,46 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .is_none_or(|estimate| estimate < self.remaining());
             let mut kind = ScanKind::Incremental;
             if mandatory_full || auto_full {
-                let probe = RemoteQuery {
-                    limit: 1,
-                    ..remote.clone()
+                // The probe only sizes the scan. One that `--explain` or a
+                // run the budget stopped has stored, and no scan has used, is
+                // not repeated while it is as current as a cached listing.
+                let probed = if is_stale(state.probed_at, self.config.listing_ttl, now) {
+                    let Some(result) = self.probe_scope(remote, state) else {
+                        return Ok(false);
+                    };
+                    Some(result?)
+                } else {
+                    None
                 };
-                let Some(result) = self.request(|source| source.issues_page(&probe, None)) else {
-                    return Ok(false);
-                };
-                let page = result?;
-                state.total = page.total;
-                state.estimated_requests = page
-                    .total
-                    .map(|total| total.div_ceil(u64::from(PAGE_LIMIT)));
                 let remaining = self.remaining();
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
-                        let spent = self.config.max_requests.saturating_sub(remaining);
+                        // Leave room for a probe again in case the rerun
+                        // comes after the stored one has expired.
+                        let before = self.config.max_requests.saturating_sub(remaining)
+                            + u64::from(probed.is_none());
                         let suggested =
-                            (spent + estimate + estimate.div_ceil(20)).next_multiple_of(10);
-                        bail!(
-                            "scope needs about {estimate} page requests after the probe, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally), or narrow with --repo OWNER/REPO"
-                        );
+                            (before + estimate + estimate.div_ceil(20)).next_multiple_of(10);
+                        let after = if probed.is_some() {
+                            " after the probe"
+                        } else {
+                            ""
+                        };
+                        return Err(ScopeOverBudget(format!(
+                            "scope needs about {estimate} page requests{after}, with {remaining} remaining; rerun once with --max-requests {suggested} (later runs sync incrementally)"
+                        ))
+                        .into());
                     }
                     Some(estimate) if estimate > remaining => {}
-                    _ => kind = ScanKind::Full,
+                    _ => {
+                        kind = ScanKind::Full;
+                        // A later full sync measures the scope again.
+                        state.probed_at = None;
+                    }
                 }
-                if kind == ScanKind::Full
-                    && page.total == Some(0)
-                    && page.data.is_empty()
-                    && page.next_cursor.is_none()
+                if let Some(page) =
+                    probed.filter(|page| kind == ScanKind::Full && empty_scope(page))
                 {
                     state.run = Some(Scan::new(kind, state));
                     self.apply_page(key, remote, page, state, None, now)?;
@@ -1337,6 +2208,28 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             self.apply_page(key, remote, result?, state, cutoff, request_started_at)?;
         }
         Ok(true)
+    }
+
+    /// Send the `limit=1` request that sizes a scope before its full sync and
+    /// record the result in `state`. `None` when the budget is spent.
+    fn probe_scope(
+        &mut self,
+        remote: &RemoteQuery,
+        state: &mut ScopeState,
+    ) -> Option<Result<Page<Value>>> {
+        let probe = RemoteQuery {
+            limit: 1,
+            ..remote.clone()
+        };
+        let result = self.request(|source| source.issues_page(&probe, None))?;
+        if let Ok(page) = &result {
+            state.total = page.total;
+            state.estimated_requests = page
+                .total
+                .map(|total| total.div_ceil(u64::from(PAGE_LIMIT)));
+            state.probed_at = Some(Utc::now());
+        }
+        Some(result)
     }
 
     fn apply_page(
@@ -1434,6 +2327,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     }
 }
 
+/// A program repository's identity across upstream pages.
+fn repo_identity(record: &Value) -> Option<String> {
+    [&record["repo"]["id"], &record["id"]]
+        .into_iter()
+        .find_map(|id| id.as_str().filter(|id| !id.is_empty()))
+        .map(str::to_owned)
+}
+
 fn lookup_refresh(data: Option<Value>, program: Refresh<Value>) -> Refresh<Option<Value>> {
     Refresh {
         data,
@@ -1441,6 +2342,11 @@ fn lookup_refresh(data: Option<Value>, program: Refresh<Value>) -> Refresh<Optio
         partial: program.partial,
         warnings: program.warnings,
     }
+}
+
+/// A probe that found nothing is already the complete scan of its scope.
+fn empty_scope(page: &Page<Value>) -> bool {
+    page.total == Some(0) && page.data.is_empty() && page.next_cursor.is_none()
 }
 
 fn scope_key(plan: &Plan) -> Result<String> {
@@ -1540,6 +2446,339 @@ fn valid_repo_part(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+#[cfg(test)]
+mod repo_progress_tests {
+    use super::*;
+    use crate::store::TempDb;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    /// Wave with the second catalogue page only; records requested pages.
+    struct Source(RefCell<Vec<u32>>);
+
+    impl WaveSource for Source {
+        fn program(&self, _: &str) -> Result<Value> {
+            bail!("the program record is cached")
+        }
+
+        fn waves(&self, _: &str, _: u32) -> Result<Vec<Value>> {
+            bail!("no waves endpoint")
+        }
+
+        fn issues_page(&self, _: &RemoteQuery, _: Option<&str>) -> Result<Page<Value>> {
+            bail!("no issue listing")
+        }
+
+        fn issue(&self, _: &str) -> Result<Option<Value>> {
+            bail!("no single-issue endpoint")
+        }
+
+        fn program_repos(&self, _: &str, query: &RepoQuery) -> Result<Page<Value>> {
+            self.0.borrow_mut().push(query.page);
+            Ok(Page {
+                data: vec![repo("other/repo")],
+                total: Some(2),
+                next_cursor: None,
+            })
+        }
+    }
+
+    fn repo(name: &str) -> Value {
+        json!({ "id": format!("program-repo-{name}"), "issueCount": 1, "repo": { "gitHubRepoFullName": name } })
+    }
+
+    fn names(listing: &RepoListing) -> Vec<&str> {
+        listing
+            .data
+            .iter()
+            .filter_map(|record| record["repo"]["gitHubRepoFullName"].as_str())
+            .collect()
+    }
+
+    fn catalogue_key(kind: &str) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            kind,
+            "program",
+            None::<String>,
+            Vec::<String>::new(),
+        ))?)
+    }
+
+    /// Two connections to a cache with only the first page of refresh 1.
+    fn in_progress(db: &TempDb, now: DateTime<Utc>) -> Result<(Store, Store)> {
+        let reader = Store::open(db.path())?;
+        let writer = Store::open(db.path())?;
+        reader.save_program("stellar", &json!({"id": "program"}), now)?;
+        let progress = RepoCatalogue {
+            data: vec![repo("first/repo")],
+            total: Some(2),
+            pages: 1,
+            generation: 1,
+            ..RepoCatalogue::default()
+        };
+        reader.save_repo_progress(&catalogue_key("unfinished-catalogue")?, &progress, now)?;
+        Ok((reader, writer))
+    }
+
+    fn finish_refresh(writer: &Store, generation: u64, now: DateTime<Utc>) -> Result<()> {
+        let mut other = repo("other/repo");
+        other["issueCount"] = json!(2);
+        let complete = RepoCatalogue {
+            data: vec![repo("first/repo"), other],
+            total: Some(2),
+            pages: 2,
+            generation,
+            ..RepoCatalogue::default()
+        };
+        writer.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &catalogue_key("unfinished-catalogue")?,
+            generation,
+            complete,
+            now,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_reader_keeps_the_prefix_when_a_catalogue_is_published_between_reads() -> Result<()> {
+        let db = TempDb::new("repo-refresh")?;
+        let (mut reader, writer) = in_progress(&db, Utc::now())?;
+        let mut reads = 0;
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "repo_listings",
+                column_name: "raw_json",
+            } = ctx.action
+            {
+                reads += 1;
+                if reads == 2 {
+                    // The first SELECT saw no complete catalogue. Remove
+                    // the prefix just before the second SELECT reads it.
+                    finish_refresh(&writer, 1, Utc::now()).unwrap();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let options = RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        };
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
+        let prefix = engine.ranked_repos("stellar", &options)?;
+        assert_eq!(names(&prefix), ["first/repo"]);
+        assert!(prefix.partial && !prefix.total_exact);
+        let complete = engine.ranked_repos("stellar", &options)?;
+        assert_eq!(names(&complete), ["other/repo", "first/repo"]);
+        assert!(!complete.partial && complete.total_exact);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_refresh_pages_over_the_newer_catalogue_that_won_publication() -> Result<()> {
+        // The other process can resume the very same checkpoint, with
+        // the same start time, or start a separate refresh.
+        for generation in [1, 2] {
+            check_publication(generation)?;
+        }
+        Ok(())
+    }
+
+    fn check_publication(generation: u64) -> Result<()> {
+        let db = TempDb::new("repo-refresh")?;
+        let published = Utc::now();
+        let started = published - TimeDelta::seconds(generation as i64 - 1);
+        let (mut reader, writer) = in_progress(&db, started)?;
+        // Publish just before the reader executes its conditional write.
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Insert {
+                table_name: "repo_listings",
+            } = ctx.action
+            {
+                finish_refresh(&writer, generation, published).unwrap();
+            }
+            Authorization::Allow
+        }))?;
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
+        let mut options = RepoOptions {
+            limit: 1,
+            ..RepoOptions::default()
+        };
+        // The two refreshes disagree on which repository ranks first.
+        let first = engine.ranked_repos("stellar", &options)?;
+        options.page = 2;
+        let second = engine.ranked_repos("stellar", &options)?;
+        assert_eq!(*source.0.borrow(), [2]);
+        assert_eq!(names(&first), ["other/repo"], "generation {generation}");
+        assert_eq!(names(&second), ["first/repo"]);
+        assert_eq!(first.as_of, second.as_of);
+        assert_eq!(
+            first.as_of.unwrap().timestamp_millis(),
+            published.timestamp_millis()
+        );
+        Ok(())
+    }
+
+    /// A complete catalogue of refresh 1 and the progress of refresh
+    /// `generation`, all written in the same millisecond, as a fast run or a
+    /// clock that steps back produces.
+    fn tied_rows(generation: u64) -> Result<(Store, String)> {
+        let store = Store::memory()?;
+        let now = Utc::now();
+        store.save_program("stellar", &json!({ "id": "program" }), now)?;
+        let complete = RepoCatalogue {
+            data: vec![repo("old/repo")],
+            total: Some(1),
+            pages: 1,
+            generation: 1,
+            ..RepoCatalogue::default()
+        };
+        let progress_key = catalogue_key("unfinished-catalogue")?;
+        store.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &progress_key,
+            complete.generation,
+            complete,
+            now,
+        )?;
+        let progress = RepoCatalogue {
+            data: vec![repo("new/repo")],
+            total: Some(2),
+            pages: 1,
+            generation,
+            ..RepoCatalogue::default()
+        };
+        store.save_repo_progress(&progress_key, &progress, now)?;
+        Ok((store, progress_key))
+    }
+
+    #[test]
+    fn repos_reads_and_refreshes_a_cached_wave_page_by_program_id() -> Result<()> {
+        let mut store = Store::memory()?;
+        // Pin the original cache key and payload independently of today's serializers.
+        let key = r#"["program",{"search":"repo","languages":["rust"],"sort":"issues","limit":1,"page":2}]"#;
+        let old = json!({"data": [repo("old/repo")], "total": 3, "has_next": true});
+        store.save_repo_listing(key, &old, Utc::now())?;
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        let query = RepoQuery {
+            search: Some(" repo ".into()),
+            languages: vec!["Rust".into(), " rust ".into()],
+            sort: Some(RepoSort::Issues),
+            limit: 1,
+            page: 2,
+        };
+        let cached: Refresh<RepoPage> = engine.repos("program", &query, Freshness::Default)?;
+        assert_eq!(serde_json::to_value(cached.data)?, old);
+        assert!(!cached.partial);
+        let fresh = engine.repos("program", &query, Freshness::Fresh)?;
+        assert_eq!(fresh.data.data, [repo("other/repo")]);
+        assert!(!fresh.data.has_next);
+        let offline = engine.repos("program", &query, Freshness::Offline)?;
+        assert_eq!(offline.data.data, fresh.data.data);
+        assert_eq!(offline.data.total, Some(2));
+        assert_eq!(*source.0.borrow(), [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_catalogue_shorter_than_waves_count_is_never_exact() -> Result<()> {
+        let mut store = Store::memory()?;
+        let now = Utc::now();
+        store.save_program("stellar", &json!({ "id": "program" }), now)?;
+        // An earlier build stored two repositories against Wave's count of
+        // three as complete; a refresh then runs out of budget at once.
+        let short = RepoCatalogue {
+            data: vec![repo("a/repo"), repo("b/repo")],
+            total: Some(3),
+            pages: 1,
+            ..RepoCatalogue::default()
+        };
+        store.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &catalogue_key("unfinished-catalogue")?,
+            short.generation,
+            short,
+            now,
+        )?;
+        let source = Source(RefCell::default());
+        let config = EngineConfig {
+            max_requests: 0,
+            ..EngineConfig::default()
+        };
+        let listing = Engine::new(&mut store, &source, config).ranked_repos(
+            "stellar",
+            &RepoOptions {
+                freshness: Freshness::Fresh,
+                ..RepoOptions::default()
+            },
+        )?;
+        assert_eq!(names(&listing), ["a/repo", "b/repo"]);
+        assert!(listing.partial);
+        assert!(!listing.total_exact);
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_refresh_continues_whatever_the_clock_says() -> Result<()> {
+        let (mut store, progress_key) = tied_rows(2)?;
+        let source = Source(RefCell::default());
+        let listing = Engine::new(&mut store, &source, EngineConfig::default())
+            .ranked_repos("stellar", &RepoOptions::default())?;
+        assert_eq!(*source.0.borrow(), [2]);
+        assert_eq!(names(&listing), ["new/repo", "other/repo"]);
+        assert!(
+            !listing.partial && listing.total_exact,
+            "{:?}",
+            listing.warnings
+        );
+        // Finishing it cleared its own progress and replaced the catalogue.
+        assert!(store.cached_repo_listing::<Value>(&progress_key)?.is_none());
+        let complete: Option<Cached<RepoCatalogue>> =
+            store.cached_repo_listing(&catalogue_key("catalogue")?)?;
+        assert_eq!(complete.map(|complete| complete.data.generation), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_of_an_earlier_refresh_never_displaces_the_catalogue() -> Result<()> {
+        // The same refresh, or one from an earlier build without a
+        // generation: the complete catalogue is at least as new.
+        for generation in [1, 0] {
+            let (mut store, progress_key) = tied_rows(generation)?;
+            let source = Source(RefCell::default());
+            let listing = Engine::new(&mut store, &source, EngineConfig::default())
+                .ranked_repos("stellar", &RepoOptions::default())?;
+            assert!(source.0.borrow().is_empty());
+            assert_eq!(names(&listing), ["old/repo"]);
+            assert!(!listing.partial);
+            assert!(store.cached_repo_listing::<Value>(&progress_key)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_refresh_orders_after_every_stored_one() -> Result<()> {
+        let (mut store, progress_key) = tied_rows(5)?;
+        let counter = catalogue_key("catalogue-generation")?;
+        let rows = [catalogue_key("catalogue")?, progress_key];
+        let next = |store: &mut Store| {
+            store.next_repo_generation(&counter, [&rows[0], &rows[1]], Utc::now())
+        };
+        assert_eq!(next(&mut store)?, 6);
+        assert_eq!(next(&mut store)?, 7);
+        // A pruned counter still orders after the stored rows.
+        store
+            .conn
+            .execute("DELETE FROM repo_listings WHERE key = ?1", [&counter])?;
+        assert_eq!(next(&mut store)?, 6);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1669,7 +2908,9 @@ mod listing_snapshot_tests {
                 Engine::new(&mut reader, &source, config).list("stellar", &filter, options)?;
             assert_eq!(result.data, [row]);
             assert_eq!(result.partial, stale_program, "{:?}", result.warnings);
-            assert_eq!(result.total_exact, !stale_program);
+            // A complete scope counts every match, whatever the program
+            // refresh did.
+            assert!(result.total_exact);
             if stale_program {
                 assert!(result
                     .warnings
