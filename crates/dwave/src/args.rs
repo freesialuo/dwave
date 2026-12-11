@@ -190,7 +190,7 @@ pub struct IssuesArgs {
     /// result is partial. With --new-since-last they remain queued for retry.
     /// Definitively missing issues are dropped without making the result
     /// partial. Other filters keep every row and add its GitHub status.
-    /// Without a token each issue costs 2 or more requests.
+    /// Without a token a check typically takes 2 requests per issue.
     #[arg(long)]
     pub github: bool,
 

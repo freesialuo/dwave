@@ -44,7 +44,7 @@ const CACHED_AFTER_STOP: &str =
     "the GitHub check stopped before it refreshed every issue; statuses cached within the TTL answer for the rest (see github_as_of)";
 const UNAUTHENTICATED: &str = "GitHub is unauthenticated (60 requests/hour)";
 const TOKEN_HINT: &str =
-    "without a GitHub token each issue check costs 2 or more requests; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to check 100 issues per request (about 100 times cheaper)";
+    "without a GitHub token a check typically takes 2 requests per issue; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to check 100 issues per request (about 100 times cheaper)";
 
 /// A pull request linked to an issue.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -569,8 +569,8 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The GitHub requests of the check: exact with a token, and a lower
-    /// bound without one, where a long timeline takes extra pages.
+    /// GraphQL batches with a token, or an estimate for REST. A resumed
+    /// check can skip cached pages and a long timeline can take extra ones.
     pub fn requests(self) -> u64 {
         if self.authenticated {
             self.fetch.div_ceil(BATCH_SIZE as u64)
@@ -669,8 +669,8 @@ impl GitHubClient {
 
     /// The GitHub status of each issue, `None` being a Wave issue without a
     /// GitHub reference. A status cached within the TTL costs nothing; the
-    /// rest are fetched [`BATCH_SIZE`] issues per GraphQL request, or over
-    /// REST at two or more requests per issue when no token is available.
+    /// rest are fetched [`BATCH_SIZE`] issues per GraphQL request. Without
+    /// a token, REST typically takes two requests per issue.
     pub fn statuses(
         &self,
         store: &Store,

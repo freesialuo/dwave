@@ -144,7 +144,7 @@ pub struct GitHubCost {
     /// Those whose GitHub status is cached within the GitHub TTL.
     pub cached: u64,
     /// A token is available, so one request checks `batch_size` issues.
-    /// Without one, each issue takes two or more requests.
+    /// Without one, the estimate assumes two REST requests per issue.
     pub authenticated: bool,
     pub batch_size: u64,
 }

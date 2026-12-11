@@ -1255,10 +1255,11 @@ fn github_cost(plan: &Value) -> Option<String> {
         )),
         None => notes.push("the matching issues are not cached yet".into()),
     }
-    notes.push(if cost["authenticated"].as_bool() == Some(true) {
+    let authenticated = cost["authenticated"].as_bool() == Some(true);
+    notes.push(if authenticated {
         format!("{batch} issues per request")
     } else {
-        format!("no GitHub token: 2 or more requests per issue instead of 1 per {batch} issues")
+        "no GitHub token: about 2 requests per issue".into()
     });
     let wave = plan["next_run"]["requests"].as_u64();
     let budget = match (
@@ -1267,8 +1268,13 @@ fn github_cost(plan: &Value) -> Option<String> {
         plan["max_requests"].as_u64(),
     ) {
         (Some(github), Some(wave), Some(budget)) if github > 0 && github + wave > budget => {
+            let warning = if authenticated {
+                "with the Wave requests that is more than the request budget"
+            } else {
+                "the estimated total including Wave requests exceeds the request budget"
+            };
             format!(
-                "; with the Wave requests that is more than the request budget: rerun to continue, or use --max-requests {}",
+                "; {warning}: rerun to continue, or use --max-requests {}",
                 (github + wave).next_multiple_of(10)
             )
         }
@@ -1920,8 +1926,8 @@ mod tests {
             Some("0 requests (39 issues to check, 39 of them cached; 100 issues per request)")
         );
         assert_eq!(
-            github_cost(&plan(cost(json!(78), "at_least", json!(39), 0, false), 1)).as_deref(),
-            Some("78 or more requests (39 issues to check, 0 of them cached; no GitHub token: 2 or more requests per issue instead of 1 per 100 issues); with the Wave requests that is more than the request budget: rerun to continue, or use --max-requests 80")
+            github_cost(&plan(cost(json!(78), "about", json!(39), 0, false), 1)).as_deref(),
+            Some("~78 requests (39 issues to check, 0 of them cached; no GitHub token: about 2 requests per issue); the estimated total including Wave requests exceeds the request budget: rerun to continue, or use --max-requests 80")
         );
         assert_eq!(
             github_cost(&plan(cost(Value::Null, "unknown", Value::Null, 0, true), 3)).as_deref(),

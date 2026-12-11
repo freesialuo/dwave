@@ -734,13 +734,9 @@ impl<'a> App<'a> {
             cost.bound = Bound::AtMost;
         }
         if !pending.authenticated && cost.requests.is_some_and(|requests| requests > 0) {
-            // A long timeline takes more than its two requests, so only an
-            // exact count of issues gives a floor.
-            cost.bound = if cost.bound == Bound::Exact {
-                Bound::AtLeast
-            } else {
-                Bound::About
-            };
+            // REST usually reads the issue and its timeline. A missing issue
+            // or a resumed check can take fewer requests, a long timeline more.
+            cost.bound = Bound::About;
         }
         Ok(cost)
     }
@@ -1043,7 +1039,7 @@ mod tests {
             Some(_) => vec![BUDGET],
             None => vec![
                 "GitHub is unauthenticated (60 requests/hour)",
-                "without a GitHub token each issue check costs 2 or more requests; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to check 100 issues per request (about 100 times cheaper)",
+                "without a GitHub token a check typically takes 2 requests per issue; set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to check 100 issues per request (about 100 times cheaper)",
                 BUDGET,
             ],
         }

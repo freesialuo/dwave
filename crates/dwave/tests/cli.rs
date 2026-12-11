@@ -2892,12 +2892,12 @@ fn explain_states_the_github_requests_without_making_any() {
         })
     );
 
-    // Without a token the REST fallback takes two or more requests an issue.
+    // A resumed REST check may need only the last timeline page.
     let fallback = envelope(&explain(&["--json", "--group-by", "repo"], None), 0);
     assert_eq!(
         fallback["data"]["next_run"]["github"],
         json!({
-            "requests": 2, "bound": "at_least", "issues": 9, "cached": 7,
+            "requests": 2, "bound": "about", "issues": 9, "cached": 7,
             "authenticated": false, "batch_size": 100,
         })
     );
@@ -2905,6 +2905,10 @@ fn explain_states_the_github_requests_without_making_any() {
     let paged = envelope(&explain(&["--json"], None), 0);
     assert_eq!(paged["data"]["next_run"]["github"]["bound"], "about");
     assert_eq!(paged["data"]["next_run"]["github"]["requests"], 2);
+    // Checking the whole set offline still costs exactly zero.
+    let offline = envelope(&explain(&["--json", "--offline", "--all"], None), 0);
+    assert_eq!(offline["data"]["next_run"]["github"]["bound"], "exact");
+    assert_eq!(offline["data"]["next_run"]["github"]["requests"], 0);
     // Plans without --github are unchanged.
     let plain = envelope(
         &fixture.run(&["issues", "--preset", "unassigned", "--explain", "--json"]),
