@@ -751,7 +751,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             if catalogue.pages > 0 {
                 self.store
-                    .save_repo_catalogue(&unfinished_key, &catalogue, started_at)?;
+                    .save_repo_progress(&unfinished_key, &catalogue, started_at)?;
                 unfinished = Some(Cached {
                     data: catalogue,
                     fetched_at: started_at,
@@ -2508,10 +2508,9 @@ mod repo_progress_tests {
     }
 
     /// Two connections to a cache with only the first page of refresh 1.
-    fn in_progress(db: &TempDb) -> Result<(Store, Store)> {
+    fn in_progress(db: &TempDb, now: DateTime<Utc>) -> Result<(Store, Store)> {
         let reader = Store::open(db.path())?;
         let writer = Store::open(db.path())?;
-        let now = Utc::now();
         reader.save_program("stellar", &json!({"id": "program"}), now)?;
         let progress = RepoCatalogue {
             data: vec![repo("first/repo")],
@@ -2520,7 +2519,7 @@ mod repo_progress_tests {
             generation: 1,
             ..RepoCatalogue::default()
         };
-        reader.save_repo_catalogue(&catalogue_key("unfinished-catalogue")?, &progress, now)?;
+        reader.save_repo_progress(&catalogue_key("unfinished-catalogue")?, &progress, now)?;
         Ok((reader, writer))
     }
 
@@ -2547,7 +2546,7 @@ mod repo_progress_tests {
     #[test]
     fn offline_reader_keeps_the_prefix_when_a_catalogue_is_published_between_reads() -> Result<()> {
         let db = TempDb::new("repo-refresh")?;
-        let (mut reader, writer) = in_progress(&db)?;
+        let (mut reader, writer) = in_progress(&db, Utc::now())?;
         let mut reads = 0;
         reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             if let AuthAction::Read {
@@ -2581,17 +2580,26 @@ mod repo_progress_tests {
 
     #[test]
     fn a_slow_refresh_pages_over_the_newer_catalogue_that_won_publication() -> Result<()> {
+        // The other process can resume the very same checkpoint, with
+        // the same start time, or start a separate refresh.
+        for generation in [1, 2] {
+            check_publication(generation)?;
+        }
+        Ok(())
+    }
+
+    fn check_publication(generation: u64) -> Result<()> {
         let db = TempDb::new("repo-refresh")?;
-        let (mut reader, writer) = in_progress(&db)?;
         let published = Utc::now();
-        // Publish refresh 2 when the reader prepares to save the completed
-        // refresh 1, before SQLite executes the conditional write.
+        let started = published - TimeDelta::seconds(generation as i64 - 1);
+        let (mut reader, writer) = in_progress(&db, started)?;
+        // Publish just before the reader executes its conditional write.
         reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             if let AuthAction::Insert {
                 table_name: "repo_listings",
             } = ctx.action
             {
-                finish_refresh(&writer, 2, published).unwrap();
+                finish_refresh(&writer, generation, published).unwrap();
             }
             Authorization::Allow
         }))?;
@@ -2606,7 +2614,7 @@ mod repo_progress_tests {
         options.page = 2;
         let second = engine.ranked_repos("stellar", &options)?;
         assert_eq!(*source.0.borrow(), [2]);
-        assert_eq!(names(&first), ["other/repo"]);
+        assert_eq!(names(&first), ["other/repo"], "generation {generation}");
         assert_eq!(names(&second), ["first/repo"]);
         assert_eq!(first.as_of, second.as_of);
         assert_eq!(
@@ -2630,7 +2638,14 @@ mod repo_progress_tests {
             generation: 1,
             ..RepoCatalogue::default()
         };
-        store.save_repo_catalogue(&catalogue_key("catalogue")?, &complete, now)?;
+        let progress_key = catalogue_key("unfinished-catalogue")?;
+        store.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &progress_key,
+            complete.generation,
+            complete,
+            now,
+        )?;
         let progress = RepoCatalogue {
             data: vec![repo("new/repo")],
             total: Some(2),
@@ -2638,8 +2653,7 @@ mod repo_progress_tests {
             generation,
             ..RepoCatalogue::default()
         };
-        let progress_key = catalogue_key("unfinished-catalogue")?;
-        store.save_repo_catalogue(&progress_key, &progress, now)?;
+        store.save_repo_progress(&progress_key, &progress, now)?;
         Ok((store, progress_key))
     }
 
@@ -2685,7 +2699,13 @@ mod repo_progress_tests {
             pages: 1,
             ..RepoCatalogue::default()
         };
-        store.save_repo_catalogue(&catalogue_key("catalogue")?, &short, now)?;
+        store.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &catalogue_key("unfinished-catalogue")?,
+            short.generation,
+            short,
+            now,
+        )?;
         let source = Source(RefCell::default());
         let config = EngineConfig {
             max_requests: 0,

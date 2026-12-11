@@ -437,8 +437,9 @@ impl Store {
     }
 
     /// Return the complete catalogue other readers will page through. If
-    /// another refresh already published a newer one, read it in the same
-    /// transaction as the conditional write.
+    /// another process already published this generation or a newer one,
+    /// read it in the same transaction as the conditional write. Two runs
+    /// resuming one checkpoint may have seen different final pages.
     pub(crate) fn publish_repo_catalogue<T: Serialize + DeserializeOwned>(
         &self,
         key: &str,
@@ -448,31 +449,36 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<Cached<T>> {
         let tx = self.conn.unchecked_transaction()?;
-        let published = if self.save_repo_catalogue(key, &data, now)? {
+        let written = tx.execute(
+            "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
+             WHERE coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
+                       < coalesce(json_extract(excluded.raw_json, '$.generation'), 0)",
+            params![key, serde_json::to_string(&data)?, now.timestamp_millis()],
+        )?;
+        let published = if written != 0 {
             Cached {
                 data,
                 fetched_at: now,
             }
         } else {
             self.cached_repo_listing(key)?
-                .context("newer repository catalogue is missing")?
+                .context("published repository catalogue is missing")?
         };
         self.delete_repo_progress(progress_key, generation)?;
         tx.commit()?;
         Ok(published)
     }
 
-    /// Save a catalogue or its progress unless the stored row is ahead: of
-    /// a later generation, or of the same generation with more pages.
-    /// Rows from earlier builds have no generation and count as 0. Returns
-    /// whether the given row was written.
-    pub(crate) fn save_repo_catalogue<T: Serialize + ?Sized>(
+    /// Progress can advance within one generation as more pages arrive.
+    /// Rows from earlier builds have no generation and count as 0.
+    pub(crate) fn save_repo_progress<T: Serialize + ?Sized>(
         &self,
         key: &str,
         data: &T,
         now: DateTime<Utc>,
-    ) -> Result<bool> {
-        let written = self.conn.execute(
+    ) -> Result<()> {
+        self.save_metadata(
             "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
              WHERE coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
@@ -480,10 +486,11 @@ impl Store {
                 OR (coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
                         = coalesce(json_extract(excluded.raw_json, '$.generation'), 0)
                     AND coalesce(json_extract(repo_listings.raw_json, '$.pages'), 0)
-                        <= coalesce(json_extract(excluded.raw_json, '$.pages'), 0))",
-            params![key, serde_json::to_string(data)?, now.timestamp_millis()],
-        )?;
-        Ok(written != 0)
+                        < coalesce(json_extract(excluded.raw_json, '$.pages'), 0))",
+            key,
+            data,
+            now,
+        )
     }
 
     /// Delete the progress of refresh `generation` or an earlier one; a
@@ -1120,24 +1127,25 @@ mod tests {
         };
         // Two runs resume the same checkpoint; the slower one, with fewer
         // pages, cannot take back the faster one's progress.
-        first.save_repo_catalogue("progress", &progress(3, 4), now)?;
-        second.save_repo_catalogue("progress", &progress(3, 2), now)?;
+        first.save_repo_progress("progress", &progress(3, 1), now)?;
+        first.save_repo_progress("progress", &progress(3, 4), now)?;
+        second.save_repo_progress("progress", &progress(3, 2), now)?;
         assert_eq!(stored(&first)?, Some(progress(3, 4)));
         // An earlier refresh neither replaces nor deletes a later one.
-        second.save_repo_catalogue("progress", &progress(2, 9), now)?;
+        second.save_repo_progress("progress", &progress(2, 9), now)?;
         second.delete_repo_progress("progress", 2)?;
         assert_eq!(stored(&first)?, Some(progress(3, 4)));
         // A later refresh replaces it even with fewer pages.
-        second.save_repo_catalogue("progress", &progress(4, 1), now)?;
+        second.save_repo_progress("progress", &progress(4, 1), now)?;
         assert_eq!(stored(&first)?, Some(progress(4, 1)));
         first.delete_repo_progress("progress", 4)?;
         assert_eq!(stored(&second)?, None);
         // Rows from earlier builds have no generation: any refresh
         // supersedes them.
-        first.save_repo_catalogue("progress", &json!({ "pages": 7 }), now)?;
-        second.save_repo_catalogue("progress", &progress(1, 1), now)?;
+        first.save_repo_progress("progress", &json!({ "pages": 7 }), now)?;
+        second.save_repo_progress("progress", &progress(1, 1), now)?;
         assert_eq!(stored(&first)?, Some(progress(1, 1)));
-        first.save_repo_catalogue("progress", &json!({ "pages": 7 }), now)?;
+        first.save_repo_progress("progress", &json!({ "pages": 7 }), now)?;
         assert_eq!(stored(&first)?, Some(progress(1, 1)));
         drop((first, second));
         Ok(())
