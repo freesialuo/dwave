@@ -109,17 +109,46 @@ pub struct Page {
     pub page: u32,
     pub limit: u32,
     pub total: u64,
-    /// An unfinished title search reports the number of confirmed matches.
+    /// False for a partial count or one that includes unchecked candidates.
     #[serde(skip_serializing_if = "is_true")]
     pub total_exact: bool,
     /// Total number of pages; 0 when nothing matched.
     pub pages: u64,
     /// The page to request next, or `null` on the last page.
     pub next_page: Option<u32>,
+    /// What `total` counts while it is not exact.
+    #[serde(skip)]
+    pub counted: Counted,
 }
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+/// What an inexact [`Page::total`] is, so that the output can call it that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Counted {
+    /// The matches confirmed so far; there may be more.
+    #[default]
+    Confirmed,
+    /// Includes queue positions outside the page this run verified.
+    Candidates,
+    /// The total Wave reported before the requested page was filled.
+    Wave,
+    /// The count of a listing that was read only in part.
+    Unfinished,
+}
+
+impl Counted {
+    /// What follows the noun of an inexact total: `4 issue(s) confirmed so far`.
+    fn qualifier(self) -> &'static str {
+        match self {
+            Self::Confirmed => " confirmed so far",
+            Self::Candidates => " across queue pages",
+            Self::Wave => " (Wave total, listing incomplete)",
+            Self::Unfinished => " (listing incomplete)",
+        }
+    }
 }
 
 impl Page {
@@ -130,6 +159,7 @@ impl Page {
             limit,
             total,
             total_exact: true,
+            counted: Counted::default(),
             pages: total.div_ceil(per_page),
             next_page: (u64::from(page) * per_page < total)
                 .then(|| page.checked_add(1))
@@ -371,14 +401,14 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if let Some(page) = &report.page {
-                let qualifier = if page.total_exact {
-                    ""
-                } else {
-                    " confirmed so far"
+                let (kind, qualifier) = match (page.total_exact, page.counted) {
+                    (true, _) => ("", ""),
+                    (false, Counted::Candidates) => ("candidate ", page.counted.qualifier()),
+                    (false, counted) => ("", counted.qualifier()),
                 };
                 writeln!(
                     out,
-                    "{} · {} of {} issue(s){qualifier}{}",
+                    "{} · {} of {} {kind}issue(s){qualifier}{}",
                     page.label(),
                     rows.len(),
                     page.total,
@@ -416,7 +446,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             match &report.page {
                 Some(page) if !page.total_exact && issues == 0 => {
-                    writeln!(out, "No matching issues confirmed so far")?
+                    writeln!(out, "No matching issues{}", page.counted.qualifier())?
                 }
                 _ if issues == 0 => writeln!(out, "No matching issues")?,
                 Some(page) => {
@@ -428,7 +458,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     let qualifier = if page.total_exact {
                         ""
                     } else {
-                        " confirmed so far"
+                        page.counted.qualifier()
                     };
                     writeln!(
                         out,
@@ -1077,23 +1107,27 @@ fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
                 lines.push(format!("GitHub PR: {}", clean(url)));
             }
         }
-        // Only the latest link events of the issue were read.
-        _ if status.truncated => lines.push(format!(
-            "GitHub PRs: none in the last {TIMELINE_EVENTS} link events ({UNREAD})"
-        )),
+        // The issue is taken whatever they are, and they could not be read.
+        None if status.truncated => lines.push("GitHub PRs: not read".into()),
+        _ if status.truncated => {
+            lines.push(format!("GitHub PRs: none found ({})", timeline_note()))
+        }
         _ => lines.push("GitHub PRs: none".into()),
     }
+    // GitHub also supplies closing pull requests independently of this window.
     if status.truncated && status.prs.as_ref().is_some_and(|prs| !prs.is_empty()) {
-        lines.push(format!(
-            "GitHub PRs: from the last {TIMELINE_EVENTS} link events only ({UNREAD})"
-        ));
+        lines.push(format!("GitHub PRs: {}", timeline_note()));
     }
     lines
 }
 
-/// What a list of pull requests lacks when the issue has more link events
-/// than one check reads.
-const UNREAD: &str = "older activity not read";
+/// What a list of pull requests may lack when the issue's timeline is
+/// longer than one check reads.
+fn timeline_note() -> String {
+    format!(
+        "only the last {TIMELINE_EVENTS} timeline link events were read, so older mentions may be missing"
+    )
+}
 
 /// A GitHub status on one line, for change and history rows:
 /// `open; no assignee; PR o/r#12 open, closes this issue; taken: open PR o/r#12`.
@@ -1119,9 +1153,10 @@ fn github_summary(github: &Value) -> String {
     };
     parts.push(match (prs.is_empty(), status.truncated) {
         (true, false) => "no PR".into(),
-        (true, true) => format!("no PR in the last {TIMELINE_EVENTS} link events ({UNREAD})"),
+        (true, true) if status.prs.is_none() => "PRs not read".into(),
+        (true, true) => format!("no PR found ({})", timeline_note()),
         (false, false) => format!("PR {}", prs.join(", PR ")),
-        (false, true) => format!("PR {} ({UNREAD})", prs.join(", PR ")),
+        (false, true) => format!("PR {} ({})", prs.join(", PR "), timeline_note()),
     });
     parts.extend(status.verdict(None));
     clean(&parts.join("; "))
@@ -1569,7 +1604,7 @@ mod tests {
                 "GitHub: unknown: more linked activity than one check reads",
                 "GitHub state: open",
                 "GitHub assignees: none",
-                "GitHub PRs: none in the last 100 link events (older activity not read)",
+                "GitHub PRs: none found (only the last 100 timeline link events were read, so older mentions may be missing)",
             ]
         );
         let some = busy(&[], vec![pull(9, "merged", false, Some(true))]);
@@ -1577,12 +1612,32 @@ mod tests {
             github_part(&some)[3..5],
             [
                 "GitHub PR: #9 merged, closes this issue  https://github.com/org/project/pull/9",
-                "GitHub PRs: from the last 100 link events only (older activity not read)",
+                // The pull request closes the issue, which GitHub reports
+                // apart from the timeline: the note is about what was read,
+                // not about where each line came from.
+                "GitHub PRs: only the last 100 timeline link events were read, so older mentions may be missing",
             ]
         );
         for line in github_part(&free).iter().chain(&github_part(&closed)) {
             assert!(!line.contains("link events"), "{line}");
         }
+        // A closed or assigned issue whose pull requests could not be read.
+        let mut unread = github("closed", &[], vec![]);
+        unread["truncated"] = json!(true);
+        unread["prs"] = Value::Null;
+        assert_eq!(
+            github_part(&rendered(&issue(unread.clone())))[..4],
+            [
+                "GitHub: taken: closed on GitHub",
+                "GitHub state: closed",
+                "GitHub assignees: none",
+                "GitHub PRs: not read",
+            ]
+        );
+        assert_eq!(
+            github_summary(&unread),
+            "closed; no assignee; PRs not read; taken: closed on GitHub"
+        );
 
         let mut failed = issue(Value::Null);
         failed.data["github_as_of"] = Value::Null;
@@ -1824,11 +1879,17 @@ mod tests {
         };
         assert_eq!(
             busy(vec![]),
-            "open; assigned to al; no PR in the last 100 link events (older activity not read); taken: assigned to al"
+            concat!(
+                "open; assigned to al; no PR found (only the last 100 timeline link events ",
+                "were read, so older mentions may be missing); taken: assigned to al"
+            )
         );
         assert_eq!(
             busy(vec![pull(9, "merged", false, Some(false))]),
-            "open; assigned to al; PR org/project#9 merged (older activity not read); taken: assigned to al"
+            concat!(
+                "open; assigned to al; PR org/project#9 merged (only the last 100 timeline link ",
+                "events were read, so older mentions may be missing); taken: assigned to al"
+            )
         );
     }
 

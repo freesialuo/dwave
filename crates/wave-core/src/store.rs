@@ -127,6 +127,15 @@ pub struct Store {
     path: Option<PathBuf>,
 }
 
+/// One page of a discovery, including the observation that selected it.
+#[derive(Debug)]
+pub struct DiscoveryPage {
+    name: String,
+    observed_at: i64,
+    pub(crate) selected: HashSet<String>,
+    pub(crate) total: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Cached<T> {
     pub data: T,
@@ -755,14 +764,21 @@ impl Store {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
+    /// Hands out the page of new matches at `offset` and the size of the
+    /// whole queue. An issue leaves the queue once it is delivered: when it
+    /// is handed out, or, with `hold`, only when the caller settles it with
+    /// [`Self::acknowledge_discovered`]. Until then every report hands a
+    /// held issue out again, so a caller that fails, or loses a race with
+    /// another report, cannot lose it.
     pub(crate) fn discover(
         &mut self,
         name: &str,
         ordered_matches: &[&str],
         offset: usize,
         limit: u32,
+        hold: bool,
         now: DateTime<Utc>,
-    ) -> Result<(HashSet<String>, u64)> {
+    ) -> Result<DiscoveryPage> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -772,10 +788,14 @@ impl Store {
             })
             .optional()?
             .is_some();
-        tx.execute(
+        // Order observations even when reports started in the same
+        // millisecond or took the write lock in a different order.
+        let observed_at: i64 = tx.query_row(
             "INSERT INTO discoveries VALUES (?1, ?2)
-             ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at",
+             ON CONFLICT(name) DO UPDATE SET observed_at=max(observed_at + 1, excluded.observed_at)
+             RETURNING observed_at",
             params![name, now.timestamp_millis()],
+            |row| row.get(0),
         )?;
         let previous = {
             let mut statement =
@@ -787,7 +807,7 @@ impl Store {
         for id in ordered_matches.iter().filter(|id| !previous.contains(**id)) {
             tx.execute(
                 "INSERT INTO discovery_matches VALUES (?1, ?2, ?3)",
-                params![name, id, now.timestamp_millis()],
+                params![name, id, observed_at],
             )?;
             if existed {
                 tx.execute(
@@ -810,6 +830,7 @@ impl Store {
 
         // Page one begins a new report over undelivered matches. Keep the
         // positions of delivered entries while users read subsequent pages.
+        // An entry that a report holds is not delivered, so it stays.
         if offset == 0 {
             tx.execute(
                 "DELETE FROM discovery_results WHERE name = ?1 AND delivered = 1",
@@ -852,26 +873,39 @@ impl Store {
             let rows = statement.query_map(range, |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<HashSet<_>>>()?
         };
-        tx.execute(
-            "UPDATE discovery_results SET delivered = 1
-             WHERE name = ?1 AND position >= ?2 AND position < ?3",
-            range,
-        )?;
+        if !hold {
+            tx.execute(
+                "UPDATE discovery_results SET delivered = 1
+                 WHERE name = ?1 AND position >= ?2 AND position < ?3",
+                range,
+            )?;
+        }
         tx.commit()?;
-        Ok((selected, u64::try_from(position)?))
+        Ok(DiscoveryPage {
+            name: name.to_owned(),
+            observed_at,
+            selected,
+            total: u64::try_from(position)?,
+        })
     }
 
-    /// Puts issues that [`Self::discover`] handed out back among the
-    /// undelivered matches of `name`. Its next report (the next first page)
-    /// lists them again while they still match.
-    pub(crate) fn requeue_discovered(&mut self, name: &str, ids: &[&str]) -> Result<()> {
+    /// Marks issues that [`Self::discover`] handed out on hold as delivered:
+    /// if one stopped matching and came back while the caller checked it,
+    /// the new match belongs to a later report.
+    pub(crate) fn acknowledge_discovered(
+        &mut self,
+        page: &DiscoveryPage,
+        ids: &[&str],
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for id in ids {
+        for id in ids.iter().copied().filter(|id| page.selected.contains(*id)) {
             tx.execute(
-                "UPDATE discovery_results SET delivered = 0 WHERE name = ?1 AND issue_id = ?2",
-                params![name, id],
+                "UPDATE discovery_results SET delivered = 1 WHERE name = ?1 AND issue_id = ?2
+                 AND EXISTS (SELECT 1 FROM discovery_matches
+                             WHERE name = ?1 AND issue_id = ?2 AND first_seen <= ?3)",
+                params![page.name, id, page.observed_at],
             )?;
         }
         tx.commit()?;
@@ -1178,6 +1212,116 @@ mod tests {
             ..candidate
         };
         assert!(!same_instant.can_supersede(&prefix));
+        Ok(())
+    }
+
+    /// A discovery named `q` whose baseline is taken, on two connections.
+    fn discovery(db: &TempDb) -> Result<(Store, Store, DateTime<Utc>)> {
+        let path = db.path();
+        let mut first = Store::open(&path)?;
+        let second = Store::open(&path)?;
+        let now = Utc::now();
+        first.discover("q", &[], 0, 20, false, now)?;
+        Ok((first, second, now))
+    }
+
+    /// Checks the first page of a report of `q` and returns it for settlement.
+    fn first_page(
+        store: &mut Store,
+        matches: &[&str],
+        hold: bool,
+        expected: &[&str],
+    ) -> Result<DiscoveryPage> {
+        let page = store.discover("q", matches, 0, 20, hold, Utc::now())?;
+        assert_eq!(
+            page.selected,
+            expected.iter().map(|id| id.to_string()).collect()
+        );
+        Ok(page)
+    }
+
+    #[test]
+    fn overlapping_held_discoveries_never_lose_an_issue() -> Result<()> {
+        let db = TempDb::new("discovery-overlap")?;
+        let (mut first, mut second, _) = discovery(&db)?;
+        // Two new matches, which the first run hands to its check.
+        let both = ["x", "y"];
+        let a = first_page(&mut first, &both, true, &both)?;
+        // A second run starts its first page meanwhile: the held issues are
+        // not delivered yet, so its cleanup leaves them, and it reports
+        // them too.
+        let b = first_page(&mut second, &both, true, &both)?;
+        // The first run settles one issue and could not check the other.
+        first.acknowledge_discovered(&a, &["y"])?;
+        first_page(&mut second, &both, true, &["x"])?;
+        // The second run settles both of its own: one is gone already.
+        second.acknowledge_discovered(&b, &both)?;
+        first_page(&mut first, &both, true, &[])?;
+        first_page(&mut second, &both, false, &[])?;
+
+        // A report without a hold delivers at once, as it always did, also
+        // what another one holds; the late acknowledgement changes nothing.
+        let all = ["x", "y", "z"];
+        let held = first_page(&mut first, &all, true, &["z"])?;
+        first_page(&mut second, &all, false, &["z"])?;
+        first_page(&mut second, &all, false, &[])?;
+        first.acknowledge_discovered(&held, &["z"])?;
+        first_page(&mut first, &all, true, &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_acknowledgement_cannot_consume_a_new_match_of_the_same_issue() -> Result<()> {
+        let db = TempDb::new("discovery-reentry")?;
+        let (mut first, mut second, now) = discovery(&db)?;
+        // Two reports can start in the same millisecond. The first one
+        // holds both issues while the other sees x leave and match again.
+        let matches = ["x", "y"];
+        let held = first.discover("q", &matches, 0, 20, true, now)?;
+        second.discover("q", &["y"], 0, 20, true, now)?;
+        second.discover("q", &matches, 0, 20, true, now)?;
+        // The second check failed. Only y still belongs to the first one.
+        first.acknowledge_discovered(&held, &matches)?;
+        first_page(&mut second, &matches, true, &["x"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_discovery_that_never_acknowledges_hands_its_issues_out_again() -> Result<()> {
+        let db = TempDb::new("discovery-crash")?;
+        let (mut first, second, now) = discovery(&db)?;
+        drop(second);
+        let all = ["x", "y", "z"];
+        first_page(&mut first, &all, true, &all)?;
+        // The run dies before it settles anything. The next one, on a new
+        // connection, starts over with all of them.
+        let path = first.path.clone().unwrap();
+        drop(first);
+        let mut next = Store::open(path)?;
+        let page = |store: &mut Store, offset, hold| {
+            store.discover("q", &["x", "y", "z"], offset, 2, hold, now)
+        };
+        let first = page(&mut next, 0, true)?;
+        assert_eq!((first.selected.len(), first.total), (2, 3));
+        assert!(first.selected.contains("x") && first.selected.contains("y"));
+        // It settles one issue of its page and leaves the other. The next
+        // page follows the same queue.
+        // Passing the ID of another page must not settle that page.
+        next.acknowledge_discovered(&first, &["x", "z"])?;
+        let second = page(&mut next, 2, true)?;
+        assert_eq!(second.selected, HashSet::from(["z".to_owned()]));
+        assert_eq!(second.total, 3);
+        next.acknowledge_discovered(&second, &["z"])?;
+        assert!(page(&mut next, 2, true)?.selected.is_empty());
+        // The next report is about what is left.
+        let left = page(&mut next, 0, true)?;
+        assert_eq!(
+            (left.selected, left.total),
+            (HashSet::from(["y".to_owned()]), 1)
+        );
+        // An issue that stops matching while it is held leaves the queue.
+        let empty = next.discover("q", &["x", "z"], 0, 2, true, now)?;
+        assert_eq!((empty.selected.len(), empty.total), (0, 0));
         Ok(())
     }
 }

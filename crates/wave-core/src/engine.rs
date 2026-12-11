@@ -6,7 +6,7 @@ use crate::repos::{self, available_filter, Availability, RepoOrder};
 use crate::source::{
     BudgetExhausted, Page, RemoteQuery, RepoQuery, RepoSort, WaveSource, PAGE_LIMIT,
 };
-use crate::store::{record_id, Cached, Scan, ScanKind, ScopeState, Store};
+use crate::store::{record_id, Cached, DiscoveryPage, Scan, ScanKind, ScopeState, Store};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,11 @@ pub struct ListingOptions {
     pub limit: u32,
     pub page: u32,
     pub new_since_last: bool,
+    /// With `new_since_last`: hand the new issues out without counting them
+    /// as delivered. The caller settles each one it is done with through
+    /// [`Engine::acknowledge_new`]; the next report hands the rest out
+    /// again, as it does when the caller never gets that far.
+    pub hold_new: bool,
     pub full: bool,
     pub sync: bool,
     /// Return every match of the scoped sync instead of one page; `limit`
@@ -99,6 +104,7 @@ impl Default for ListingOptions {
             limit: 20,
             page: 1,
             new_since_last: false,
+            hold_new: false,
             full: false,
             sync: false,
             all: false,
@@ -195,6 +201,9 @@ pub struct Listing {
     /// leaves it true; `partial` reports that.
     pub total_exact: bool,
     pub plan: Plan,
+    /// Original selection for [`Engine::acknowledge_new`] when
+    /// [`ListingOptions::hold_new`] was requested.
+    pub held: Option<DiscoveryPage>,
 }
 
 /// One page of Wave program-repository records, kept verbatim.
@@ -1501,6 +1510,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 total: 0,
                 total_exact: false,
                 plan: self.explain(program_slug, filter, options)?,
+                held: None,
             });
         }
         let program_id = record_id(&program.data)?;
@@ -1648,6 +1658,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.describe_passthrough(filter, &mut plan);
         }
 
+        let mut held = None;
         let (data, total) = if options.new_since_last {
             if partial {
                 warnings.push("discovery was deferred until the scope sync completes".into());
@@ -1658,11 +1669,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 // discovery baseline still represents the same user filter.
                 let name = serde_json::to_string(&(program_id, filter.normalized()))?;
                 let ids = matches.iter().map(record_id).collect::<Result<Vec<_>>>()?;
-                let (selected, total) =
-                    self.store
-                        .discover(&name, &ids, options.offset(), options.limit, now)?;
-                matches
-                    .retain(|issue| issue["id"].as_str().is_some_and(|id| selected.contains(id)));
+                let page = self.store.discover(
+                    &name,
+                    &ids,
+                    options.offset(),
+                    options.limit,
+                    options.hold_new,
+                    now,
+                )?;
+                matches.retain(|issue| {
+                    issue["id"]
+                        .as_str()
+                        .is_some_and(|id| page.selected.contains(id))
+                });
+                let total = page.total;
+                held = options.hold_new.then_some(page);
                 (matches, total)
             }
         } else {
@@ -1697,6 +1718,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             // unfinished title search or a deferred discovery.
             total_exact: !unread && !deferred && (filter.search.is_none() || state.run.is_none()),
             plan,
+            held,
         })
     }
 
@@ -1793,22 +1815,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         })
     }
 
-    /// Returns new issues that the last [`Self::list`] of `filter` with
-    /// `new_since_last` handed out to its queue, for a caller that could
-    /// not use them yet: the next report lists them again, as long as they
-    /// still match.
-    pub fn requeue_new(&mut self, program_slug: &str, filter: &Filter, ids: &[&str]) -> Result<()> {
+    /// Settles the given issues held by this listing ([`ListingOptions::hold_new`]).
+    /// Issues on other pages and those that stopped matching and matched
+    /// again since the listing stay in the queue.
+    pub fn acknowledge_new(&mut self, listing: &Listing, ids: &[&str]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
-        let slug = program_slug.trim().to_ascii_lowercase();
-        let program = self
-            .store
-            .cached_program(&slug)?
-            .with_context(|| format!("Wave program {slug} is not cached"))?;
-        // The name `list` gives the discovery of this filter.
-        let name = serde_json::to_string(&(record_id(&program.data)?, filter.normalized()))?;
-        self.store.requeue_discovered(&name, ids)
+        if let Some(page) = &listing.held {
+            self.store.acknowledge_discovered(page, ids)?;
+        }
+        Ok(())
     }
 
     fn listing_repo_id(&self, program_id: &str, filter: &Filter) -> Result<Option<String>> {

@@ -194,18 +194,45 @@ fn a_budget_limited_sync_never_reports_an_exact_total() {
         assert_status(&output, 0);
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
+    // Only a prefix of the scope was read: the count is no confirmed total,
+    // and the footer does not call it one.
+    const INEXACT: &str = " (listing incomplete)";
     let all = human(&["issues", "--all"]);
+    let footer = all.lines().last().unwrap();
     assert!(
-        all.lines().last().unwrap().starts_with("Page 1 · ") && all.contains(" confirmed so far"),
+        footer.starts_with("Page 1 · ") && footer.ends_with(&format!(" issue(s){INEXACT}")),
         "{all}"
     );
     let grouped = human(&["issues", "--group-by", "repo"]);
-    assert!(grouped.contains(" confirmed so far"), "{grouped}");
+    assert!(
+        grouped.contains(&format!(" issues{INEXACT} · ")),
+        "{grouped}"
+    );
+    assert!(!all.contains("confirmed") && !grouped.contains("confirmed"));
     let repos = human(&["repos"]);
     assert_eq!(
         repos.lines().last(),
         Some("Page 1 · 2 of 2 repositories listed so far · use one with: dwave issues --repo OWNER/REPO"),
         "{repos}"
+    );
+
+    // A passthrough page can still report Wave's 100 when only the first
+    // issue has been read. This is not a count of confirmed matches.
+    let passthrough = Fixture::new("budget-limited-passthrough");
+    let tight = EngineConfig {
+        max_requests: 2,
+        ..EngineConfig::default()
+    };
+    let listing = Engine::new(&mut passthrough.store(), &Source, tight)
+        .list("stellar", &Filter::default(), ListingOptions::default())
+        .unwrap();
+    assert_eq!((listing.data.len(), listing.total), (1, 100));
+    assert!(!listing.total_exact);
+    let output = passthrough.run(&["issues", "--offline"]);
+    assert_status(&output, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).lines().last(),
+        Some("Page 1 · 1 of 100 issue(s) (Wave total, listing incomplete) · next: --page 2"),
     );
 }
 
@@ -1221,6 +1248,13 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     assert_eq!(second["page"]["total_exact"], false);
     assert_eq!(second["meta"]["partial"], false);
 
+    // Revisiting a delivered page yields no rows to check, but the queue
+    // still counts positions from other pages. Its size is still inexact.
+    let repeat = envelope(&new("2", json), 0);
+    assert_eq!(repeat["data"], json!([]));
+    assert_eq!(repeat["page"]["total_exact"], false);
+    assert_eq!(repeat["page"]["pages"], 2);
+
     // The issue GitHub could not check was not delivered: every later run
     // tries it again. While GitHub confirms nothing, nothing is reported as
     // new, so the run does not exit with the "new issues" code.
@@ -1260,7 +1294,9 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     assert_status(&human, 10);
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(
-        stdout.contains("\nPage 1 · 1 of 3 issue(s) confirmed so far · next: --page 2\n"),
+        // Only one of the three remaining candidates is confirmed here.
+        stdout
+            .contains("\nPage 1 · 1 of 3 candidate issue(s) across queue pages · next: --page 2\n"),
         "{stdout}"
     );
     assert!(

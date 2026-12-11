@@ -8,7 +8,7 @@ use args::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
-use render::{CheckScope, GitHubCheck, Report, View};
+use render::{CheckScope, Counted, GitHubCheck, Report, View};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io, process::ExitCode, sync::Arc, time::Duration};
@@ -329,6 +329,9 @@ impl<'a> App<'a> {
             },
             page: if whole { 1 } else { args.page },
             new_since_last: args.new_since_last,
+            // A new issue that GitHub is asked about leaves the queue only
+            // once the answer is in.
+            hold_new: verify && args.new_since_last,
             full: args.full,
             sync: false,
             all: whole,
@@ -347,31 +350,61 @@ impl<'a> App<'a> {
         // The rows that paging walks through, when that is not `total`.
         let mut queued = None;
         let mut check = None;
+        let matching = issues.len() as u64;
+        let counted = if options.hold_new && listing.total != matching {
+            // Queue positions on other pages are never verified by this
+            // run, even when the requested page is empty on a repeat.
+            total_exact = false;
+            Counted::Candidates
+        } else if verify || filter.search.is_some() {
+            Counted::Confirmed
+        } else if !args.new_since_last
+            && !whole
+            && matching < u64::from(limit)
+            && total > u64::from(args.page - 1) * u64::from(limit) + matching
+        {
+            // Only Wave can supply a total beyond a short page's last row.
+            Counted::Wave
+        } else {
+            Counted::Unfinished
+        };
         if args.github && !issues.is_empty() {
-            let matching = issues.len() as u64;
             let scope = match (verify, args.new_since_last) {
                 (false, _) => CheckScope::Listed,
                 (true, false) => CheckScope::Matching,
                 (true, true) => CheckScope::New,
             };
+            // The new issues this run holds, which nothing has settled yet.
+            let held: Vec<String> = issues
+                .iter()
+                .filter(|_| options.hold_new)
+                .filter_map(|issue| issue["id"].as_str().map(str::to_owned))
+                .collect();
             let (kept, summary, waiting) =
                 self.github_check(issues, scope, needed, &mut listing.warnings)?;
             issues = kept;
             listing.partial |= summary.unverified > 0;
             if verify && args.new_since_last {
-                // A new issue GitHub could not check is not reported, and
-                // not used up either: it goes back to the queue, where the
-                // next run finds it.
-                let waiting: Vec<_> = waiting.iter().map(String::as_str).collect();
-                self.engine().requeue_new(program, &filter, &waiting)?;
+                // Only now does an issue leave the queue: when it is
+                // reported, taken, or not on GitHub at all. One that GitHub
+                // could not check stays, and the next run finds it, as it
+                // would every issue of a run that got no further than this.
+                let settled: Vec<_> = held
+                    .iter()
+                    .filter(|id| !waiting.contains(id))
+                    .map(String::as_str)
+                    .collect();
+                self.engine().acknowledge_new(&listing, &settled)?;
                 // Only this page of the new matches was checked, so the
                 // total drops by what it lost while the pages still follow
                 // the whole queue of new issues: the next one is reachable
                 // however many rows GitHub removed from this one.
                 queued = Some(listing.total);
                 total = total.saturating_sub(matching - issues.len() as u64);
-                total_exact &= summary.unverified == 0 && listing.total == matching;
+                total_exact &= summary.unverified == 0;
             } else if verify {
+                // Only issues GitHub confirmed are counted, and the total
+                // is exact only when every candidate was checked.
                 total = issues.len() as u64;
                 total_exact &= summary.unverified == 0 && summary.unchecked == 0;
             }
@@ -423,6 +456,7 @@ impl<'a> App<'a> {
         };
         if let Some(page) = &mut report.page {
             page.total_exact = total_exact;
+            page.counted = counted;
         }
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
@@ -630,6 +664,7 @@ impl<'a> App<'a> {
         let cached = ListingOptions {
             freshness: Freshness::Offline,
             new_since_last: false,
+            hold_new: false,
             full: false,
             ..options
         };
@@ -1148,6 +1183,42 @@ mod tests {
             assert_eq!(kept[1]["github"]["available"], true);
             assert_eq!(warnings, [doubt]);
             assert_eq!(app.gateway.metrics().requests, 0);
+        }
+    }
+
+    #[test]
+    fn a_stopped_refresh_is_reported_once_when_the_cache_answers_every_issue() {
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        for token in TOKENS {
+            let config = Config::default();
+            // Every issue is cached, a fresh answer is asked for, and no
+            // request can be made.
+            let mut app = app_without_budget(&config, token);
+            app.freshness = Freshness::Fresh;
+            let cached_at = app.now - chrono::TimeDelta::minutes(5);
+            for number in 1..=3 {
+                cache_status(&app.store, "o/r", number, Some(&free), cached_at).unwrap();
+            }
+            let mut warnings = Vec::new();
+            let (kept, check, waiting) = app
+                .github_check(rows(1..=3), CheckScope::Matching, None, &mut warnings)
+                .unwrap();
+            // The cached statuses answer, dated as they are.
+            assert_eq!((check.verified, check.unverified), (3, 0));
+            assert!(waiting.is_empty());
+            assert!(kept
+                .iter()
+                .all(|issue| issue["github_as_of"] == to_json(cached_at).unwrap()));
+            // And the report says once that the check stopped, and why.
+            warnings.sort();
+            warnings.dedup();
+            let count = |text: &str| warnings.iter().filter(|warning| *warning == text).count();
+            assert_eq!(count(BUDGET), 1, "{warnings:?}");
+            assert_eq!(
+                count("the GitHub check stopped before it refreshed every issue; statuses cached within the TTL answer for the rest (see github_as_of)"),
+                1,
+                "{warnings:?}"
+            );
         }
     }
 

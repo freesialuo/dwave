@@ -187,9 +187,10 @@ pub struct IssuesArgs {
     /// unassigned, and without an open pull request are listed. An open pull
     /// request counts when it closes the issue or is in the same repository
     /// and mentions it. Issues GitHub could not check are left out and the
-    /// result is partial; with --new-since-last they stay listed. Other
-    /// filters keep every row and add its GitHub status. Without a token
-    /// each issue costs 2 or more requests.
+    /// result is partial. With --new-since-last they remain queued for retry.
+    /// Definitively missing issues are dropped without making the result
+    /// partial. Other filters keep every row and add its GitHub status.
+    /// Without a token each issue costs 2 or more requests.
     #[arg(long)]
     pub github: bool,
 
