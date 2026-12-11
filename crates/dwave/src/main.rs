@@ -285,7 +285,7 @@ impl<'a> App<'a> {
             limit: args.limit,
             page: args.page,
         };
-        let listing = self.engine().repos(program, &options)?;
+        let listing = self.engine().ranked_repos(program, &options)?;
         let mut report =
             Report::new(View::Repos, Value::Array(listing.data), listing.as_of).program(program);
         let mut page = render::Page::new(args.page, args.limit, listing.total);

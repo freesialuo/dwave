@@ -112,7 +112,7 @@ CREATE TABLE watch_observations (
     fetched_at INTEGER NOT NULL
 );";
 
-// Cached `dwave repos` catalogues, keyed by program, search, and languages.
+// Cached Wave pages and ranked catalogues use distinct keys.
 const REPO_LISTINGS: &str = "
 CREATE TABLE repo_listings (
     key TEXT PRIMARY KEY NOT NULL,
@@ -380,6 +380,20 @@ impl Store {
         self.cached_metadata(
             "SELECT raw_json, fetched_at FROM repo_listings WHERE key = ?1",
             key,
+        )
+    }
+
+    pub(crate) fn save_repo_listing<T: Serialize + ?Sized>(
+        &self,
+        key: &str,
+        data: &T,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.save_metadata(
+            "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
+             WHERE repo_listings.fetched_at <= excluded.fetched_at",
+            key, data, now,
         )
     }
 
