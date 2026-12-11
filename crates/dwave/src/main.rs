@@ -633,12 +633,16 @@ impl<'a> App<'a> {
             full: false,
             ..options
         };
-        // An uncached scope has no rows to count yet.
+        // Offline, a cached prefix is all the run can check. Online, the
+        // listing can fetch more rows, so use the scope or page bound below.
         let rows = self
             .engine()
             .list(program, filter, cached)
             .ok()
-            .filter(|listing| listing.as_of.is_some())
+            .filter(|listing| {
+                listing.as_of.is_some()
+                    && (!listing.partial || self.freshness == Freshness::Offline)
+            })
             .map(|listing| listing.data);
         let client = self.github()?;
         let references: Vec<_> = rows.iter().flatten().map(issue_reference).collect();

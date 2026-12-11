@@ -2582,6 +2582,84 @@ fn bulk_scope(name: &str) -> Fixture {
 }
 
 #[test]
+fn explain_budgets_for_the_github_checks_beyond_a_cached_page() {
+    use wave_core::{
+        engine::{Engine, EngineConfig, ListingOptions},
+        filter::Filter,
+        source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
+    };
+
+    struct FirstPage;
+    impl WaveSource for FirstPage {
+        fn program(&self, slug: &str) -> anyhow::Result<Program> {
+            Ok(json!({ "id": "stellar-id", "slug": slug }))
+        }
+
+        fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+            anyhow::bail!("fixture has no waves endpoint")
+        }
+
+        fn issues_page(
+            &self,
+            query: &RemoteQuery,
+            cursor: Option<&str>,
+        ) -> anyhow::Result<Page<Issue>> {
+            assert_eq!(cursor, None);
+            assert_eq!(query.limit, 20);
+            let mut page = OpenIssues { count: 20 }.issues_page(query, cursor)?;
+            page.total = Some(3800);
+            page.next_cursor = Some("20".into());
+            Ok(page)
+        }
+
+        fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
+            anyhow::bail!("fixture has no single-issue endpoint")
+        }
+    }
+
+    // A passthrough `issues --no-pr` knows the total but holds only 20 rows.
+    let fixture = Fixture::new("github-explain-prefix");
+    Engine::new(&mut fixture.store(), &FirstPage, EngineConfig::default())
+        .list(
+            "stellar",
+            &Filter {
+                has_pr: Some(false),
+                ..Filter::default()
+            },
+            ListingOptions::default(),
+        )
+        .unwrap();
+    let explain = |extra: &[&str]| {
+        fixture
+            .command()
+            .args(["issues", "--no-pr", "--github", "--explain"])
+            .args(extra)
+            .env("GITHUB_TOKEN", "fixture-token")
+            .output()
+            .unwrap()
+    };
+    // Even a verified page might have to check every candidate.
+    for args in [&["--all", "--json"][..], &["--limit", "5", "--json"]] {
+        let plan = envelope(&explain(args), 0);
+        let next = &plan["data"]["next_run"];
+        assert_eq!(next["requests"], 39);
+        assert_eq!(next["github"]["requests"], 38);
+        assert_eq!(next["github"]["issues"], 3800);
+        assert_eq!(next["github"]["bound"], "at_most");
+    }
+    let human = explain(&["--all"]);
+    assert_status(&human, 0);
+    assert!(String::from_utf8_lossy(&human.stdout).contains("--max-requests 80"));
+
+    // Offline, only those 20 cached rows are ever considered.
+    let offline = envelope(&explain(&["--all", "--offline", "--json"]), 0);
+    let next = &offline["data"]["next_run"];
+    assert_eq!(next["requests"], 0);
+    assert_eq!(next["github"]["requests"], 0);
+    assert_eq!(next["github"]["issues"], 20);
+}
+
+#[test]
 fn explain_counts_a_github_request_for_every_batch_with_a_stale_status() {
     use wave_core::github::{cache_status, GhIssueStatus};
 
