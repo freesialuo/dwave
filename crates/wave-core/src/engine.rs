@@ -554,9 +554,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             key("unfinished-catalogue")?,
             key("catalogue-generation")?,
         );
+        // Publishing a complete catalogue also retires its progress. Read
+        // both rows together so a concurrent publication cannot hide both.
+        let snapshot = self.store.read_snapshot()?;
         let cached: Option<Cached<RepoCatalogue>> = self.store.cached_repo_listing(&key)?;
         let mut unfinished: Option<Cached<RepoCatalogue>> =
             self.store.cached_repo_listing(&unfinished_key)?;
+        snapshot.commit()?;
         let now = Utc::now();
         let ttl = self.config.listing_ttl;
         // How the fetch of this run ended, if it ran.
@@ -643,12 +647,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 }
             };
             if matches!(end, Ok(CatalogueEnd::Complete)) {
-                self.store
-                    .save_repo_catalogue(&key, &catalogue, started_at)?;
-                // A later refresh keeps its progress.
-                self.store
-                    .delete_repo_progress(&unfinished_key, catalogue.generation)?;
-                return Ok(Refresh::fetched(catalogue, started_at));
+                let published = self.store.publish_repo_catalogue(
+                    &key,
+                    &unfinished_key,
+                    catalogue.generation,
+                    catalogue,
+                    started_at,
+                )?;
+                return Ok(Refresh::fetched(published.data, published.fetched_at));
             }
             if catalogue.pages > 0 {
                 self.store
@@ -2344,6 +2350,8 @@ fn valid_repo_part(value: &str) -> bool {
 #[cfg(test)]
 mod repo_progress_tests {
     use super::*;
+    use crate::store::TempDb;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
     use std::cell::RefCell;
 
@@ -2396,6 +2404,115 @@ mod repo_progress_tests {
             None::<String>,
             Vec::<String>::new(),
         ))?)
+    }
+
+    /// Two connections to a cache with only the first page of refresh 1.
+    fn in_progress(db: &TempDb) -> Result<(Store, Store)> {
+        let reader = Store::open(db.path())?;
+        let writer = Store::open(db.path())?;
+        let now = Utc::now();
+        reader.save_program("stellar", &json!({"id": "program"}), now)?;
+        let progress = RepoCatalogue {
+            data: vec![repo("first/repo")],
+            total: Some(2),
+            pages: 1,
+            generation: 1,
+            ..RepoCatalogue::default()
+        };
+        reader.save_repo_catalogue(&catalogue_key("unfinished-catalogue")?, &progress, now)?;
+        Ok((reader, writer))
+    }
+
+    fn finish_refresh(writer: &Store, generation: u64, now: DateTime<Utc>) -> Result<()> {
+        let mut other = repo("other/repo");
+        other["issueCount"] = json!(2);
+        let complete = RepoCatalogue {
+            data: vec![repo("first/repo"), other],
+            total: Some(2),
+            pages: 2,
+            generation,
+            ..RepoCatalogue::default()
+        };
+        writer.publish_repo_catalogue(
+            &catalogue_key("catalogue")?,
+            &catalogue_key("unfinished-catalogue")?,
+            generation,
+            complete,
+            now,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_reader_keeps_the_prefix_when_a_catalogue_is_published_between_reads() -> Result<()> {
+        let db = TempDb::new("repo-refresh")?;
+        let (mut reader, writer) = in_progress(&db)?;
+        let mut reads = 0;
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "repo_listings",
+                column_name: "raw_json",
+            } = ctx.action
+            {
+                reads += 1;
+                if reads == 2 {
+                    // The first SELECT saw no complete catalogue. Remove
+                    // the prefix just before the second SELECT reads it.
+                    finish_refresh(&writer, 1, Utc::now()).unwrap();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let options = RepoOptions {
+            freshness: Freshness::Offline,
+            ..RepoOptions::default()
+        };
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
+        let prefix = engine.repos("stellar", &options)?;
+        assert_eq!(names(&prefix), ["first/repo"]);
+        assert!(prefix.partial && !prefix.total_exact);
+        let complete = engine.repos("stellar", &options)?;
+        assert_eq!(names(&complete), ["other/repo", "first/repo"]);
+        assert!(!complete.partial && complete.total_exact);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_refresh_pages_over_the_newer_catalogue_that_won_publication() -> Result<()> {
+        let db = TempDb::new("repo-refresh")?;
+        let (mut reader, writer) = in_progress(&db)?;
+        let published = Utc::now();
+        // Publish refresh 2 when the reader prepares to save the completed
+        // refresh 1, before SQLite executes the conditional write.
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Insert {
+                table_name: "repo_listings",
+            } = ctx.action
+            {
+                finish_refresh(&writer, 2, published).unwrap();
+            }
+            Authorization::Allow
+        }))?;
+        let source = Source(RefCell::default());
+        let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
+        let mut options = RepoOptions {
+            limit: 1,
+            ..RepoOptions::default()
+        };
+        // The two refreshes disagree on which repository ranks first.
+        let first = engine.repos("stellar", &options)?;
+        options.page = 2;
+        let second = engine.repos("stellar", &options)?;
+        assert_eq!(*source.0.borrow(), [2]);
+        assert_eq!(names(&first), ["other/repo"]);
+        assert_eq!(names(&second), ["first/repo"]);
+        assert_eq!(first.as_of, second.as_of);
+        assert_eq!(
+            first.as_of.unwrap().timestamp_millis(),
+            published.timestamp_millis()
+        );
+        Ok(())
     }
 
     /// A complete catalogue of refresh 1 and the progress of refresh

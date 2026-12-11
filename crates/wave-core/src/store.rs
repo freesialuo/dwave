@@ -413,16 +413,43 @@ impl Store {
         Ok(next as u64)
     }
 
+    /// Return the complete catalogue other readers will page through. If
+    /// another refresh already published a newer one, read it in the same
+    /// transaction as the conditional write.
+    pub(crate) fn publish_repo_catalogue<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        progress_key: &str,
+        generation: u64,
+        data: T,
+        now: DateTime<Utc>,
+    ) -> Result<Cached<T>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let published = if self.save_repo_catalogue(key, &data, now)? {
+            Cached {
+                data,
+                fetched_at: now,
+            }
+        } else {
+            self.cached_repo_listing(key)?
+                .context("newer repository catalogue is missing")?
+        };
+        self.delete_repo_progress(progress_key, generation)?;
+        tx.commit()?;
+        Ok(published)
+    }
+
     /// Save a catalogue or its progress unless the stored row is ahead: of
     /// a later generation, or of the same generation with more pages.
-    /// Rows from earlier builds have no generation and count as 0.
+    /// Rows from earlier builds have no generation and count as 0. Returns
+    /// whether the given row was written.
     pub(crate) fn save_repo_catalogue<T: Serialize + ?Sized>(
         &self,
         key: &str,
         data: &T,
         now: DateTime<Utc>,
-    ) -> Result<()> {
-        self.save_metadata(
+    ) -> Result<bool> {
+        let written = self.conn.execute(
             "INSERT INTO repo_listings VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
              WHERE coalesce(json_extract(repo_listings.raw_json, '$.generation'), 0)
@@ -431,10 +458,9 @@ impl Store {
                         = coalesce(json_extract(excluded.raw_json, '$.generation'), 0)
                     AND coalesce(json_extract(repo_listings.raw_json, '$.pages'), 0)
                         <= coalesce(json_extract(excluded.raw_json, '$.pages'), 0))",
-            key,
-            data,
-            now,
-        )
+            params![key, serde_json::to_string(data)?, now.timestamp_millis()],
+        )?;
+        Ok(written != 0)
     }
 
     /// Delete the progress of refresh `generation` or an earlier one; a
@@ -997,16 +1023,19 @@ fn write_repo_id(
 }
 
 #[cfg(test)]
+pub(crate) use tests::TempDb;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     /// A database in a fresh directory under the system temp dir, removed
     /// when dropped, so a test binary also runs from a read-only location.
-    struct TempDb(PathBuf);
+    pub(crate) struct TempDb(PathBuf);
 
     impl TempDb {
-        fn new(name: &str) -> Result<Self> {
+        pub(crate) fn new(name: &str) -> Result<Self> {
             let dir = std::env::temp_dir().join(format!(
                 "dwave-{name}-{}-{}",
                 std::process::id(),
@@ -1016,7 +1045,7 @@ mod tests {
             Ok(Self(dir))
         }
 
-        fn path(&self) -> PathBuf {
+        pub(crate) fn path(&self) -> PathBuf {
             self.0.join("cache.db")
         }
     }
