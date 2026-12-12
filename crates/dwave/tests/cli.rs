@@ -3073,6 +3073,13 @@ fn explain_states_the_github_requests_without_making_any() {
         })
     );
     // A page that fills early needs fewer, a long timeline more.
+    let hint = "The estimate covers all matches. A page can stop after one extra confirmed issue.";
+    let page = explain(&["--limit", "1"], None);
+    assert_status(&page, 0);
+    assert!(String::from_utf8_lossy(&page.stdout).contains(hint));
+    let whole = explain(&["--all"], None);
+    assert_status(&whole, 0);
+    assert!(!String::from_utf8_lossy(&whole.stdout).contains(hint));
     let paged = envelope(&explain(&["--json"], None), 0);
     assert_eq!(paged["data"]["next_run"]["github"]["bound"], "about");
     assert_eq!(paged["data"]["next_run"]["github"]["requests"], 2);

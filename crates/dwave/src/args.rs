@@ -248,8 +248,9 @@ pub struct ReposArgs {
     /// Sort every matching repository, descending, before paging: issues
     /// (Wave's open-issue count), stars, forks, available (open issues with no
     /// assignee and no PR), or weighted (their points times the multiplier).
-    /// available and weighted first sync that issue scope, like `dwave sync
-    /// --unassigned --no-pr`; the other keys only read it from the cache.
+    /// available and weighted sync open, unassigned issues with no PR.
+    /// A complete catalogue with one identified repository narrows that
+    /// sync to it. An empty catalogue skips it. Other sorts use cached counts.
     /// Defaults to issues; with --search the default is best name match first.
     #[arg(long, value_enum)]
     pub sort: Option<RepoSortArg>,

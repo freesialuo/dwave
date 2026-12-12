@@ -26,6 +26,10 @@ Use `issues --preset unassigned --sort weighted` to find individual candidates b
 
 ## Recipes
 
+For repository ranking, zero matches in a complete catalogue skip the issue sync. A single identified match can use a repository-scoped sync. A one-row page of a larger catalogue still requires program-wide ranking.
+
+Paged GitHub verification can stop after confirming the page and one further candidate. Later unchecked rows make the total inexact. Use `--all` for a full check. For a human-readable description use `issue show REF --body`. JSON already carries Wave's `body`. Watch output can display cached repository references beside UUIDs. Use `issue_id` in scripts. A cached check reads the newest local observation without delaying the next watch refresh.
+
 ```sh
 dwave --json waves --next
 dwave --json waves --number 12

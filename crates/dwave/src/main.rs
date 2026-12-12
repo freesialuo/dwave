@@ -626,7 +626,9 @@ impl<'a> App<'a> {
         }
         let listing = self.engine().list(program, &filter, options)?;
         let mut report = Report::new(
-            View::Plan,
+            View::Plan {
+                paged_verify: false,
+            },
             json!({ "plan": listing.plan, "total": listing.total }),
             listing.as_of,
         )
@@ -669,7 +671,10 @@ impl<'a> App<'a> {
                 run.github = Some(cost);
             }
         }
-        let mut report = Report::new(View::Plan, to_json(plan)?, Some(self.now)).program(program);
+        let view = View::Plan {
+            paged_verify: github == Some(true),
+        };
+        let mut report = Report::new(view, to_json(plan)?, Some(self.now)).program(program);
         report.meta.warnings = warnings;
         Ok(report)
     }

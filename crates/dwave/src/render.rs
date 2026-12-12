@@ -20,7 +20,9 @@ pub enum View {
     Fields,
     Setting,
     Presets,
-    Plan,
+    Plan {
+        paged_verify: bool,
+    },
     Issues {
         weighted: bool,
     },
@@ -356,7 +358,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
-        View::Plan => {
+        View::Plan { paged_verify } => {
             let plan = data.get("plan").unwrap_or(data);
             writeln!(out, "Mode: {}", cell(&plan["mode"]))?;
             writeln!(out, "Remote query: {}", cell(&plan["remote"]))?;
@@ -384,6 +386,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             if let Some(line) = github_cost(plan) {
                 writeln!(out, "GitHub check: {line}")?;
+                if paged_verify {
+                    writeln!(out, "The estimate covers all matches. A page can stop after one extra confirmed issue.")?;
+                }
             }
             if let Some(budget) = plan["max_requests"].as_u64() {
                 writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
@@ -1998,7 +2003,9 @@ mod tests {
             Some("unknown (the matching issues are not cached yet; 100 issues per request)")
         );
         let report = Report::new(
-            View::Plan,
+            View::Plan {
+                paged_verify: false,
+            },
             plan(cost(json!(24), "about", json!(2400), 12, true), 2),
             None,
         );
