@@ -166,11 +166,13 @@ impl<'a> Watcher<'a> {
         for entry in self.store.watchlist()? {
             let id = &entry.issue_id;
             let mut cached = self.store.cached_watch_observation(id)?;
-            if cached.is_none() && self.freshness == Freshness::Offline {
-                cached = self.store.cached_issue_status(id)?;
-            }
-            let as_of = cached.as_ref().map(|issue| issue.fetched_at);
-            if self.freshness.allows_fetch(as_of, self.issue_ttl, self.now) {
+            // A listing can update the shared cache without refreshing
+            // the single-issue endpoint. Only watch checks reset its TTL.
+            let watched_at = cached.as_ref().map(|issue| issue.fetched_at);
+            if self
+                .freshness
+                .allows_fetch(watched_at, self.issue_ttl, self.now)
+            {
                 let issue = match self.source.issue(id) {
                     Ok(issue) => issue,
                     Err(error) => {
@@ -199,12 +201,9 @@ impl<'a> Watcher<'a> {
                     // The user removed this issue while the request was in flight.
                     continue;
                 }
-            } else if let Some(cached) = &cached {
-                if Freshness::Default.allows_fetch(as_of, self.issue_ttl, self.now) {
-                    result.warn(format!(
-                        "using stale Wave cache for {id} from {}",
-                        cached.fetched_at
-                    ));
+            } else if let Some(shared) = self.store.cached_issue_status(id)? {
+                if watched_at.is_none_or(|time| shared.fetched_at > time) {
+                    cached = Some(shared);
                 }
             }
             let Some(cached) = cached else {
@@ -213,6 +212,11 @@ impl<'a> Watcher<'a> {
                 continue;
             };
             let (issue, as_of) = (cached.data, cached.fetched_at);
+            if self.freshness == Freshness::Offline
+                && Freshness::Default.allows_fetch(Some(as_of), self.issue_ttl, self.now)
+            {
+                result.warn(format!("using stale Wave cache for {id} from {as_of}"));
+            }
             result.observe(as_of);
             observed.push((entry.issue_id, issue, as_of));
         }
@@ -694,6 +698,81 @@ mod tests {
         assert_eq!(stale.as_of, Some(time));
         assert!(stale.warnings[0].contains("stale Wave cache"));
         assert!(store.watch_log(None, None)?[0].snapshot.present);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_checks_report_newer_issue_data_once_without_extending_the_watch_ttl() -> Result<()> {
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            let mut store = Store::memory()?;
+            let closed = json!({"id": ID, "state": "closed"});
+            let source = Fixture(RefCell::new(VecDeque::from([
+                Ok(Some(json!({"id": ID, "state": "open"}))),
+                Ok(Some(closed.clone())),
+            ])));
+            let start = now();
+            store.watch_add(ID, None, start)?;
+            Watcher::new(&mut store, &source, start, TTL, Freshness::Default).check(None)?;
+
+            let updated = start + TimeDelta::seconds(299);
+            store.upsert_issue(&closed, updated)?;
+            let changed = Watcher::new(&mut store, &source, updated, TTL, freshness).check(None)?;
+            assert_eq!(changed.as_of, Some(updated));
+            assert!(!changed.partial);
+            assert!(matches!(
+                changed.changes.as_slice(),
+                [ChangeEvent {
+                    kind: ChangeKind::StateChanged { .. },
+                    ..
+                }]
+            ));
+
+            let expiry = start + TimeDelta::seconds(300);
+            let offline =
+                Watcher::new(&mut store, &source, expiry, TTL, Freshness::Offline).check(None)?;
+            assert!(offline.warnings.is_empty());
+            assert!(offline.changes.is_empty());
+            assert_eq!(offline.as_of, Some(updated));
+            assert_eq!(source.0.borrow().len(), 1);
+            assert_eq!(store.watch_log(None, None)?.len(), 2);
+
+            let refreshed =
+                Watcher::new(&mut store, &source, expiry, TTL, Freshness::Default).check(None)?;
+            assert_eq!(refreshed.as_of, Some(expiry));
+            assert!(refreshed.changes.is_empty());
+            assert!(source.0.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_checks_follow_newer_missing_and_reappearing_issues() -> Result<()> {
+        let mut store = Store::memory()?;
+        let issue = json!({"id": ID, "state": "open"});
+        let source = Fixture(RefCell::new(VecDeque::from([
+            Ok(Some(issue.clone())),
+            Ok(None),
+        ])));
+        let start = now();
+        store.watch_add(ID, None, start)?;
+        Watcher::new(&mut store, &source, start, TTL, Freshness::Default).check(None)?;
+
+        let missing = start + TimeDelta::seconds(1);
+        store.set_issue_missing(ID, missing)?;
+        let gone =
+            Watcher::new(&mut store, &source, missing, TTL, Freshness::Default).check(None)?;
+        assert_eq!(gone.as_of, Some(missing));
+        assert_eq!(gone.changes[0].kind, ChangeKind::Disappeared);
+
+        let fresh = start + TimeDelta::seconds(2);
+        let absent = Watcher::new(&mut store, &source, fresh, TTL, Freshness::Fresh).check(None)?;
+        assert!(absent.changes.is_empty());
+        let back = start + TimeDelta::seconds(3);
+        store.upsert_issue(&issue, back)?;
+        let reappeared =
+            Watcher::new(&mut store, &source, back, TTL, Freshness::Offline).check(None)?;
+        assert_eq!(reappeared.as_of, Some(back));
+        assert_eq!(reappeared.changes[0].kind, ChangeKind::Reappeared);
         Ok(())
     }
 

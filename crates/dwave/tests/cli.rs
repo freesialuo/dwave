@@ -434,6 +434,83 @@ fn emits_one_ndjson_envelope_per_preset() {
 }
 
 #[test]
+fn shortlist_watch_references_survive_disappearance_and_leave_json_unchanged() {
+    let fixture = Fixture::new("watch-refs");
+    fixture.write_issue(0);
+    let human = |args: &[&str], code| {
+        let out = fixture
+            .command()
+            .args(args)
+            .args(["--offline", "-v"])
+            .output()
+            .unwrap();
+        assert_status(&out, code);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Requests: 0"));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("org/project#77") && text.contains(ISSUE_ID),
+            "{text}"
+        );
+        text
+    };
+    human(&["watch", "add", ISSUE_ID, "--note", "shortlist"], 0);
+    fixture
+        .store()
+        .watch_add(MISSING_ID, None, Utc::now())
+        .unwrap();
+    let list = human(&["watch", "list"], 0);
+    assert!(list.contains("shortlist") && list.contains(MISSING_ID));
+    let json = envelope(&fixture.run(&["watch", "list", "--offline", "--json"]), 0);
+    assert_eq!(json["data"][0]["issue_id"], ISSUE_ID);
+    assert_eq!(json["data"][0].as_object().unwrap().len(), 3);
+    fixture.store().watch_remove(MISSING_ID).unwrap();
+    envelope(&fixture.run(&["watch", "check", "--offline", "--json"]), 0);
+    fixture
+        .store()
+        .set_issue_missing(ISSUE_ID, Utc::now())
+        .unwrap();
+    assert!(human(&["watch", "check"], 10).contains("disappeared"));
+    let history = human(&["watch", "log"], 0);
+    assert!(history
+        .lines()
+        .filter(|line| line.contains(ISSUE_ID))
+        .all(|line| line.contains("org/project#77")));
+    human(&["watch", "rm", ISSUE_ID], 0);
+}
+
+#[test]
+fn shortlist_issue_details_share_ranking_math_and_preserve_body_lines_on_request() {
+    let fixture = Fixture::new("shortlist-details");
+    let issue = json!({
+        "id": ISSUE_ID, "title": "Docs", "points": 12.5, "pointsMultiplier": 3,
+        "labels": [{"name": "good first issue"}, "Rust", {"name": "\u{1b}[31mtest"}],
+        "body": "First line\r\n\n  Run \u{1b}[31mtests"
+    });
+    fixture.store().upsert_issue(&issue, Utc::now()).unwrap();
+    let args = ["issue", "show", ISSUE_ID, "--offline"];
+    let out = fixture.run(&args);
+    assert_status(&out, 0);
+    let summary = String::from_utf8(out.stdout).unwrap();
+    assert!(summary.contains("Weighted points: 38 (3x)"), "{summary}");
+    assert!(summary.contains("Labels: good first issue, Rust,  [31mtest"));
+    assert!(!summary.contains("First line") && !summary.contains('\u{1b}'));
+    let out = fixture.command().args(args).arg("--body").output().unwrap();
+    assert_status(&out, 0);
+    let full = String::from_utf8(out.stdout).unwrap();
+    assert!(full.contains("First line\n\n  Run  [31mtests\n") && !full.contains('\u{1b}'));
+    let json = envelope(
+        &fixture
+            .command()
+            .args(args)
+            .args(["--body", "--json"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(json["data"], issue);
+}
+
+#[test]
 fn watch_reports_confirmed_changes_and_partial_errors_with_json() {
     let fixture = Fixture::new("watch");
     fixture.write_issue(0);
@@ -2996,6 +3073,13 @@ fn explain_states_the_github_requests_without_making_any() {
         })
     );
     // A page that fills early needs fewer, a long timeline more.
+    let hint = "The estimate covers all matches. A page can stop after one extra confirmed issue.";
+    let page = explain(&["--limit", "1"], None);
+    assert_status(&page, 0);
+    assert!(String::from_utf8_lossy(&page.stdout).contains(hint));
+    let whole = explain(&["--all"], None);
+    assert_status(&whole, 0);
+    assert!(!String::from_utf8_lossy(&whole.stdout).contains(hint));
     let paged = envelope(&explain(&["--json"], None), 0);
     assert_eq!(paged["data"]["next_run"]["github"]["bound"], "about");
     assert_eq!(paged["data"]["next_run"]["github"]["requests"], 2);
