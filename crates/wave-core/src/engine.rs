@@ -1778,6 +1778,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             return Ok(None);
         }
         let search = plan.local.search.is_some();
+        let catalogue_repo = plan.remote.repo_id.is_some() && plan.local.repos.is_empty();
         let mut complete = Vec::new();
         let mut prefix = None;
         for (key, state) in self.store.listing_scopes()? {
@@ -1789,7 +1790,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 continue;
             }
             let (_, cached): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
-            if !cached.covers(&plan.remote) {
+            if !cached.covers(&plan.remote)
+                || (catalogue_repo && cached.repo_id.is_none() && state.run.is_some())
+            {
                 continue;
             }
             let observed = if search && state.run.is_some() {
@@ -1917,10 +1920,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             && options.freshness != Freshness::Fresh
             && planned.remote.repo_id.is_some()
         {
-            if let Some(exact) = current
-                .as_ref()
-                .filter(|s| s.run.is_none() && s.as_of.is_some())
-            {
+            if let Some(exact) = current.as_ref().filter(|s| {
+                // A finished program scan may replace a paused catalogue
+                // scope, too, if its scan started after the visible pages.
+                if s.run.is_some() {
+                    catalogue_repo
+                } else {
+                    s.as_of.is_some()
+                }
+            }) {
                 return self.newer_repo_snapshot(planned, exact, options.freshness);
             }
         }
@@ -2010,7 +2018,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
     // Issue rows are shared, but each scope owns its membership. A later
     // program sync can add or drop issues that an exact repo cache still
-    // misses or retains. Compare complete scans in the same read snapshot.
+    // misses or retains. Compare a complete replacement against the exact
+    // scope's last observation in the same read snapshot.
     fn newer_repo_snapshot(
         &self,
         mut plan: Plan,
@@ -2021,7 +2030,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut latest = None;
         let mut replacement = None;
         for (key, state) in self.store.listing_scopes()? {
-            if !state.can_supersede(exact)
+            if state.run.is_some()
+                || state.as_of.is_none()
+                || !state.can_supersede(exact)
                 || state.first_request_at <= latest
                 || freshness.allows_fetch(state.as_of, self.config.listing_ttl, now)
             {

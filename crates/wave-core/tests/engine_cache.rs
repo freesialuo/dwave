@@ -2083,6 +2083,162 @@ fn a_single_repo_catalogue_reuses_complete_but_not_unfinished_program_syncs() ->
 }
 
 #[test]
+fn single_repo_ranking_prefers_a_newer_complete_program_snapshot_to_a_paused_refresh() -> Result<()>
+{
+    for visible in [true, false] {
+        let mut store = Store::memory()?;
+        let old = available_issue("old", REPO, Some(REPO_UUID), 100);
+        let new = available_issue("new", REPO, Some(REPO_UUID), 200);
+        let other = available_issue("other", "other/repo", Some("other-id"), 500);
+        let interrupted = if visible {
+            page(100, None, Some("repo-page-2"), 1, vec![old.clone()])
+        } else {
+            Reply::BeforeListing(Box::new(|| Err(BudgetExhausted.into())))
+        };
+        let source = Fixture::new([
+            Reply::Program,
+            catalogue_page(
+                Some("exact"),
+                1,
+                1,
+                false,
+                vec![repo_record(REPO, REPO_UUID, 9, 0)],
+            ),
+            page(1, None, None, 1, vec![old]),
+            interrupted,
+            page(1, None, None, 2, vec![new.clone()]),
+            page(100, None, Some("global-page-2"), 2, vec![new]),
+            page(100, Some("global-page-2"), None, 2, vec![other]),
+        ]);
+        let options = RepoOptions {
+            search: Some("exact".into()),
+            ..ranked_by(RepoOrder::Weighted)
+        };
+        let first = Engine::new(
+            &mut store,
+            &source,
+            EngineConfig {
+                max_requests: 4,
+                ..EngineConfig::default()
+            },
+        )
+        .ranked_repos("stellar", &options)?;
+        assert!(first.partial);
+        assert!(first.data[0][AVAILABLE_FIELD].is_null());
+
+        let pending = Engine::new(
+            &mut store,
+            &source,
+            EngineConfig {
+                max_requests: 2,
+                ..EngineConfig::default()
+            },
+        )
+        .list("stellar", &available_filter(), whole_set())?;
+        assert!(pending.partial);
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        let offline = engine.ranked_repos(
+            "stellar",
+            &RepoOptions {
+                freshness: Freshness::Offline,
+                ..options.clone()
+            },
+        )?;
+        assert!(offline.partial);
+        assert!(offline.data[0][AVAILABLE_FIELD].is_null());
+        assert!(!offline
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("broader listing")));
+        let complete = engine.list("stellar", &available_filter(), whole_set())?;
+        assert!(!complete.partial);
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            let rows = engine.ranked_repos(
+                "stellar",
+                &RepoOptions {
+                    freshness,
+                    ..options.clone()
+                },
+            )?;
+            assert!(!rows.partial, "{:?}", rows.warnings);
+            assert_eq!(rows.data[0][AVAILABLE_FIELD]["weighted_points"], 800);
+        }
+        source.complete();
+    }
+    Ok(())
+}
+
+#[test]
+fn single_repo_ranking_keeps_its_newer_prefix_over_an_older_complete_program_snapshot() -> Result<()>
+{
+    let mut store = Store::memory()?;
+    let old = available_issue("old", REPO, Some(REPO_UUID), 100);
+    let new = available_issue("new", REPO, Some(REPO_UUID), 200);
+    let extra = available_issue("extra", REPO, Some(REPO_UUID), 50);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![old.clone()]),
+        page(100, None, None, 1, vec![old]),
+        Reply::Program,
+        catalogue_page(
+            Some("exact"),
+            1,
+            1,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 9, 0)],
+        ),
+        page(1, None, None, 2, vec![new.clone()]),
+        page(100, None, Some("repo-page-2"), 2, vec![new]),
+        page(100, Some("repo-page-2"), None, 2, vec![extra]),
+    ]);
+    let broad = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &available_filter(),
+        whole_set(),
+    )?;
+    assert!(!broad.partial);
+    let options = RepoOptions {
+        search: Some("exact".into()),
+        ..ranked_by(RepoOrder::Weighted)
+    };
+    let interrupted = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 4,
+            ..EngineConfig::default()
+        },
+    )
+    .ranked_repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Fresh,
+            ..options.clone()
+        },
+    )?;
+    assert!(interrupted.partial);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let offline = engine.ranked_repos(
+        "stellar",
+        &RepoOptions {
+            freshness: Freshness::Offline,
+            ..options.clone()
+        },
+    )?;
+    assert!(offline.partial);
+    assert!(offline.data[0][AVAILABLE_FIELD].is_null());
+    let resumed = engine.ranked_repos("stellar", &options)?;
+    assert!(!resumed.partial);
+    assert_eq!(resumed.data[0][AVAILABLE_FIELD]["weighted_points"], 1000);
+    assert_eq!(
+        source.repo_ids().last().and_then(Option::as_deref),
+        Some(REPO_UUID)
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn repo_catalogue_is_sorted_across_upstream_pages_cached_and_teaches_repo_ids() -> Result<()> {
     let mut store = Store::memory()?;
     // Wave pins a featured repository ahead of its sort key, and a repository
