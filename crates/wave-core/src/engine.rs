@@ -1865,11 +1865,22 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.sort,
             options.forced_scope(),
         );
+        let current = self.store.scope_state(&scope_key(&planned)?)?;
+        if !options.full
+            && options.freshness != Freshness::Fresh
+            && planned.remote.repo_id.is_some()
+        {
+            if let Some(exact) = current
+                .as_ref()
+                .filter(|s| s.run.is_none() && s.as_of.is_some())
+            {
+                return self.newer_repo_snapshot(planned, exact, options.freshness);
+            }
+        }
         // Offline title search compares all compatible caches in offline_listing.
         if options.freshness == Freshness::Offline && filter.search.is_some() {
             return Ok(planned);
         }
-        let current = self.store.scope_state(&scope_key(&planned)?)?;
         // A paged title search can use a fresh, complete scope even when
         // ordinary pagination has already cached a prefix of the program.
         let search_prefix = planned.mode == Mode::Passthrough
@@ -1936,10 +1947,54 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     )
                 });
             if usable {
+                // A paged query can also reach an older repository snapshot
+                // via its scoped counterpart when its own cache is cold.
+                if candidate.remote.repo_id.is_some() && state.run.is_none() {
+                    return self.newer_repo_snapshot(candidate, &state, options.freshness);
+                }
                 return Ok(candidate);
             }
         }
         Ok(planned)
+    }
+
+    // Issue rows are shared, but each scope owns its membership. A later
+    // program sync can add or drop issues that an exact repo cache still
+    // misses or retains. Compare complete scans in the same read snapshot.
+    fn newer_repo_snapshot(
+        &self,
+        mut plan: Plan,
+        exact: &ScopeState,
+        freshness: Freshness,
+    ) -> Result<Plan> {
+        let now = Utc::now();
+        let mut latest = None;
+        let mut replacement = None;
+        for (key, state) in self.store.listing_scopes()? {
+            if !state.can_supersede(exact)
+                || state.first_request_at <= latest
+                || freshness.allows_fetch(state.as_of, self.config.listing_ttl, now)
+            {
+                continue;
+            }
+            let (mode, remote): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
+            if mode == Mode::ScopedSync && remote.covers(&plan.remote) {
+                latest = state.first_request_at;
+                replacement = Some(remote);
+            }
+        }
+        if let Some(remote) = replacement {
+            // Keep the predicates we now check locally visible in --explain.
+            if remote.state.is_none() {
+                plan.local.state = plan.remote.state;
+            }
+            if remote.has_pr.is_none() {
+                plan.local.has_pr = plan.remote.has_pr;
+            }
+            plan.mode = Mode::ScopedSync;
+            plan.remote = remote;
+        }
+        Ok(plan)
     }
 
     fn needs_sync(

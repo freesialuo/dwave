@@ -52,9 +52,11 @@ cargo run --release -p dwave -- --help
 ## Quick Start
 
 ```sh
-# Select a Wave program and view its active wave (dates in local time, with a countdown).
+# Check the schedule in local time before a round starts.
 dwave program use stellar
-dwave waves --current
+dwave waves --next                                    # next scheduled start
+dwave waves --number 12                               # follow one round across status changes
+dwave waves --current                                 # empty between rounds
 
 # Find a repository, then query it (a single --repo keeps queries to a few requests).
 dwave repos --search wallet --language Rust
@@ -64,6 +66,7 @@ dwave issues --repo owner/repo --preset untouched --limit 20
 # Count open, unassigned, no-PR issues per repository (one 26-request sync, then free).
 dwave sync --scope unassigned
 dwave repos --sort available                          # rank repositories by available issues (Wave's view)
+dwave issues --preset unassigned --sort weighted --limit 10  # rank individual issues by points × multiplier
 dwave issues --preset unassigned --group-by repo
 dwave issues --preset unassigned --repo owner/repo --group-by repo --github  # GitHub-verified count
 dwave issues --repo owner/repo --unassigned --min-points 100 --explain
@@ -87,7 +90,7 @@ Run `dwave <command> --help` for full option details on any subcommand.
 |---|---|
 | `dwave program show [<slug>]` | Show details for `<slug>` or the active program |
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
-| `dwave waves [--current]` | List waves in the selected program with their USD budget, start and end in local time, and a countdown (`--current` filters to active waves) |
+| `dwave waves [--current\|--next\|--number <N>]` | List the program schedule with USD budgets, local dates and a countdown. Select active waves, the next start, or a specific wave number. |
 | `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks\|available\|weighted] [--limit <n>] [--page <n>]` | List the program's repositories with open and available issue counts, points left, multipliers, and tags, sorted over every matching repository (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
 | `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale); `--github` keeps only GitHub-verified available issues when the filter asks for them, and otherwise annotates each row |
 | `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set (with `--github`, only issues GitHub shows as available) |
@@ -126,14 +129,18 @@ To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE
 
 **Waves.** The `dwave waves` table has the columns `WAVE`, `STATUS`, `BUDGET`, `START`, `END`, and `WHEN`. `START` and `END` are in the machine's local time zone as `YYYY-MM-DD Ddd HH:MM ±HH:MM` (each date carries its own offset, so rows on either side of a daylight-saving change can differ). `WHEN` says where now falls: `starts in …`, `ends in …`, `started … ago`, or `ended … ago` (rounded down to `Nd Hh`, `Hh Mm`, `Mm`, or `<1m`), or `-` when neither date is known. A footer names the current local offset. `--json` and `--ndjson` keep Wave's raw UTC `startDate` and `endDate`. When no wave is active, `waves --current` prints `No matching waves`.
 
+Between rounds, use `dwave waves --next` to see the earliest future start. It includes ties, skips ended or cancelled waves and invalid dates, and accepts a missing end date. Use `dwave waves --number 12` to look up a positive wave number regardless of status. Choose one selector at a time. All three use the same cached schedule. They leave `issues` and `repos` scoped to the selected program, so a preview list can change before the wave opens.
+
 ### Filtering, Presets, and Query Modes
 
-`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|created` (default `updated`, descending; ties fall back to the other timestamp, then repository name, issue number, and Wave ID, and issues without points sort last under `points`; a passthrough page listing keeps Wave's order), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
+`dwave issues` and `dwave sync` support `--preset <name>` / `--scope <preset>` plus explicit filter flags. Explicit flags override preset fields; repeating `--repo` or `--label` replaces the preset's corresponding list. `issues` also accepts `--sort updated|points|weighted|created` (default `updated`, descending; ties fall back to the other timestamp, then repository name, issue number, and Wave ID, and issues without points sort last under `points`; a passthrough page listing keeps Wave's order), `--limit <n>` (default `20`), `--page <n>` (default `1`), `--group-by repo`, `--all`, `--new-since-last`, `--github`, `--full`, and `--explain`.
 
 **Server-pushed vs. local filters:**
 
 - **Server-pushed** (evaluated remotely and re-checked locally): `--state <state|all>` (default `open`), `--never-applied` / `--has-applications`, `--has-pr` / `--no-pr`, and a single `--repo <OWNER/REPO>`. On a cold cache, a single `--repo` costs one extra request to resolve its Wave repository UUID (cached afterwards, and skipped if `dwave repos` already listed it); a repository outside the program is an error that points to `dwave repos --search`. `--offline` never resolves remotely. `--explain` resolves the UUID only when it has to measure a scope of unknown size (see below); otherwise, and always with `--offline`, it shows the program-wide plan until the UUID is cached, so run `dwave repos --search` first to see the narrowed plan.
-- **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned` (`--unassigned` also narrows the synced scope to issues with no Wave applicant assigned; the local check also counts GitHub assignees), `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|created`.
+- **Local-only** (require syncing the matching remote scope first): `--pending <N|N..=M|..=M|N..>`, `--assigned` / `--unassigned` (`--unassigned` also narrows the synced scope to issues with no Wave applicant assigned; the local check also counts GitHub assignees), `--min-points <n>`, `--max-points <n>`, repeatable `--label <name>` (AND), multiple different `--repo <OWNER/REPO>` values (OR over the program-wide scope, so expensive; run one `--repo` at a time for cheap queries), `--updated-since <dur>`, and `--sort points|weighted|created`.
+
+**Weighted ranking.** `dwave issues --preset unassigned --sort weighted` orders candidates by `points × pointsMultiplier`, rounded once per issue. For example, 150 points at 4× ranks above 200 points at 2×. A missing multiplier defaults to 1. Unknown points sort last. This view adds `WEIGHTED` beside `POINTS` and `dwave_weighted_points` (an integer or `null`) to each issue in JSON and NDJSON. `--min-points` and `--max-points` always compare the original score, including fractional values, against inclusive bounds. Use `--github` to verify availability.
 
 **Title search.** `issues --search TEXT` matches a case-insensitive, literal substring of the issue title. For example, `--search Card` matches `ProposalCard`. Use a single `--repo OWNER/REPO` to keep the scan small. Searches share cached listings across keywords. A complete program-wide search with `--all` can exceed the default request budget, so use `--explain` to inspect its cost.
 
@@ -156,7 +163,7 @@ With `issues --github --explain`, the plan adds a `GitHub check:` line computed 
 
 | Preset | Filter | Cost on a fresh cache (program-wide) | Notes |
 |---|---|---|---|
-| `untouched` | `state=open`, `--never-applied`, `--no-pr` | 1 page (passthrough); ~38 pages when synced (`--new-since-last`, `--full`, `--sort points\|created`, `--github`) | Open issues with no Wave PR link |
+| `untouched` | `state=open`, `--never-applied`, `--no-pr` | 1 page (passthrough); ~38 pages when synced (`--new-since-last`, `--full`, `--sort points\|weighted\|created`, `--github`) | Open issues with no Wave PR link |
 | `open-pending-0` | `state=open`, `--pending 0`, `--unassigned`, `--no-pr` | ~25 pages | Same results as `unassigned` in practice (see below) |
 | `unassigned` | `state=open`, `--unassigned`, `--no-pr` | ~25 pages | Open unassigned issues with no Wave PR link |
 | `high-value` | `state=open`, `--unassigned`, `--min-points <high_value_min_points>` | ~32 pages | Fits the default budget of 50 requests. Default threshold is `200`, the official High tier (configurable via `dwave config set high_value_min_points <n>`) |
@@ -195,18 +202,21 @@ dwave issues --repo owner/name --preset untouched --new-since-last
 
 `--sort issues`, `stars`, and `forks` never request issues: they read `AVAILABLE` and `WEIGHTED PTS` from the cache, and when those counts are older than `listing_ttl` they still show them with an "as of" warning. Fill or refresh them with `dwave sync --scope unassigned` (the same scope as `dwave sync --unassigned --no-pr`; about 26 requests on a cold Stellar cache, incremental afterwards). `--sort available` and `--sort weighted` sync that scope themselves first (about 37 requests in all on a cold Stellar cache, within the default budget of 50; at most one program request, `--fresh` included); if the budget cannot cover the sync, the command fails with a `--max-requests` suggestion and the catalogue stays cached. If the budget runs out partway through the catalogue, the result is marked partial with a warning saying how many repositories were listed and sorted; rerun without `--fresh` to continue from the next upstream page. A listing that stays short of Wave's own repository count, or whose pages keep repeating, is never cached as complete: it stays partial with a warning and `page.total_exact: false`. `repos` supports `--json` / `--ndjson`, `--fresh` refetches the catalogue, and `--offline` serves the cached one (an unfinished one as partial).
 
+When you drill into one repository, a compatible full program scan that started after the repository's last observation can supply newer results. An unfinished scan cannot replace a complete repository snapshot. Use `--full` to request a full sync of that repository.
+
 **Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
 
 ```sh
 dwave issues --preset unassigned --group-by repo --explain  # size, next-run cost, budget; at most 2 requests
 dwave sync --scope unassigned                               # ~26 requests on a fresh cache
 dwave issues --preset unassigned --group-by repo            # 0 requests: issues, points, weighted points per repo
-dwave issues --preset unassigned --repo owner/name          # 0 requests: drill into one repository
+dwave issues --preset unassigned --group-by repo --sort weighted  # rank by total weighted points
+dwave issues --preset unassigned --repo owner/name          # drill into one repository
 dwave issues --preset unassigned --group-by repo --github   # GitHub-verified counts: 1 GitHub request per 100 issues
 dwave --ndjson issues --preset unassigned --all             # every matching issue, one envelope per line
 ```
 
-Groups are ordered by issue count, then weighted points, then name; with `--sort points` by total points (then weighted points and issue count), and with `--sort updated` or `--sort created` by each group's most recently updated or created issue. This costs no extra requests. `--limit` / `--page` page the sorted groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--new-since-last`. Both work with `--github`: `--all --github` verifies or annotates like any `--github` query, and `--group-by repo --github` counts only the issues GitHub shows as available, so it needs an availability filter (`--no-pr` or `--unassigned`, or a preset with either; otherwise it exits with code `2`). If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
+Groups default to issue count, then weighted points, then name. `--sort weighted` ranks by total weighted points, then issue count and name. `--sort points` ranks by total base points, then weighted points and issue count. `--sort updated` or `--sort created` uses the group's newest corresponding timestamp. This costs no extra requests. `--limit` / `--page` page the sorted groups (default: all of them on one page, so `--page` needs `--limit`). `--all` returns every matching issue and cannot be combined with `--limit`, `--page`, or `--group-by`. Neither works with `--new-since-last`. Both work with `--github`: `--all --github` verifies or annotates like any `--github` query, and `--group-by repo --github` counts only the issues GitHub shows as available, so it needs an availability filter (`--no-pr` or `--unassigned`, or a preset with either; otherwise it exits with code `2`). If the request budget runs out mid-sync, the results are marked partial with a warning saying how much of the scope is cached; rerun to continue.
 
 ## JSON Output, Watch Events, and Automation
 

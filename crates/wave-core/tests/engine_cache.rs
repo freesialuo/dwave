@@ -842,6 +842,52 @@ fn rerun_after_the_budget_error_does_not_probe_again() -> Result<()> {
 }
 
 #[test]
+fn points_bounds_compare_numeric_values_without_rounding_in_a_cached_shortlist() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut rows = Vec::new();
+    for (id, points) in [
+        ("below", json!(199.9)),
+        ("lower", json!(200.0)),
+        ("between", json!(200.5)),
+        ("upper", json!(201)),
+        ("above", json!(201.1)),
+        ("negative", json!(-1.5)),
+        ("text", json!("200")),
+        ("null", Value::Null),
+    ] {
+        let mut row = issue(id, 0, false, RECENT);
+        row["points"] = points;
+        rows.push(row);
+    }
+    let total = rows.len() as u64;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, total, vec![rows[0].clone()]),
+        page(100, None, None, total, rows),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    for (min, max, expected) in [
+        (Some(200), Some(201), vec!["upper", "between", "lower"]),
+        (Some(201), None, vec!["above", "upper"]),
+        (None, Some(200), vec!["lower", "below"]),
+    ] {
+        let filter = Filter {
+            points: Some(Bounds { min, max }),
+            ..unassigned()
+        };
+        let options = ListingOptions {
+            sort: Sort::Points,
+            ..whole_set()
+        };
+        let result = engine.list("stellar", &filter, options)?;
+        assert_eq!(ids(&result), expected);
+        assert!(result.total_exact);
+    }
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn unassigned_scope_pushes_wave_predicate_but_still_checks_github_assignees() -> Result<()> {
     let mut store = Store::memory()?;
     let free = issue("free", 300, false, RECENT);
@@ -1341,6 +1387,223 @@ fn repo_issue(id: &str, points: u32) -> Value {
     let mut value = issue(id, points, false, RECENT);
     value["repo"]["id"] = json!(REPO_UUID);
     value
+}
+
+#[test]
+fn repo_shortlist_uses_a_newer_complete_program_sync_and_preserves_discovery() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = repo_issue("new", 200);
+    let other = available_issue("other", "org/other", Some("other-id"), 400);
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 0, 0)],
+        ),
+        page(1, None, None, 0, vec![]),
+        page(1, None, None, 2, vec![other.clone()]),
+        page(100, None, None, 2, vec![other, row]),
+        // --fresh still refreshes the repository itself.
+        Reply::Program,
+        page(100, None, None, 1, vec![repo_issue("later", 150)]),
+    ]);
+    let repo = Filter {
+        repos: vec![REPO.into()],
+        ..unassigned()
+    };
+    let discovery = ListingOptions {
+        new_since_last: true,
+        ..ListingOptions::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let empty = engine.list("stellar", &repo, discovery)?;
+    assert!(empty.data.is_empty());
+    let broad = engine.list("stellar", &unassigned(), whole_set())?;
+    assert!(broad.as_of > empty.as_of);
+    for freshness in [Freshness::Default, Freshness::Offline] {
+        let options = ListingOptions {
+            freshness,
+            ..whole_set()
+        };
+        let plan = engine.explain("stellar", &repo, options)?;
+        let listing = engine.list("stellar", &repo, options)?;
+        assert_eq!(ids(&listing), ["new"]);
+        assert_eq!(listing.as_of, broad.as_of);
+        assert!(listing.total_exact && !listing.partial);
+        assert_eq!(plan.remote, listing.plan.remote);
+        assert_eq!(plan.next_sync, Some(NextSync::Cached));
+        assert_eq!(plan.next_run.unwrap().requests, Some(0));
+    }
+    assert_eq!(ids(&engine.list("stellar", &repo, discovery)?), ["new"]);
+    assert!(engine.list("stellar", &repo, discovery)?.data.is_empty());
+
+    let fresh = ListingOptions {
+        freshness: Freshness::Fresh,
+        ..whole_set()
+    };
+    assert_eq!(
+        engine.explain("stellar", &repo, fresh)?.next_sync,
+        Some(NextSync::Incremental)
+    );
+    let updated = engine.list("stellar", &repo, fresh)?;
+    assert_eq!(ids(&updated), ["later"]);
+    assert_eq!(
+        source.queries().last().unwrap().repo_id.as_deref(),
+        Some(REPO_UUID)
+    );
+    let reread = engine.list("stellar", &repo, whole_set())?;
+    assert_eq!(reread.as_of, updated.as_of);
+    assert_eq!(ids(&reread), ["later"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> Result<()> {
+    let paged = ListingOptions::default();
+    for (seed, options) in [
+        (paged, paged),
+        (whole_set(), whole_set()),
+        (whole_set(), paged),
+    ] {
+        let mut store = Store::memory()?;
+        let mut taken = repo_issue("taken", 400);
+        taken["prLink"] = json!("pr");
+        let mut closed = repo_issue("closed", 400);
+        closed["state"] = json!("closed");
+        let row = repo_issue("open", 100);
+        let source = Fixture::new([
+            Reply::Program,
+            repos_reply(
+                Some(REPO),
+                1,
+                100,
+                false,
+                vec![repo_record(REPO, REPO_UUID, 0, 0)],
+            ),
+            page(if seed.all { 1 } else { 20 }, None, None, 0, vec![]),
+            page(1, None, None, 3, vec![row.clone()]),
+            page(100, None, None, 3, vec![row, taken, closed]),
+        ]);
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        let repo = Filter {
+            repos: vec![REPO.into()],
+            has_pr: Some(false),
+            ..Filter::default()
+        };
+        assert!(engine.list("stellar", &repo, seed)?.data.is_empty());
+        let all_states = Filter {
+            state: None,
+            ..Filter::default()
+        };
+        let broad = engine.list("stellar", &all_states, whole_set())?;
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let options = ListingOptions {
+                freshness,
+                ..options
+            };
+            let result = engine.list("stellar", &repo, options)?;
+            assert_eq!(ids(&result), ["open"]);
+            assert_eq!(result.as_of, broad.as_of);
+            assert!(result.total_exact && !result.partial);
+            let plan = engine.explain("stellar", &repo, options)?;
+            assert_eq!(plan.remote, broad.plan.remote);
+            assert_eq!(plan.next_sync, Some(NextSync::Cached));
+            let local = serde_json::to_value(&plan.local)?;
+            assert_eq!(local["state"], "open");
+            assert_eq!(local["has_pr"], false);
+        }
+        source.complete();
+    }
+    Ok(())
+}
+
+#[test]
+fn repo_shortlist_keeps_exact_membership_until_the_newer_program_sync_finishes() -> Result<()> {
+    let mut store = Store::memory()?;
+    let old = repo_issue("old", 100);
+    let free = repo_issue("shared", 200);
+    let mut taken = free.clone();
+    taken["assignees"] = json!([{"login": "contributor"}]);
+    let other = available_issue("other", "org/other", Some("other-id"), 400);
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 1, 0)],
+        ),
+        page(1, None, None, 2, vec![old.clone()]),
+        page(100, None, None, 2, vec![old.clone(), free]),
+        page(1, None, None, 2, vec![taken.clone()]),
+        page(100, None, Some("next"), 2, vec![taken]),
+        page(100, Some("next"), None, 2, vec![other]),
+        page(1, None, None, 1, vec![old.clone()]),
+        page(100, None, None, 1, vec![old]),
+    ]);
+    let repo = Filter {
+        repos: vec![REPO.into()],
+        search: Some("test".into()),
+        ..unassigned()
+    };
+    let exact = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &repo,
+        whole_set(),
+    )?;
+    assert_eq!(ids(&exact), ["old", "shared"]);
+    let paused = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 2,
+            ..EngineConfig::default()
+        },
+    )
+    .list("stellar", &unassigned(), whole_set())?;
+    assert!(paused.partial);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..whole_set()
+    };
+    for options in [whole_set(), offline] {
+        let cached = engine.list("stellar", &repo, options)?;
+        // The unfinished sync cannot replace exact membership, but the
+        // shared issue now has a GitHub assignee and must be filtered out.
+        assert_eq!(ids(&cached), ["old"]);
+        assert_eq!(cached.as_of, exact.as_of);
+        assert!(cached.total_exact && !cached.partial);
+    }
+    let completed = engine.list("stellar", &unassigned(), whole_set())?;
+    for options in [whole_set(), offline] {
+        let cached = engine.list("stellar", &repo, options)?;
+        assert!(cached.data.is_empty());
+        assert_eq!(cached.as_of, completed.as_of);
+        assert!(cached.total_exact && !cached.partial);
+    }
+    let full = ListingOptions {
+        full: true,
+        ..whole_set()
+    };
+    assert_eq!(
+        engine.explain("stellar", &repo, full)?.next_sync,
+        Some(NextSync::Full)
+    );
+    let replacement = engine.list("stellar", &repo, full)?;
+    assert_eq!(ids(&replacement), ["old"]);
+    assert_eq!(replacement.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(
+        engine.list("stellar", &repo, offline)?.as_of,
+        replacement.as_of
+    );
+    source.complete();
+    Ok(())
 }
 
 #[test]

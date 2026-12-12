@@ -1,4 +1,4 @@
-use crate::source::RemoteQuery;
+use crate::{rollup::weighted_points, source::RemoteQuery};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,9 +12,17 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    fn contains(self, value: u64) -> bool {
-        self.min.is_none_or(|min| value >= u64::from(min))
-            && self.max.is_none_or(|max| value <= u64::from(max))
+    fn contains<T: From<u32> + PartialOrd>(self, value: T) -> bool {
+        self.min.is_none_or(|min| value >= T::from(min))
+            && self.max.is_none_or(|max| value <= T::from(max))
+    }
+
+    fn contains_points(self, issue: &Value) -> bool {
+        if let Some(value) = issue["points"].as_u64() {
+            return self.contains(value);
+        }
+        // Compare fractional scores before any rounding for display or rollups.
+        points(issue).is_some_and(|value| value >= 0.0 && self.contains(value))
     }
 }
 
@@ -58,6 +66,7 @@ pub enum Sort {
     Updated,
     Created,
     Points,
+    Weighted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +221,11 @@ pub struct Plan {
 /// The filter fields that are matched only against the local cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalFilter {
+    /// Predicates rechecked locally when reading a wider cached scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_pr: Option<bool>,
     /// Case-insensitive title substring, evaluated on the full listing rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
@@ -264,6 +278,8 @@ impl Filter {
                 limit: 100,
             },
             local: LocalFilter {
+                state: None,
+                has_pr: None,
                 search: self.search.clone(),
                 pending: self.pending,
                 assigned: self.assigned,
@@ -310,16 +326,13 @@ impl Filter {
     pub(crate) fn matches(&self, issue: &Value, now: DateTime<Utc>) -> bool {
         let state = issue["state"].as_str();
         let pending = issue["pendingApplicationsCount"].as_u64();
-        let points = issue["points"].as_u64();
         let label_rows = issue["labels"].as_array();
         self.constrained_state()
             .is_none_or(|value| state.is_some_and(|state| state.eq_ignore_ascii_case(value)))
             && self
                 .pending
                 .is_none_or(|range| pending.is_some_and(|value| range.contains(value)))
-            && self
-                .points
-                .is_none_or(|range| points.is_some_and(|value| range.contains(value)))
+            && self.points.is_none_or(|range| range.contains_points(issue))
             && self
                 .assigned
                 .is_none_or(|expected| assigned(issue) == Some(expected))
@@ -380,6 +393,10 @@ impl Sort {
         let primary = match self {
             Self::Updated => updated().then_with(created),
             Self::Created => created().then_with(updated),
+            Self::Weighted => weighted_points(right)
+                .cmp(&weighted_points(left))
+                .then_with(updated)
+                .then_with(created),
             Self::Points => present_first(points(left), points(right), |left, right| {
                 right.total_cmp(&left)
             })
@@ -540,6 +557,25 @@ mod tests {
                 "null",
                 "missing"
             ]
+        );
+    }
+
+    #[test]
+    fn weighted_sort_uses_rounded_products_and_puts_unknowns_after_zero() {
+        let mut boosted = issue("boosted", json!(7.6), MID, MID);
+        boosted["pointsMultiplier"] = json!(2);
+        let mut large = issue("large", json!(u64::MAX), OLD, OLD);
+        large["pointsMultiplier"] = json!(4);
+        let rows = vec![
+            issue("unknown", Value::Null, NEW, NEW),
+            issue("zero", json!(0), OLD, OLD),
+            issue("newer", json!(15), NEW, MID),
+            boosted,
+            large,
+        ];
+        assert_eq!(
+            order(Sort::Weighted, rows),
+            ["large", "newer", "boosted", "zero", "unknown"]
         );
     }
 

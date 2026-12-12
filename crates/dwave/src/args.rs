@@ -71,13 +71,9 @@ pub enum Command {
     /// Show or change the selected Wave program.
     #[command(subcommand)]
     Program(ProgramCommand),
-    /// List waves in the selected program, with start and end in local time and a countdown
-    /// (--json keeps UTC).
-    Waves {
-        /// Show only the current wave.
-        #[arg(long)]
-        current: bool,
-    },
+    /// List the program's wave schedule with local dates and a countdown (--json keeps UTC).
+    /// These filters select schedule records only and do not scope issue queries.
+    Waves(WavesArgs),
     /// Find repositories in the selected program to pass to `issues --repo`.
     #[command(after_help = REPOS_COLUMNS)]
     Repos(ReposArgs),
@@ -128,6 +124,21 @@ pub enum ProgramCommand {
 }
 
 #[derive(Args)]
+pub struct WavesArgs {
+    /// Show only waves active now.
+    #[arg(long, conflicts_with_all = ["next", "number"])]
+    pub current: bool,
+
+    /// Show waves sharing the earliest scheduled start strictly after now.
+    #[arg(long, conflicts_with = "number")]
+    pub next: bool,
+
+    /// Show a specific wave by number, regardless of status.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub number: Option<u32>,
+}
+
+#[derive(Args)]
 pub struct IssuesArgs {
     /// Start from a named filter. Explicit flags override its fields.
     #[arg(long, value_name = "NAME")]
@@ -136,11 +147,10 @@ pub struct IssuesArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
 
-    /// Sort issues by updated time, creation time, or points, descending;
-    /// ties fall back to the other timestamp, then repository and issue number
-    /// [default: updated]. With --group-by, orders the groups instead: points
-    /// by total points, updated/created by each group's newest issue; without
-    /// --sort, groups are ordered by issue count.
+    /// Sort descending by updated time (default), creation time, points, or
+    /// weighted points (points × multiplier, rounded per issue). Ties use
+    /// timestamps, repository and issue number. With --group-by, sort by
+    /// totals or the group's newest issue. Groups default to issue count.
     #[arg(long, value_enum)]
     pub sort: Option<SortArg>,
 
@@ -383,6 +393,7 @@ pub enum ConfigCommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum SortArg {
     Points,
+    Weighted,
     Updated,
     Created,
 }
@@ -391,6 +402,7 @@ impl From<SortArg> for Sort {
     fn from(sort: SortArg) -> Self {
         match sort {
             SortArg::Points => Self::Points,
+            SortArg::Weighted => Self::Weighted,
             SortArg::Updated => Self::Updated,
             SortArg::Created => Self::Created,
         }

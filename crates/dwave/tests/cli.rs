@@ -263,6 +263,11 @@ fn validates_filters_and_global_arguments_as_usage_errors() {
         &["sync", "--offline", "--full"],
         &["issue", "show", "invalid", "--offline"],
         &["issues", "--json", "--ndjson"],
+        &["waves", "--current", "--next"],
+        &["waves", "--current", "--number", "12"],
+        &["waves", "--next", "--number", "12"],
+        &["waves", "--number", "0"],
+        &["waves", "--number", "abc"],
         &["issues", "--offline", "--limit", "0"],
         &["issues", "--pending", "8..=3"],
         &["issues", "--has-pr", "--no-pr"],
@@ -685,6 +690,10 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
                     "id": "wave-6", "waveNumber": 6, "status": "active",
                     "budgetUSD": "75000.00",
                 }),
+                json!({
+                    "id": "wave-12", "waveNumber": 12, "status": "upcoming",
+                    "startDate": "2999-12-16T14:00:35.145Z", "endDate": null,
+                }),
             ])
         }
 
@@ -751,6 +760,29 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     assert_eq!(current["data"][0]["waveNumber"], 6);
     assert_eq!(current["data"][0]["budgetUSD"], "75000.00");
 
+    let next = envelope(&fixture.run(&["waves", "--next", "--offline", "--json"]), 0);
+    assert_eq!(
+        next["data"],
+        json!([{
+            "id": "wave-12", "waveNumber": 12, "status": "upcoming",
+            "startDate": "2999-12-16T14:00:35.145Z", "endDate": null,
+        }])
+    );
+    let numbered = |number| {
+        envelope(
+            &fixture.run(&["waves", "--number", number, "--offline", "--ndjson"]),
+            0,
+        )
+    };
+    assert_eq!(numbered("12")["data"], next["data"]);
+    assert_eq!(
+        numbered("5")["data"],
+        json!([{
+            "id": "wave-5", "waveNumber": 5, "status": "completed"
+        }])
+    );
+    assert_eq!(numbered("1")["data"], json!([]));
+
     let waves = fixture.run(&["waves", "--offline"]);
     assert_status(&waves, 0);
     let stdout = String::from_utf8_lossy(&waves.stdout);
@@ -762,7 +794,7 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         .iter()
         .map(|line| line.split_whitespace().nth(2).unwrap())
         .collect();
-    assert_eq!(budgets, ["-", "$75,000"], "{stdout}");
+    assert_eq!(budgets, ["-", "$75,000", "-"], "{stdout}");
 
     let program = envelope(
         &fixture.run(&[
@@ -2242,6 +2274,55 @@ fn group_by_repo_rolls_up_the_whole_synced_scope_offline() {
 }
 
 #[test]
+fn weighted_sort_ranks_issues_and_groups_before_paging() {
+    let fixture = synced_unassigned_scope_with(
+        "weighted-sort",
+        vec![unassigned_row("boosted", "org/boosted", 200, json!(4))],
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "issues",
+            "--preset",
+            "unassigned",
+            "--offline",
+            "--limit",
+            "1",
+        ];
+        args.extend(extra);
+        fixture.run(&args)
+    };
+    let raw = envelope(&run(&["--sort", "points", "--json"]), 0);
+    assert_eq!(raw["data"][0]["id"], "one");
+    assert!(raw["data"][0].get("dwave_weighted_points").is_none());
+
+    let first = envelope(&run(&["--sort", "weighted", "--json"]), 0);
+    assert_eq!(first["page"]["total"], 4);
+    assert_eq!(first["data"][0]["id"], "boosted");
+    assert_eq!(first["data"][0]["points"], 200);
+    assert_eq!(first["data"][0]["dwave_weighted_points"], 800);
+    let second = envelope(&run(&["--sort", "weighted", "--json", "--page", "2"]), 0);
+    assert_eq!(second["data"][0]["id"], "one");
+    let groups = envelope(
+        &run(&["--sort", "weighted", "--group-by", "repo", "--json"]),
+        0,
+    );
+    assert_eq!(groups["data"][0]["repo"], "org/boosted");
+    assert_eq!(groups["data"][0]["weighted_points"], 800);
+    assert_eq!(groups["page"]["total"], 3);
+
+    let table = run(&["--sort", "weighted"]);
+    assert_status(&table, 0);
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert!(stdout.lines().next().unwrap().contains("WEIGHTED"));
+    assert!(stdout
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .any(|s| s == "800"));
+}
+
+#[test]
 fn group_by_repo_orders_groups_by_an_explicit_sort() {
     const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
     // One 1000-point issue: fewer issues than org/project but more points.
@@ -2487,6 +2568,19 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
     );
     assert_eq!(ids(&last), ["free"]);
     assert_eq!(last["page"]["next_page"], Value::Null);
+
+    // The 1,000-point issue is taken. Of the five free ones, 70 × 2
+    // outranks 80 × 1 even though it appears on the last raw-points page.
+    let weighted = envelope(
+        &run(&[
+            "--json", "--limit", "2", "--page", "2", "--sort", "weighted",
+        ]),
+        0,
+    );
+    assert_eq!(weighted["data"][0]["id"], "two");
+    assert_eq!(weighted["data"][1]["id"], "free");
+    assert_eq!(weighted["data"][1]["dwave_weighted_points"], 140);
+    assert_eq!(weighted["data"][1]["github"]["available"], true);
 
     let human = run(&[]);
     assert_status(&human, 0);
