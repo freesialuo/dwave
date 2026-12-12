@@ -103,6 +103,9 @@ fn run() -> Result<ExitCode> {
                 now,
             )?;
             let mut report = app.run(&cli.command, program)?;
+            if matches!(cli.command, Command::Watch(_)) && !cli.json && !cli.ndjson {
+                report.load_watch_references(&app.store)?;
+            }
             report.meta.metrics = app.gateway.metrics();
             report
         }
@@ -240,9 +243,11 @@ impl<'a> App<'a> {
             Command::Repos(args) => self.repos(program, args),
             Command::Issues(args) => self.issues(program, args),
             Command::Sync(args) => self.sync(program, args),
-            Command::Issue(IssueCommand::Show { reference, github }) => {
-                self.issue(program, reference, *github)
-            }
+            Command::Issue(IssueCommand::Show {
+                reference,
+                github,
+                body,
+            }) => self.issue(program, reference, *github, *body),
             Command::Watch(command) => self.watch(program, command),
             _ => unreachable!("local commands are handled before opening the engine"),
         }
@@ -755,10 +760,16 @@ impl<'a> App<'a> {
         Ok(cost)
     }
 
-    fn issue(&mut self, program: &str, reference: &str, github: bool) -> Result<Report> {
+    fn issue(
+        &mut self,
+        program: &str,
+        reference: &str,
+        github: bool,
+        body: bool,
+    ) -> Result<Report> {
         let freshness = self.freshness;
         let refresh = self.resolve_issue(program, reference, freshness)?;
-        let mut report = report_for(View::Issue, refresh)?.program(program);
+        let mut report = report_for(View::Issue { body }, refresh)?.program(program);
         if github {
             let client = self.github()?;
             let result = client

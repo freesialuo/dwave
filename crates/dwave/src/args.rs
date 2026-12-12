@@ -308,10 +308,14 @@ pub struct SyncArgs {
 
 #[derive(Subcommand)]
 pub enum IssueCommand {
-    /// Show one issue.
+    /// Show an issue with its labels, base points and weighted points.
     Show {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,
+
+        /// Include the issue description in human output. JSON already contains the Wave record.
+        #[arg(long)]
+        body: bool,
 
         /// Show the issue's GitHub state, assignees, and linked pull
         /// requests, and whether it is still available.

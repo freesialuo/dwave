@@ -3,7 +3,7 @@ use chrono::{DateTime, Local, Offset, TimeDelta, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, IsTerminal, Write},
 };
 use wave_core::{
@@ -12,6 +12,8 @@ use wave_core::{
     gateway::Metrics,
     github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
     repos::AVAILABLE_FIELD,
+    rollup::weighted_points,
+    store::Store,
 };
 
 pub enum View {
@@ -26,7 +28,9 @@ pub enum View {
     RepoRollup {
         issues: u64,
     },
-    Issue,
+    Issue {
+        body: bool,
+    },
     /// `now` places each wave on the timeline (`starts in`, `ends in`, `ended ... ago`).
     Waves {
         now: DateTime<Utc>,
@@ -187,6 +191,7 @@ impl Page {
 
 pub struct Report {
     view: View,
+    watch_references: BTreeMap<String, String>,
     pub data: Value,
     pub meta: Meta,
     pub page: Option<Page>,
@@ -198,6 +203,7 @@ impl Report {
     pub fn new(view: View, data: Value, as_of: Option<DateTime<Utc>>) -> Self {
         Self {
             view,
+            watch_references: BTreeMap::new(),
             data,
             meta: Meta {
                 as_of,
@@ -206,6 +212,32 @@ impl Report {
             page: None,
             changed: false,
             failed_check: false,
+        }
+    }
+
+    /// Resolve each ID once for human output, including repeated log entries.
+    pub fn load_watch_references(&mut self, store: &Store) -> anyhow::Result<()> {
+        let ids: BTreeSet<_> = self
+            .data
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["issue_id"].as_str())
+            .collect();
+        for id in ids {
+            if let Some((repo, number)) = store.cached_github_reference(id)? {
+                self.watch_references
+                    .insert(id.to_owned(), format!("{}#{number}", clean(&repo)));
+            }
+        }
+        Ok(())
+    }
+
+    fn watch_label(&self, row: &Value) -> String {
+        let id = cell(&row["issue_id"]);
+        match self.watch_references.get(&id) {
+            Some(reference) => format!("{reference} ({id})"),
+            None => id,
         }
     }
 
@@ -483,12 +515,21 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             github_footer(out, report)
         }
-        View::Issue => {
+        View::Issue { body } => {
             heading(out, color, &cell(&data["title"]))?;
             writeln!(out, "Issue: {}", issue_ref(data))?;
             writeln!(out, "Wave ID: {}", cell(&data["id"]))?;
             writeln!(out, "State: {}", cell(&data["state"]))?;
             writeln!(out, "Points: {}", cell(&data["points"]))?;
+            if let Some(score) = weighted_points(data) {
+                let factor = &data["pointsMultiplier"];
+                if factor.is_number() {
+                    writeln!(out, "Weighted points: {score} ({})", multiplier(factor))?;
+                } else {
+                    writeln!(out, "Weighted points: {score}")?;
+                }
+            }
+            writeln!(out, "Labels: {}", tags(&data["labels"]))?;
             writeln!(
                 out,
                 "Pending applications: {}",
@@ -518,6 +559,17 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     }
                 }
                 writeln!(out, "GitHub as of: {}", cell(&data["github_as_of"]))?;
+            }
+            if body {
+                writeln!(out, "\nDescription:")?;
+                match data["body"].as_str().filter(|text| !text.trim().is_empty()) {
+                    Some(text) => {
+                        for line in text.lines() {
+                            writeln!(out, "{}", clean(line))?;
+                        }
+                    }
+                    None => writeln!(out, "-")?,
+                }
             }
             Ok(())
         }
@@ -591,16 +643,22 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
         View::WatchList => {
+            let width = rows
+                .iter()
+                .map(|row| report.watch_label(row).chars().count())
+                .max()
+                .unwrap_or(36)
+                .max(36);
             heading(
                 out,
                 color,
-                &format!("{:<36} {:<25} NOTE", "ISSUE ID", "ADDED"),
+                &format!("{:<width$} {:<30} NOTE", "ISSUE (WAVE ID)", "ADDED"),
             )?;
             for row in rows {
                 writeln!(
                     out,
-                    "{:<36} {:<25} {}",
-                    cell(&row["issue_id"]),
+                    "{:<width$} {:<30} {}",
+                    report.watch_label(row),
                     cell(&row["added_at"]),
                     cell(&row["note"])
                 )?;
@@ -617,7 +675,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 } else {
                     "Was not watched:"
                 };
-                writeln!(out, "{action} {}", cell(&row["issue_id"]))?;
+                writeln!(out, "{action} {}", report.watch_label(row))?;
             }
             Ok(())
         }
@@ -626,7 +684,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 writeln!(out, "No changes")?;
             }
             for row in rows {
-                change(out, row)?;
+                change(out, row, report)?;
             }
             Ok(())
         }
@@ -639,12 +697,12 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     out,
                     "{}  {}  {}",
                     cell(&row["taken_at"]),
-                    cell(&row["issue_id"]),
+                    report.watch_label(row),
                     snapshot_cell(&row["snapshot"])
                 )?;
                 if let Some(changes) = row["changes"].as_array() {
                     for row in changes {
-                        change(out, row)?;
+                        change(out, row, report)?;
                     }
                 }
             }
@@ -664,12 +722,12 @@ fn fields(out: &mut impl Write, data: &Value) -> io::Result<()> {
     }
 }
 
-fn change(out: &mut impl Write, row: &Value) -> io::Result<()> {
+fn change(out: &mut impl Write, row: &Value, report: &Report) -> io::Result<()> {
     write!(
         out,
         "{}  {}  {}",
         cell(&row["taken_at"]),
-        cell(&row["issue_id"]),
+        report.watch_label(row),
         cell(&row["type"]).replace('_', " ")
     )?;
     if row.get("from").is_some() || row.get("to").is_some() {
@@ -1527,7 +1585,7 @@ mod tests {
     fn issue_show_prints_the_github_status_as_lines_with_a_verdict() {
         let issue = |github: Value| {
             Report::new(
-                View::Issue,
+                View::Issue { body: false },
                 json!({
                     "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db", "title": "Fix it",
                     "repo": { "gitHubRepoFullName": "Org/Project" }, "gitHubIssueNumber": 7,

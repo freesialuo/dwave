@@ -578,6 +578,19 @@ impl Store {
         }))
     }
 
+    /// Last known GitHub identity, retained even when the issue disappears.
+    pub fn cached_github_reference(&self, id: &str) -> Result<Option<(String, u64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT repo_name, issue_number FROM issues
+             WHERE id = ?1 AND repo_name <> '' AND issue_number > 0",
+                [id],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
     pub fn cached_issue_by_github(&self, repo: &str, number: u64) -> Result<Option<Cached<Value>>> {
         let number = i64::try_from(number).context("GitHub issue number is too large")?;
         let row: Option<(String, i64)> = self
