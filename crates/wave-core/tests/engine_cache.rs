@@ -1462,6 +1462,66 @@ fn repo_shortlist_uses_a_newer_complete_program_sync_and_preserves_discovery() -
 }
 
 #[test]
+fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> Result<()> {
+    let paged = ListingOptions::default();
+    for (seed, options) in [
+        (paged, paged),
+        (whole_set(), whole_set()),
+        (whole_set(), paged),
+    ] {
+        let mut store = Store::memory()?;
+        let mut taken = repo_issue("taken", 400);
+        taken["prLink"] = json!("pr");
+        let mut closed = repo_issue("closed", 400);
+        closed["state"] = json!("closed");
+        let row = repo_issue("open", 100);
+        let source = Fixture::new([
+            Reply::Program,
+            repos_reply(
+                Some(REPO),
+                1,
+                100,
+                false,
+                vec![repo_record(REPO, REPO_UUID, 0, 0)],
+            ),
+            page(if seed.all { 1 } else { 20 }, None, None, 0, vec![]),
+            page(1, None, None, 3, vec![row.clone()]),
+            page(100, None, None, 3, vec![row, taken, closed]),
+        ]);
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        let repo = Filter {
+            repos: vec![REPO.into()],
+            has_pr: Some(false),
+            ..Filter::default()
+        };
+        assert!(engine.list("stellar", &repo, seed)?.data.is_empty());
+        let all_states = Filter {
+            state: None,
+            ..Filter::default()
+        };
+        let broad = engine.list("stellar", &all_states, whole_set())?;
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let options = ListingOptions {
+                freshness,
+                ..options
+            };
+            let result = engine.list("stellar", &repo, options)?;
+            assert_eq!(ids(&result), ["open"]);
+            assert_eq!(result.as_of, broad.as_of);
+            assert!(result.total_exact && !result.partial);
+            let plan = engine.explain("stellar", &repo, options)?;
+            assert_eq!(plan.remote, broad.plan.remote);
+            assert_eq!(plan.next_sync, Some(NextSync::Cached));
+            let local = serde_json::to_value(&plan.local)?;
+            assert_eq!(local["state"], "open");
+            assert_eq!(local["has_pr"], false);
+        }
+        source.complete();
+    }
+    Ok(())
+}
+
+#[test]
 fn repo_shortlist_keeps_exact_membership_until_the_newer_program_sync_finishes() -> Result<()> {
     let mut store = Store::memory()?;
     let old = repo_issue("old", 100);

@@ -1866,12 +1866,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.forced_scope(),
         );
         let current = self.store.scope_state(&scope_key(&planned)?)?;
-        let complete_scope = planned.mode == Mode::ScopedSync
-            && current
+        if !options.full
+            && options.freshness != Freshness::Fresh
+            && planned.remote.repo_id.is_some()
+        {
+            if let Some(exact) = current
                 .as_ref()
-                .is_some_and(|state| state.run.is_none() && state.as_of.is_some());
-        // Offline title search compares prefixes and cold scopes in offline_listing.
-        if !complete_scope && options.freshness == Freshness::Offline && filter.search.is_some() {
+                .filter(|s| s.run.is_none() && s.as_of.is_some())
+            {
+                return self.newer_repo_snapshot(planned, exact, options.freshness);
+            }
+        }
+        // Offline title search compares all compatible caches in offline_listing.
+        if options.freshness == Freshness::Offline && filter.search.is_some() {
             return Ok(planned);
         }
         // A paged title search can use a fresh, complete scope even when
@@ -1881,8 +1888,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             && options.freshness == Freshness::Default
             && current.as_ref().is_some_and(|state| state.run.is_some());
         if options.full
-            || (!complete_scope
-                && !search_prefix
+            || (!search_prefix
                 && current
                     .as_ref()
                     .is_some_and(|state| state.run.is_some() || state.as_of.is_some()))
@@ -1910,23 +1916,22 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 candidate
             })
             .into_iter()
-            .filter(move |_| planned.remote.assigned_applicant.is_some());
-        let mut selected = planned;
-        let mut observed = current;
+            .filter(|_| planned.remote.assigned_applicant.is_some());
         for candidate in supersets.into_iter().chain(unassigned_supersets) {
-            if candidate.mode == selected.mode && candidate.remote == selected.remote {
+            if candidate.mode == planned.mode && candidate.remote == planned.remote {
                 continue;
             }
             let Some(state) = self.store.scope_state(&scope_key(&candidate)?)? else {
                 continue;
             };
-            // Membership belongs to a scope, even though issue rows are shared.
-            // A newer program sync may have added or dropped a repo's issues.
-            // Replace an observed set only with a complete, non-overlapping scan.
-            if (filter.search.is_some() && state.run.is_some())
-                || observed
-                    .as_ref()
-                    .is_some_and(|seen| !state.can_supersede(seen))
+            // A partial program scan can cost far more to resume than an
+            // available repo scope. A complete snapshot can also predate a
+            // match in the current prefix, even within the listing TTL.
+            if filter.search.is_some()
+                && (state.run.is_some()
+                    || current
+                        .as_ref()
+                        .is_some_and(|prefix| !state.can_supersede(prefix)))
             {
                 continue;
             }
@@ -1942,11 +1947,54 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     )
                 });
             if usable {
-                selected = candidate;
-                observed = Some(state);
+                // A paged query can also reach an older repository snapshot
+                // via its scoped counterpart when its own cache is cold.
+                if candidate.remote.repo_id.is_some() && state.run.is_none() {
+                    return self.newer_repo_snapshot(candidate, &state, options.freshness);
+                }
+                return Ok(candidate);
             }
         }
-        Ok(selected)
+        Ok(planned)
+    }
+
+    // Issue rows are shared, but each scope owns its membership. A later
+    // program sync can add or drop issues that an exact repo cache still
+    // misses or retains. Compare complete scans in the same read snapshot.
+    fn newer_repo_snapshot(
+        &self,
+        mut plan: Plan,
+        exact: &ScopeState,
+        freshness: Freshness,
+    ) -> Result<Plan> {
+        let now = Utc::now();
+        let mut latest = None;
+        let mut replacement = None;
+        for (key, state) in self.store.listing_scopes()? {
+            if !state.can_supersede(exact)
+                || state.first_request_at <= latest
+                || freshness.allows_fetch(state.as_of, self.config.listing_ttl, now)
+            {
+                continue;
+            }
+            let (mode, remote): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
+            if mode == Mode::ScopedSync && remote.covers(&plan.remote) {
+                latest = state.first_request_at;
+                replacement = Some(remote);
+            }
+        }
+        if let Some(remote) = replacement {
+            // Keep the predicates we now check locally visible in --explain.
+            if remote.state.is_none() {
+                plan.local.state = plan.remote.state;
+            }
+            if remote.has_pr.is_none() {
+                plan.local.has_pr = plan.remote.has_pr;
+            }
+            plan.mode = Mode::ScopedSync;
+            plan.remote = remote;
+        }
+        Ok(plan)
     }
 
     fn needs_sync(

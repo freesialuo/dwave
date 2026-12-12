@@ -221,6 +221,11 @@ pub struct Plan {
 /// The filter fields that are matched only against the local cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalFilter {
+    /// Predicates rechecked locally when reading a wider cached scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_pr: Option<bool>,
     /// Case-insensitive title substring, evaluated on the full listing rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
@@ -273,6 +278,8 @@ impl Filter {
                 limit: 100,
             },
             local: LocalFilter {
+                state: None,
+                has_pr: None,
                 search: self.search.clone(),
                 pending: self.pending,
                 assigned: self.assigned,
