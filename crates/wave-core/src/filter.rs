@@ -12,9 +12,17 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    fn contains(self, value: u64) -> bool {
-        self.min.is_none_or(|min| value >= u64::from(min))
-            && self.max.is_none_or(|max| value <= u64::from(max))
+    fn contains<T: From<u32> + PartialOrd>(self, value: T) -> bool {
+        self.min.is_none_or(|min| value >= T::from(min))
+            && self.max.is_none_or(|max| value <= T::from(max))
+    }
+
+    fn contains_points(self, issue: &Value) -> bool {
+        if let Some(value) = issue["points"].as_u64() {
+            return self.contains(value);
+        }
+        // Compare fractional scores before any rounding for display or rollups.
+        points(issue).is_some_and(|value| value >= 0.0 && self.contains(value))
     }
 }
 
@@ -311,16 +319,13 @@ impl Filter {
     pub(crate) fn matches(&self, issue: &Value, now: DateTime<Utc>) -> bool {
         let state = issue["state"].as_str();
         let pending = issue["pendingApplicationsCount"].as_u64();
-        let points = issue["points"].as_u64();
         let label_rows = issue["labels"].as_array();
         self.constrained_state()
             .is_none_or(|value| state.is_some_and(|state| state.eq_ignore_ascii_case(value)))
             && self
                 .pending
                 .is_none_or(|range| pending.is_some_and(|value| range.contains(value)))
-            && self
-                .points
-                .is_none_or(|range| points.is_some_and(|value| range.contains(value)))
+            && self.points.is_none_or(|range| range.contains_points(issue))
             && self
                 .assigned
                 .is_none_or(|expected| assigned(issue) == Some(expected))

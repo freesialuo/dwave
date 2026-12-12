@@ -842,6 +842,52 @@ fn rerun_after_the_budget_error_does_not_probe_again() -> Result<()> {
 }
 
 #[test]
+fn points_bounds_compare_numeric_values_without_rounding_in_a_cached_shortlist() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut rows = Vec::new();
+    for (id, points) in [
+        ("below", json!(199.9)),
+        ("lower", json!(200.0)),
+        ("between", json!(200.5)),
+        ("upper", json!(201)),
+        ("above", json!(201.1)),
+        ("negative", json!(-1.5)),
+        ("text", json!("200")),
+        ("null", Value::Null),
+    ] {
+        let mut row = issue(id, 0, false, RECENT);
+        row["points"] = points;
+        rows.push(row);
+    }
+    let total = rows.len() as u64;
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, total, vec![rows[0].clone()]),
+        page(100, None, None, total, rows),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    for (min, max, expected) in [
+        (Some(200), Some(201), vec!["upper", "between", "lower"]),
+        (Some(201), None, vec!["above", "upper"]),
+        (None, Some(200), vec!["lower", "below"]),
+    ] {
+        let filter = Filter {
+            points: Some(Bounds { min, max }),
+            ..unassigned()
+        };
+        let options = ListingOptions {
+            sort: Sort::Points,
+            ..whole_set()
+        };
+        let result = engine.list("stellar", &filter, options)?;
+        assert_eq!(ids(&result), expected);
+        assert!(result.total_exact);
+    }
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn unassigned_scope_pushes_wave_predicate_but_still_checks_github_assignees() -> Result<()> {
     let mut store = Store::memory()?;
     let free = issue("free", 300, false, RECENT);
