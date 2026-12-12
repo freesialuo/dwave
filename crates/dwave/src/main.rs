@@ -538,8 +538,13 @@ impl<'a> App<'a> {
             }
             let chunk: Vec<_> = issues.by_ref().take(BATCH_SIZE).collect();
             let references: Vec<_> = chunk.iter().map(issue_reference).collect();
-            let results = match client.statuses(&self.store, &references, self.freshness, self.now)
-            {
+            let results = match client.statuses_for_page(
+                &self.store,
+                &references,
+                self.freshness,
+                self.now,
+                needed.map(|n| n - kept.len()),
+            ) {
                 Ok(batch) => {
                     budget_exhausted |= batch.budget_exhausted;
                     batch.results
@@ -578,8 +583,8 @@ impl<'a> App<'a> {
                 }
             }
         }
-        // Whatever is left was not needed to fill the page.
-        check.unchecked = issues.len() as u64;
+        // A page can finish partway through the last chunk.
+        check.unchecked = check.issues - check.verified - check.missing - check.unverified;
         check.removed = if filtered { check.taken } else { 0 };
         let (of, outcome) = match scope {
             CheckScope::New => ("new", "are not listed and wait for the next run"),
@@ -1091,6 +1096,53 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn a_cached_page_with_lookahead_needs_no_further_github_checks() {
+        let config = Config::default();
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            for token in TOKENS {
+                let mut app = app_without_budget(&config, token);
+                app.freshness = freshness;
+                let free = GhIssueStatus::new("o/r", "open", [], []);
+                let taken = GhIssueStatus::new("o/r", "closed", [], []);
+                for (number, status) in [(1, &free), (2, &taken), (3, &free), (4, &free)] {
+                    cache_status(&app.store, "o/r", number, Some(status), app.now).unwrap();
+                }
+
+                // One result and a lookahead are enough. The fourth cached
+                // answer is free, but #5 would require another request.
+                let mut warnings = Vec::new();
+                let (kept, check, waiting) = app
+                    .github_check(rows(1..=128), CheckScope::Matching, Some(2), &mut warnings)
+                    .unwrap();
+                assert_eq!(kept.len(), 3);
+                assert_eq!((check.verified, check.taken), (4, 1));
+                assert_eq!((check.unverified, check.unchecked), (0, 124));
+                assert!(warnings.is_empty() && waiting.is_empty(), "{warnings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_before_github_lookahead_still_makes_the_page_partial() {
+        let config = Config::default();
+        let mut app = app_without_budget(&config, None);
+        app.freshness = Freshness::Offline;
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        for number in [1, 3, 5] {
+            cache_status(&app.store, "o/r", number, Some(&free), app.now).unwrap();
+        }
+        let mut warnings = Vec::new();
+        let (kept, check, waiting) = app
+            .github_check(rows(1..=5), CheckScope::Matching, Some(2), &mut warnings)
+            .unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1]["id"], "issue-3");
+        assert_eq!((check.unverified, check.unchecked), (1, 2));
+        assert_eq!(waiting, ["issue-2"]);
+        assert!(!warnings.is_empty());
     }
 
     /// Runs the check over 130 issues with a spent request budget. Only
