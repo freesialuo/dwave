@@ -501,6 +501,29 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         }
 
+        if total_exact && data.is_empty() {
+            return Ok(RepoListing {
+                data,
+                as_of: catalogue.as_of,
+                partial,
+                warnings,
+                total: 0,
+                total_exact,
+            });
+        }
+
+        // Only the complete catalogue, before pagination, can establish
+        // that just one repository's issues are needed for this ranking.
+        let only_repo = match data.as_slice() {
+            [record] if total_exact => repo_name(record)
+                .filter(|name| {
+                    name.split_once('/').is_some_and(|(owner, repo)| {
+                        valid_repo_part(owner) && valid_repo_part(repo)
+                    })
+                })
+                .zip(record["repo"]["id"].as_str().filter(|id| !id.is_empty())),
+            _ => None,
+        };
         let scope = ListingOptions {
             freshness: if ranked {
                 options.freshness
@@ -517,8 +540,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial: false,
             warnings: Vec::new(),
         };
+        let mut filter = available_filter();
         let available = self
-            .list_with_program(program_slug, resolved, &available_filter(), scope)
+            .list_with_program(
+                program_slug,
+                resolved,
+                &filter,
+                scope,
+                only_repo.map(|(_, id)| id),
+            )
             // `repos` has no --repo flag to narrow the scope with.
             .map_err(|error| match error.downcast::<ScopeOverBudget>() {
                 Ok(ScopeOverBudget(message)) => anyhow::anyhow!(message),
@@ -532,7 +562,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 }
             })?;
         let slug = program_slug.trim().to_ascii_lowercase();
-        let sync = format!("dwave sync --unassigned --no-pr --program {slug}");
+        let mut sync = format!("dwave sync --unassigned --no-pr --program {slug}");
+        if let Some((name, _)) = only_repo {
+            sync.push_str(&format!(" --repo {name}"));
+            filter.repos.push(name.to_owned());
+        }
         // An unfinished scope undercounts, so only a complete one is joined.
         let rollup = available
             .as_of
@@ -574,7 +608,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 let next_run = self
                     .explain_within(
                         program_slug,
-                        &available_filter(),
+                        &filter,
                         sync_options,
                         self.config.max_requests,
                     )?
@@ -1490,16 +1524,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     ) -> Result<Listing> {
         options.validate()?;
         let program = self.program(program_slug, options.freshness)?;
-        self.list_with_program(program_slug, program, filter, options)
+        self.list_with_program(program_slug, program, filter, options, None)
     }
 
     /// [`Self::list`] with the program record its run already resolved.
+    /// A catalogue can also supply a repo ID directly so its rollup joins by
+    /// UUID, even when individual issues still have the repository's old name.
     fn list_with_program(
         &mut self,
         program_slug: &str,
         program: Refresh<Value>,
         filter: &Filter,
         options: ListingOptions,
+        catalogue_repo: Option<&str>,
     ) -> Result<Listing> {
         if program.data.is_null() {
             return Ok(Listing {
@@ -1514,10 +1551,16 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             });
         }
         let program_id = record_id(&program.data)?;
-        let resolution = self.resolve_repo(program_id, program_slug, filter, options.freshness)?;
         // Issues fetched by this call may teach us the UUID mid-scan. The
         // current request still targets the repository scope it started with.
-        let repo_id = self.listing_repo_id(program_id, filter)?;
+        let (repo_id, resolution) = match catalogue_repo {
+            Some(id) => (Some(id.to_owned()), Vec::new()),
+            None => {
+                let warnings =
+                    self.resolve_repo(program_id, program_slug, filter, options.freshness)?;
+                (self.listing_repo_id(program_id, filter)?, warnings)
+            }
+        };
         let now = Utc::now();
         let mut partial = program.partial;
         let mut warnings = program.warnings;
@@ -1735,6 +1778,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             return Ok(None);
         }
         let search = plan.local.search.is_some();
+        let catalogue_repo = plan.remote.repo_id.is_some() && plan.local.repos.is_empty();
         let mut complete = Vec::new();
         let mut prefix = None;
         for (key, state) in self.store.listing_scopes()? {
@@ -1746,7 +1790,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 continue;
             }
             let (_, cached): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
-            if !cached.covers(&plan.remote) {
+            if !cached.covers(&plan.remote)
+                || (catalogue_repo && cached.repo_id.is_none() && state.run.is_some())
+            {
                 continue;
             }
             let observed = if search && state.run.is_some() {
@@ -1865,15 +1911,24 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.sort,
             options.forced_scope(),
         );
+        // A repository ID without a user-supplied name filter came from
+        // the catalogue. Its ranking can reuse a complete program scan but
+        // should sync the repository if the program scan is unfinished.
+        let catalogue_repo = planned.remote.repo_id.is_some() && filter.repos.is_empty();
         let current = self.store.scope_state(&scope_key(&planned)?)?;
         if !options.full
             && options.freshness != Freshness::Fresh
             && planned.remote.repo_id.is_some()
         {
-            if let Some(exact) = current
-                .as_ref()
-                .filter(|s| s.run.is_none() && s.as_of.is_some())
-            {
+            if let Some(exact) = current.as_ref().filter(|s| {
+                // A finished program scan may replace a paused catalogue
+                // scope, too, if its scan started after the visible pages.
+                if s.run.is_some() {
+                    catalogue_repo
+                } else {
+                    s.as_of.is_some()
+                }
+            }) {
                 return self.newer_repo_snapshot(planned, exact, options.freshness);
             }
         }
@@ -1924,6 +1979,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let Some(state) = self.store.scope_state(&scope_key(&candidate)?)? else {
                 continue;
             };
+            if catalogue_repo && candidate.remote.repo_id.is_none() && state.run.is_some() {
+                continue;
+            }
             // A partial program scan can cost far more to resume than an
             // available repo scope. A complete snapshot can also predate a
             // match in the current prefix, even within the listing TTL.
@@ -1960,7 +2018,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
     // Issue rows are shared, but each scope owns its membership. A later
     // program sync can add or drop issues that an exact repo cache still
-    // misses or retains. Compare complete scans in the same read snapshot.
+    // misses or retains. Compare a complete replacement against the exact
+    // scope's last observation in the same read snapshot.
     fn newer_repo_snapshot(
         &self,
         mut plan: Plan,
@@ -1971,7 +2030,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut latest = None;
         let mut replacement = None;
         for (key, state) in self.store.listing_scopes()? {
-            if !state.can_supersede(exact)
+            if state.run.is_some()
+                || state.as_of.is_none()
+                || !state.can_supersede(exact)
                 || state.first_request_at <= latest
                 || freshness.allows_fetch(state.as_of, self.config.listing_ttl, now)
             {

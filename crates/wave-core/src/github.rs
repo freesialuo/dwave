@@ -482,7 +482,7 @@ impl PrLinks {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct GitHubResult {
     pub status: Option<GhIssueStatus>,
     pub as_of: Option<DateTime<Utc>>,
@@ -678,6 +678,21 @@ impl GitHubClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<StatusBatch> {
+        self.statuses_for_page(store, issues, freshness, now, None)
+    }
+
+    /// As [`Self::statuses`], but when `needed` available issues have been
+    /// confirmed in order, a prefix of the results suffices. Keep any more
+    /// cached answers up to the next gap, and finish a GraphQL batch that
+    /// was already requested. Pass `None` to check the whole list.
+    pub fn statuses_for_page(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        mut needed: Option<usize>,
+    ) -> Result<StatusBatch> {
         let mut results: Vec<Option<GitHubResult>> = Vec::new();
         results.resize_with(issues.len(), || None);
         // Issues to fetch, by cache key; one fetch answers every duplicate.
@@ -727,6 +742,37 @@ impl GitHubClient {
             });
         }
 
+        // A later cache hit cannot substitute for an earlier issue we
+        // still have to ask about. Advance only over the resolved prefix.
+        let mut checked = 0;
+        let mut page_full = |results: &mut Vec<Option<GitHubResult>>| {
+            let Some(remaining) = needed.as_mut() else {
+                return false;
+            };
+            while let Some(Some(result)) = results.get(checked) {
+                if *remaining == 0 && !result.verified() && !result.missing {
+                    break;
+                }
+                if result.verified()
+                    && result
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.available == Some(true))
+                {
+                    *remaining = remaining.saturating_sub(1);
+                }
+                checked += 1;
+            }
+            if *remaining == 0 {
+                results.truncate(checked);
+                return true;
+            }
+            false
+        };
+        if page_full(&mut results) {
+            queue.clear();
+        }
+
         let mut batch = StatusBatch::default();
         let token = if queue.is_empty() {
             &None
@@ -745,7 +791,7 @@ impl GitHubClient {
                 }
             }
             None => {
-                for ((key, repo, number, _), slot) in queue.iter().zip(&mut fetched) {
+                for (key, repo, number, indexes) in &queue {
                     if batch.budget_exhausted || self.halted.get().is_some() {
                         break;
                     }
@@ -793,11 +839,23 @@ impl GitHubClient {
                             result = cached.stand_in(repo, *number, result.warnings);
                         }
                     }
-                    *slot = Some(result);
+                    // REST requests are per issue. Its answer, together
+                    // with cached answers that follow, can fill the page.
+                    for &index in indexes {
+                        results[index] = Some(result.clone());
+                    }
+                    if page_full(&mut results) {
+                        break;
+                    }
                 }
             }
         }
         for ((key, repo, number, indexes), result) in queue.into_iter().zip(fetched) {
+            match results.get(indexes[0]) {
+                None => break,             // past the requested page
+                Some(Some(_)) => continue, // already answered over REST
+                Some(None) => {}
+            }
             let result = match result {
                 Some(result) => result,
                 // The check stopped before it had an answer for this issue.
@@ -816,14 +874,7 @@ impl GitHubClient {
                 }
             };
             for index in indexes {
-                results[index] = Some(GitHubResult {
-                    status: result.status.clone(),
-                    as_of: result.as_of,
-                    warnings: result.warnings.clone(),
-                    partial: result.partial,
-                    unsettled: result.unsettled,
-                    missing: result.missing,
-                });
+                results[index] = Some(result.clone());
             }
         }
         batch.results = results
@@ -2031,6 +2082,33 @@ mod tests {
 
     fn untouched() -> Value {
         node("OPEN", &[], json!([]), json!([]))
+    }
+
+    #[test]
+    fn paged_rest_stops_asking_after_a_fetched_issue_and_cached_lookahead() -> Result<()> {
+        let store = Store::memory()?;
+        let free = GhIssueStatus::new("o/r", "open", [], []);
+        cache_status(&store, "o/r", 18, Some(&free), time())?;
+        let github = scripted(
+            10,
+            None,
+            [
+                exchange(ISSUE, 200, None, None, None, json!({"state":"open"})),
+                exchange(TIMELINE, 200, None, None, None, json!([])),
+            ],
+        )?;
+        let issues = [17, 18, 19].map(|n| Some(("o/r".to_owned(), n)));
+        let batch = github.client.statuses_for_page(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            Some(2),
+        )?;
+        assert_eq!(batch.results.len(), 2);
+        assert!(batch.results.iter().all(GitHubResult::verified));
+        assert_eq!(github.requests(), 2);
+        Ok(())
     }
 
     #[test]

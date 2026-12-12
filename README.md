@@ -73,6 +73,7 @@ dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
 # Inspect a specific issue with GitHub cross-checking, then watch it.
 dwave issue show 'owner/repo#123' --github
+dwave issue show 'owner/repo#123' --body              # include the full description
 dwave watch add 'owner/repo#123' --note 'Good candidate'
 dwave watch list
 dwave watch check --github --json
@@ -96,7 +97,7 @@ Run `dwave <command> --help` for full option details on any subcommand.
 | `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set (with `--github`, only issues GitHub shows as available) |
 | `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
 | `dwave sync [--scope <preset>] [filters] [--full] [--explain]` | Populate or refresh the local cache for a scope |
-| `dwave issue show <ref> [--github]` | Inspect one issue (with optional GitHub state, assignees, linked PRs, and whether it is still available) |
+| `dwave issue show <ref> [--github] [--body]` | Inspect one issue with labels and weighted points. Include the description with `--body` and verify availability with `--github`. |
 | `dwave watch add <ref>... [--note <text>]` | Add one or more issues to the local watchlist |
 | `dwave watch rm <ref>...` | Remove one or more issues from the watchlist |
 | `dwave watch list` | List watched issues and their notes |
@@ -202,7 +203,9 @@ dwave issues --repo owner/name --preset untouched --new-since-last
 
 `--sort issues`, `stars`, and `forks` never request issues: they read `AVAILABLE` and `WEIGHTED PTS` from the cache, and when those counts are older than `listing_ttl` they still show them with an "as of" warning. Fill or refresh them with `dwave sync --scope unassigned` (the same scope as `dwave sync --unassigned --no-pr`; about 26 requests on a cold Stellar cache, incremental afterwards). `--sort available` and `--sort weighted` sync that scope themselves first (about 37 requests in all on a cold Stellar cache, within the default budget of 50; at most one program request, `--fresh` included); if the budget cannot cover the sync, the command fails with a `--max-requests` suggestion and the catalogue stays cached. If the budget runs out partway through the catalogue, the result is marked partial with a warning saying how many repositories were listed and sorted; rerun without `--fresh` to continue from the next upstream page. A listing that stays short of Wave's own repository count, or whose pages keep repeating, is never cached as complete: it stays partial with a warning and `page.total_exact: false`. `repos` supports `--json` / `--ndjson`, `--fresh` refetches the catalogue, and `--offline` serves the cached one (an unfinished one as partial).
 
-When you drill into one repository, a compatible full program scan that started after the repository's last observation can supply newer results. An unfinished scan cannot replace a complete repository snapshot. Use `--full` to request a full sync of that repository.
+The size of the complete catalogue determines the issue sync. With zero matches, `repos` skips it. With one identified repository, `repos --sort available` and `repos --sort weighted` reuse a compatible complete cache or sync just that repository. A page size of one still ranks all matching repositories. For multiple matches, plan for the program-wide cost above.
+
+When you drill into one repository, a compatible full program scan that started after the repository's last observation can supply newer results. An unfinished scan cannot replace a complete repository snapshot. Use `issues --repo OWNER/REPO --full` to request a full sync of that repository.
 
 **Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
 
@@ -273,6 +276,8 @@ With `--github`, each issue gains `github` and `github_as_of`. `github` is `null
 Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
 
 ### Watch Events
+
+Human watch output shows the last known `OWNER/REPO#N` alongside the Wave ID when available, even after an issue disappears. JSON and NDJSON retain the original IDs and fields. A cached check uses the newer of the watch observation and the shared issue record. Refreshing a listing leaves the watch endpoint's refresh schedule unchanged.
 
 `watch check` refreshes each watched issue via the single-issue endpoint (respecting `issue_ttl`), optionally enriches via GitHub (`--github`), and diffs against the previous snapshot:
 
@@ -349,6 +354,8 @@ Durations accept `<n>s`, `<n>m`, `<n>h`, `<n>d`, or `<n>w`.
 - **Human output**: Issue rows end with a verdict such as `[GitHub: available]`, `[GitHub: taken: open PR #12]`, `[GitHub: taken: assigned to al]`, `[GitHub: taken: closed]`, `[GitHub: unknown: open PR else/where#7 may close this issue]`, `[GitHub: not found]`, or `[GitHub unavailable]` (the check failed), and a footer summarizes the check, for example `GitHub: 39 of 39 matching issue(s) checked · 11 taken and left out (11 open PR)`. The page line names an inexact total for what it is: `4 of 12 issue(s) confirmed so far` (GitHub-confirmed issues or title-search matches), `1 of 3 candidate issue(s) across queue pages` (new issues), or `1 of 100 issue(s) (Wave total, listing incomplete)` (a listing read only in part). `issue show --github` prints `GitHub: <verdict>`, `GitHub state`, `GitHub assignees`, one `GitHub PR:` line per PR (or `GitHub PRs: none`; for a `truncated` status a line says `GitHub PRs: only the last 100 timeline link events were read, so older mentions may be missing`, or `GitHub PRs: not read`), and `GitHub as of`; `watch check` and `watch log` describe `github_changed` events with a readable summary instead of raw JSON.
 - **Cold reference lookups**: Resolving an uncached `OWNER/REPO#N` or GitHub issue URL may fetch the public GitHub issue title even without `--github` to narrow Wave's search before verifying an exact repo/number match. `--offline` suppresses that lookup.
 - **Wave snapshot caveats**: Wave data can change between requests, and a missing Wave `prLink` does not prove no PR exists on GitHub. `dwave repos` availability columns are Wave-based only. Verify candidates with `--github` and confirm availability on Wave before applying.
+
+For a short list of candidates, `issues --preset unassigned --github --limit 1` checks enough issues to fill the page and confirm the next result. A verified prefix in the cache can avoid GitHub requests entirely. The REST fallback stops before making any more requests once it has enough results. A GraphQL request can still verify a whole batch. Use `--all` to check every match. In `issue show`, `--body` adds the description to human output. The JSON record already includes the body when Wave provides one.
 
 ## Companion Agent Skill & Rust Library
 
