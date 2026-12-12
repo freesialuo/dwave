@@ -263,6 +263,11 @@ fn validates_filters_and_global_arguments_as_usage_errors() {
         &["sync", "--offline", "--full"],
         &["issue", "show", "invalid", "--offline"],
         &["issues", "--json", "--ndjson"],
+        &["waves", "--current", "--next"],
+        &["waves", "--current", "--number", "12"],
+        &["waves", "--next", "--number", "12"],
+        &["waves", "--number", "0"],
+        &["waves", "--number", "abc"],
         &["issues", "--offline", "--limit", "0"],
         &["issues", "--pending", "8..=3"],
         &["issues", "--has-pr", "--no-pr"],
@@ -685,6 +690,10 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
                     "id": "wave-6", "waveNumber": 6, "status": "active",
                     "budgetUSD": "75000.00",
                 }),
+                json!({
+                    "id": "wave-12", "waveNumber": 12, "status": "upcoming",
+                    "startDate": "2999-12-16T14:00:35.145Z", "endDate": null,
+                }),
             ])
         }
 
@@ -751,6 +760,29 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
     assert_eq!(current["data"][0]["waveNumber"], 6);
     assert_eq!(current["data"][0]["budgetUSD"], "75000.00");
 
+    let next = envelope(&fixture.run(&["waves", "--next", "--offline", "--json"]), 0);
+    assert_eq!(
+        next["data"],
+        json!([{
+            "id": "wave-12", "waveNumber": 12, "status": "upcoming",
+            "startDate": "2999-12-16T14:00:35.145Z", "endDate": null,
+        }])
+    );
+    let numbered = |number| {
+        envelope(
+            &fixture.run(&["waves", "--number", number, "--offline", "--ndjson"]),
+            0,
+        )
+    };
+    assert_eq!(numbered("12")["data"], next["data"]);
+    assert_eq!(
+        numbered("5")["data"],
+        json!([{
+            "id": "wave-5", "waveNumber": 5, "status": "completed"
+        }])
+    );
+    assert_eq!(numbered("1")["data"], json!([]));
+
     let waves = fixture.run(&["waves", "--offline"]);
     assert_status(&waves, 0);
     let stdout = String::from_utf8_lossy(&waves.stdout);
@@ -762,7 +794,7 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
         .iter()
         .map(|line| line.split_whitespace().nth(2).unwrap())
         .collect();
-    assert_eq!(budgets, ["-", "$75,000"], "{stdout}");
+    assert_eq!(budgets, ["-", "$75,000", "-"], "{stdout}");
 
     let program = envelope(
         &fixture.run(&[

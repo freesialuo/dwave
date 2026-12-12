@@ -4,7 +4,7 @@ mod render;
 use anyhow::{anyhow, Context, Result};
 use args::{
     CacheCommand, Cli, Command, ConfigCommand, FilterArgs, GroupByArg, IssueCommand, IssuesArgs,
-    PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
+    PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand, WavesArgs,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::Parser;
@@ -236,7 +236,7 @@ impl<'a> App<'a> {
                 let refresh = self.engine().program(program, freshness)?;
                 Ok(report_for(View::Fields, refresh)?.program(program))
             }
-            Command::Waves { current } => self.waves(program, *current),
+            Command::Waves(args) => self.waves(program, args),
             Command::Repos(args) => self.repos(program, args),
             Command::Issues(args) => self.issues(program, args),
             Command::Sync(args) => self.sync(program, args),
@@ -261,15 +261,19 @@ impl<'a> App<'a> {
         })
     }
 
-    fn waves(&mut self, program: &str, current: bool) -> Result<Report> {
+    fn waves(&mut self, program: &str, args: &WavesArgs) -> Result<Report> {
         let freshness = self.freshness;
         let mut engine = self.engine();
         let resolved = engine.program(program, freshness)?;
         let id = issue_id(&resolved.data).context("program response missing its ID")?;
         let mut refresh = engine.waves(id, freshness)?;
         let now = self.now;
-        if current {
+        if args.current {
             refresh.data.retain(|wave| active_wave(wave, now));
+        } else if args.next {
+            retain_next_waves(&mut refresh.data, now);
+        } else if let Some(number) = args.number {
+            refresh.data.retain(|wave| wave["waveNumber"] == number);
         }
         refresh.warnings.extend(resolved.warnings);
         refresh.partial |= resolved.partial;
@@ -937,26 +941,54 @@ fn cutoff(now: DateTime<Utc>, duration: Duration) -> Result<DateTime<Utc>> {
         .ok_or_else(|| usage(anyhow!("duration is outside the supported calendar")))
 }
 
-fn active_wave(wave: &Value, now: DateTime<Utc>) -> bool {
-    let timestamp = |field| {
-        DateTime::parse_from_rfc3339(wave.get(field)?.as_str()?)
-            .ok()
-            .map(|date| date.with_timezone(&Utc))
+fn wave_time(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+enum WaveStatus {
+    Active,
+    Terminal,
+    Other,
+}
+
+fn wave_status(wave: &Value) -> WaveStatus {
+    let status = wave["status"].as_str().unwrap_or("").to_ascii_lowercase();
+    match status.as_str() {
+        "active" | "current" | "ongoing" | "in_progress" | "in-progress" => WaveStatus::Active,
+        "closed" | "ended" | "completed" | "cancelled" | "canceled" => WaveStatus::Terminal,
+        _ => WaveStatus::Other,
+    }
+}
+
+fn retain_next_waves(waves: &mut Vec<Value>, now: DateTime<Utc>) {
+    let future_start = |wave: &Value| {
+        let start = wave_time(&wave["startDate"])?;
+        if start <= now || matches!(wave_status(wave), WaveStatus::Terminal) {
+            return None;
+        }
+        // An open-ended wave is fine, but a supplied end must follow its start.
+        if !wave["endDate"].is_null() && wave_time(&wave["endDate"])? <= start {
+            return None;
+        }
+        Some(start)
     };
-    let start = timestamp("startDate");
-    let end = timestamp("endDate");
+    // Compare instants, keeping all ties in the order returned by Wave.
+    let earliest = waves.iter().filter_map(future_start).min();
+    waves.retain(|wave| earliest.is_some() && future_start(wave) == earliest);
+}
+
+fn active_wave(wave: &Value, now: DateTime<Utc>) -> bool {
+    let start = wave_time(&wave["startDate"]);
+    let end = wave_time(&wave["endDate"]);
     if start.is_some_and(|start| now < start) || end.is_some_and(|end| now >= end) {
         return false;
     }
-    let status = wave
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match status.as_str() {
-        "active" | "current" | "ongoing" | "in_progress" | "in-progress" => true,
-        "closed" | "ended" | "completed" | "cancelled" | "canceled" => false,
-        _ => start.is_some() && end.is_some(),
+    match wave_status(wave) {
+        WaveStatus::Active => true,
+        WaveStatus::Terminal => false,
+        WaveStatus::Other => start.is_some() && end.is_some(),
     }
 }
 
@@ -975,6 +1007,50 @@ fn to_json(value: impl Serialize) -> Result<Value> {
 mod tests {
     use super::*;
     use wave_core::github::{cache_status, GhIssueStatus, GhPr};
+
+    #[test]
+    fn next_waves_compare_instants_and_keep_ties_until_the_exact_start() {
+        let first = json!({
+            "waveNumber": 12, "status": "upcoming",
+            "startDate": "2026-12-16T14:00:00.741Z", "endDate": "2026-12-30T14:00:00Z"
+        });
+        let tied = json!({"waveNumber": 14, "startDate": "2026-12-16T06:00:00.741-08:00"});
+        let later = json!({"waveNumber": 13, "startDate": "2026-12-16T05:01:00-09:00"});
+        let schedule = vec![later.clone(), tied.clone(), first.clone()];
+        let before = "2026-12-16T14:00:00.740Z".parse().unwrap();
+        let at_start = "2026-12-16T14:00:00.741Z".parse().unwrap();
+        let mut waves = schedule.clone();
+        retain_next_waves(&mut waves, before);
+        assert_eq!(waves, [tied, first.clone()]);
+        assert!(!active_wave(&first, before));
+
+        let mut waves = schedule;
+        retain_next_waves(&mut waves, at_start);
+        assert_eq!(waves, [later]);
+        assert!(active_wave(&first, at_start));
+        let end = "2026-12-30T14:00:00Z".parse().unwrap();
+        assert!(!active_wave(&first, end));
+        retain_next_waves(&mut waves, end);
+        assert!(waves.is_empty());
+    }
+
+    #[test]
+    fn next_waves_skip_terminal_and_invalid_schedules_even_at_the_same_start() {
+        let start = "2026-12-16T14:00:00Z";
+        let valid = json!({"startDate": start, "endDate": null});
+        let mut waves = vec![
+            json!({"status": "upcoming"}),
+            json!({"startDate": "soon"}),
+            json!({"startDate": start, "status": "CANCELLED"}),
+            json!({"startDate": start, "status": "completed"}),
+            json!({"startDate": start, "endDate": "unknown"}),
+            json!({"startDate": start, "endDate": start}),
+            json!({"startDate": start, "endDate": "2026-12-16T13:59:00Z"}),
+            valid.clone(),
+        ];
+        retain_next_waves(&mut waves, "2026-12-11T14:00:00Z".parse().unwrap());
+        assert_eq!(waves, [valid]);
+    }
 
     /// The check never reads the machine's GitHub credentials in tests:
     /// each one runs with a made-up token and with none.

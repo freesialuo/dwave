@@ -1,4 +1,4 @@
-use crate::args::Cli;
+use crate::{args::Cli, wave_time};
 use chrono::{DateTime, Local, Offset, TimeDelta, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -944,12 +944,6 @@ where
         )?;
     }
     Ok(())
-}
-
-fn wave_time(value: &Value) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value.as_str()?)
-        .ok()
-        .map(|time| time.with_timezone(&Utc))
 }
 
 /// `2026-12-16 Wed 22:00 +08:00`: the weekday and offset make the day unambiguous.
