@@ -56,7 +56,7 @@ pub fn group_by_repo(issues: &[Value]) -> Vec<RepoGroup> {
         group.points = group.points.saturating_add(points);
         group.weighted_points = group
             .weighted_points
-            .saturating_add(weighted(&issue["points"], &issue["pointsMultiplier"]));
+            .saturating_add(weighted_points(issue).unwrap_or(0));
     }
     groups.sort_by(default_order);
     groups
@@ -66,10 +66,17 @@ pub fn group_by_repo(issues: &[Value]) -> Vec<RepoGroup> {
 /// explicit issue sort key, descending; ties keep the default order:
 ///
 /// - [`Sort::Points`]: total points, then weighted points, then issue count;
+/// - [`Sort::Weighted`]: total weighted points, then issue count and name;
 /// - [`Sort::Updated`] / [`Sort::Created`]: the newest `updatedAt` /
 ///   `createdAt` among the group's issues (groups without one sort last).
 pub fn sort_groups(groups: &mut [RepoGroup], issues: &[Value], sort: Sort) {
     match sort {
+        Sort::Weighted => groups.sort_by(|left, right| {
+            right
+                .weighted_points
+                .cmp(&left.weighted_points)
+                .then_with(|| default_order(left, right))
+        }),
         Sort::Points => groups.sort_by(|left, right| {
             right
                 .points
@@ -132,25 +139,22 @@ fn whole(value: &Value) -> Option<u64> {
     })
 }
 
-/// Points times the multiplier, rounded once after multiplying.
-fn weighted(points: &Value, multiplier: &Value) -> u64 {
-    let base = whole(points).unwrap_or(0);
-    if multiplier.is_null() {
-        return base;
-    }
+/// An issue's contribution to a repository's weighted total, rounded once
+/// after multiplication. Unknown points sort last and contribute zero.
+pub fn weighted_points(issue: &Value) -> Option<u64> {
+    let points = &issue["points"];
+    let multiplier = &issue["pointsMultiplier"];
     if let (Some(points), Some(factor)) = (points.as_u64(), multiplier.as_u64()) {
-        return points.saturating_mul(factor);
+        return Some(points.saturating_mul(factor));
     }
-    // A malformed multiplier keeps the base points.
+    // An absent or malformed multiplier keeps the base points.
     let Some(factor) = multiplier.as_f64().filter(|factor| factor.is_finite()) else {
-        return base;
+        return whole(points);
     };
     points
         .as_f64()
         .filter(|points| points.is_finite())
-        .map_or(0, |points| {
-            (points.max(0.0) * factor.max(0.0)).round() as u64
-        })
+        .map(|points| (points.max(0.0) * factor.max(0.0)).round() as u64)
 }
 
 #[cfg(test)]
@@ -293,6 +297,17 @@ mod tests {
                 "b/plain"
             ]
         );
+    }
+
+    #[test]
+    fn weighted_groups_break_ties_by_issue_count_then_name() {
+        let rows = [
+            issue(Some("z/two"), json!(1), Some(json!(2))),
+            issue(Some("z/two"), json!(2), None),
+            issue(Some("b/one"), json!(1), Some(json!(4))),
+            issue(Some("a/one"), json!(4), None),
+        ];
+        assert_eq!(sorted(&rows, Sort::Weighted), ["z/two", "a/one", "b/one"]);
     }
 
     #[test]

@@ -19,7 +19,9 @@ pub enum View {
     Setting,
     Presets,
     Plan,
-    Issues,
+    Issues {
+        weighted: bool,
+    },
     /// Per-repository counts; `issues` is the size of the whole matching set.
     RepoRollup {
         issues: u64,
@@ -356,7 +358,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
-        View::Issues => {
+        View::Issues { weighted } => {
             let references: Vec<_> = rows
                 .iter()
                 .map(|row| {
@@ -384,11 +386,21 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 out,
                 color,
                 &format!(
-                    "{:>7} {:>7}  {:<15} {:<3} {:<repo_width$} {:<id_width$} {}",
-                    "POINTS", "PENDING", "ASSIGNEE", "PR", "REPO#ISSUE", "ID", "TITLE"
+                    "{}{:>7} {:>7}  {:<15} {:<3} {:<repo_width$} {:<id_width$} {}",
+                    if weighted { "WEIGHTED " } else { "" },
+                    "POINTS",
+                    "PENDING",
+                    "ASSIGNEE",
+                    "PR",
+                    "REPO#ISSUE",
+                    "ID",
+                    "TITLE"
                 ),
             )?;
             for (row, (repo, id)) in rows.iter().zip(references) {
+                if weighted {
+                    write!(out, "{:>8} ", cell(&row["dwave_weighted_points"]))?;
+                }
                 writeln!(
                     out,
                     "{:>7} {:>7}  {:<15} {:<3} {repo:<repo_width$} {id:<id_width$} {}{}",
@@ -1335,7 +1347,7 @@ mod tests {
     fn issue_table_keeps_long_repository_references_copyable() {
         let long_repo = "organization-with-a-long-name/repository-with-a-long-name";
         let report = Report::new(
-            View::Issues,
+            View::Issues { weighted: false },
             json!([
                 {
                     "id": "7c4bb135-e268-4f05-8c7b-a295195ae2db",
@@ -1464,7 +1476,7 @@ mod tests {
     fn issue_table_keeps_wave_ids_copyable_without_a_github_reference() {
         let id = "7c4bb135-e268-4f05-8c7b-a295195ae2db";
         let report = Report::new(
-            View::Issues,
+            View::Issues { weighted: false },
             json!([
                 { "id": id, "title": "Sparse record" },
                 {
@@ -1745,7 +1757,7 @@ mod tests {
         );
 
         let mut report = Report::new(
-            View::Issues,
+            View::Issues { weighted: false },
             json!([row(Some(github("open", &[], vec![])))]),
             None,
         );

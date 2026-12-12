@@ -2242,6 +2242,55 @@ fn group_by_repo_rolls_up_the_whole_synced_scope_offline() {
 }
 
 #[test]
+fn weighted_sort_ranks_issues_and_groups_before_paging() {
+    let fixture = synced_unassigned_scope_with(
+        "weighted-sort",
+        vec![unassigned_row("boosted", "org/boosted", 200, json!(4))],
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "issues",
+            "--preset",
+            "unassigned",
+            "--offline",
+            "--limit",
+            "1",
+        ];
+        args.extend(extra);
+        fixture.run(&args)
+    };
+    let raw = envelope(&run(&["--sort", "points", "--json"]), 0);
+    assert_eq!(raw["data"][0]["id"], "one");
+    assert!(raw["data"][0].get("dwave_weighted_points").is_none());
+
+    let first = envelope(&run(&["--sort", "weighted", "--json"]), 0);
+    assert_eq!(first["page"]["total"], 4);
+    assert_eq!(first["data"][0]["id"], "boosted");
+    assert_eq!(first["data"][0]["points"], 200);
+    assert_eq!(first["data"][0]["dwave_weighted_points"], 800);
+    let second = envelope(&run(&["--sort", "weighted", "--json", "--page", "2"]), 0);
+    assert_eq!(second["data"][0]["id"], "one");
+    let groups = envelope(
+        &run(&["--sort", "weighted", "--group-by", "repo", "--json"]),
+        0,
+    );
+    assert_eq!(groups["data"][0]["repo"], "org/boosted");
+    assert_eq!(groups["data"][0]["weighted_points"], 800);
+    assert_eq!(groups["page"]["total"], 3);
+
+    let table = run(&["--sort", "weighted"]);
+    assert_status(&table, 0);
+    let stdout = String::from_utf8_lossy(&table.stdout);
+    assert!(stdout.lines().next().unwrap().contains("WEIGHTED"));
+    assert!(stdout
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .any(|s| s == "800"));
+}
+
+#[test]
 fn group_by_repo_orders_groups_by_an_explicit_sort() {
     const LONG: &str = "org/other-project-with-a-name-longer-than-forty";
     // One 1000-point issue: fewer issues than org/project but more points.

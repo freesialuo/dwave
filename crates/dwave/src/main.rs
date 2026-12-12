@@ -19,10 +19,10 @@ use wave_core::{
     engine::{
         Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
     },
-    filter::{Bound, Filter, GitHubCost, NextSync, Plan},
+    filter::{Bound, Filter, GitHubCost, NextSync, Plan, Sort},
     gateway::{Gateway, HostPolicy},
     github::{issue_reference, GitHubClient, GitHubResult, TakenBy, BATCH_SIZE},
-    rollup::{group_by_repo, sort_groups},
+    rollup::{group_by_repo, sort_groups, weighted_points},
     source::HttpWaveSource,
     store::Store,
     watch::{WatchEntry, Watcher},
@@ -447,8 +447,18 @@ impl<'a> App<'a> {
             } else {
                 (args.page, limit)
             };
-            let mut report =
-                Report::new(View::Issues, Value::Array(issues), listing.as_of).program(program);
+            let weighted = options.sort == Sort::Weighted;
+            if weighted {
+                for issue in &mut issues {
+                    issue["dwave_weighted_points"] = json!(weighted_points(issue));
+                }
+            }
+            let mut report = Report::new(
+                View::Issues { weighted },
+                Value::Array(issues),
+                listing.as_of,
+            )
+            .program(program);
             let mut paging = render::Page::new(page, limit, queued.unwrap_or(total));
             paging.total = total;
             report.page = Some(paging);

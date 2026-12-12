@@ -1,4 +1,4 @@
-use crate::source::RemoteQuery;
+use crate::{rollup::weighted_points, source::RemoteQuery};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -58,6 +58,7 @@ pub enum Sort {
     Updated,
     Created,
     Points,
+    Weighted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +381,10 @@ impl Sort {
         let primary = match self {
             Self::Updated => updated().then_with(created),
             Self::Created => created().then_with(updated),
+            Self::Weighted => weighted_points(right)
+                .cmp(&weighted_points(left))
+                .then_with(updated)
+                .then_with(created),
             Self::Points => present_first(points(left), points(right), |left, right| {
                 right.total_cmp(&left)
             })
@@ -540,6 +545,25 @@ mod tests {
                 "null",
                 "missing"
             ]
+        );
+    }
+
+    #[test]
+    fn weighted_sort_uses_rounded_products_and_puts_unknowns_after_zero() {
+        let mut boosted = issue("boosted", json!(7.6), MID, MID);
+        boosted["pointsMultiplier"] = json!(2);
+        let mut large = issue("large", json!(u64::MAX), OLD, OLD);
+        large["pointsMultiplier"] = json!(4);
+        let rows = vec![
+            issue("unknown", Value::Null, NEW, NEW),
+            issue("zero", json!(0), OLD, OLD),
+            issue("newer", json!(15), NEW, MID),
+            boosted,
+            large,
+        ];
+        assert_eq!(
+            order(Sort::Weighted, rows),
+            ["large", "newer", "boosted", "zero", "unknown"]
         );
     }
 

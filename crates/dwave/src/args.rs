@@ -136,11 +136,10 @@ pub struct IssuesArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
 
-    /// Sort issues by updated time, creation time, or points, descending;
-    /// ties fall back to the other timestamp, then repository and issue number
-    /// [default: updated]. With --group-by, orders the groups instead: points
-    /// by total points, updated/created by each group's newest issue; without
-    /// --sort, groups are ordered by issue count.
+    /// Sort descending by updated time (default), creation time, points, or
+    /// weighted points (points × multiplier, rounded per issue). Ties use
+    /// timestamps, repository and issue number. With --group-by, sort by
+    /// totals or the group's newest issue. Groups default to issue count.
     #[arg(long, value_enum)]
     pub sort: Option<SortArg>,
 
@@ -383,6 +382,7 @@ pub enum ConfigCommand {
 #[derive(Clone, Copy, ValueEnum)]
 pub enum SortArg {
     Points,
+    Weighted,
     Updated,
     Created,
 }
@@ -391,6 +391,7 @@ impl From<SortArg> for Sort {
     fn from(sort: SortArg) -> Self {
         match sort {
             SortArg::Points => Self::Points,
+            SortArg::Weighted => Self::Weighted,
             SortArg::Updated => Self::Updated,
             SortArg::Created => Self::Created,
         }
