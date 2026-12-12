@@ -2569,6 +2569,19 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
     assert_eq!(ids(&last), ["free"]);
     assert_eq!(last["page"]["next_page"], Value::Null);
 
+    // The 1,000-point issue is taken. Of the five free ones, 70 × 2
+    // outranks 80 × 1 even though it appears on the last raw-points page.
+    let weighted = envelope(
+        &run(&[
+            "--json", "--limit", "2", "--page", "2", "--sort", "weighted",
+        ]),
+        0,
+    );
+    assert_eq!(weighted["data"][0]["id"], "two");
+    assert_eq!(weighted["data"][1]["id"], "free");
+    assert_eq!(weighted["data"][1]["dwave_weighted_points"], 140);
+    assert_eq!(weighted["data"][1]["github"]["available"], true);
+
     let human = run(&[]);
     assert_status(&human, 0);
     let stdout = String::from_utf8_lossy(&human.stdout);
