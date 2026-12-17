@@ -87,6 +87,10 @@ pub enum Command {
     /// Manage the watchlist and its change history.
     #[command(subcommand)]
     Watch(WatchCommand),
+    /// List the GitHub issues you applied to through Drips Wave, with
+    /// pending and per-organization counts against the Drips limits.
+    #[command(after_help = APPLIED_HELP)]
+    Applied(AppliedArgs),
     /// List, save, or hide named filters.
     #[command(subcommand)]
     Preset(PresetCommand),
@@ -106,11 +110,83 @@ Columns:
                 issue scope (`dwave sync --unassigned --no-pr`); `-` until it
                 is synced
   WEIGHTED PTS  Points of those available issues times the repository multiplier
-  POINTS LEFT   The repository's remaining points budget
+  POINTS LEFT   The repository's remaining points budget; it only limits
+                maintainers adding new issues, and issues already listed still
+                pay in full
   MULT          The repository's points multiplier
 
 JSON keeps each Wave record and adds `dwave_available` ({issues, points,
-weighted_points, as_of}, or null while that scope is not synced).";
+weighted_points, as_of}, or null while that scope is not synced).
+
+FARM under a row marks a possible templated issue farm: at least 10 available
+issues, and one author filed 80% or more of them or 50% or more share one title
+template. JSON adds `dwave_authorship` ({issues, top_author, top_author_issues,
+top_author_share, authors, similar_titles, similar_share, sample_title, farm},
+or null while that scope is not synced); --hide-farms leaves farms out.
+
+With --health or --sort merge-speed (GitHub, last 30 days; needs a token):
+  MERGED 30D    PRs merged in the window (`60+`: the 60-PR sample is full)
+  MEDIAN, P75   Hours from PR creation to merge (median, 75th percentile)
+  AUTHORS       Distinct merged-PR authors other than the owner and bots
+  CLOSED        Share of decided PRs closed without merge
+  OPEN PRS      Open pull requests now
+  LAST MERGE    Days since the latest merge
+  HEALTHY       yes when median <= 12h (48h for Rust/Go), >= 8 authors, a
+                merge within 10 days, and not archived
+
+JSON adds `dwave_health` per record ({as_of, window_days, merged_prs,
+merged_prs_capped, median_merge_hours, p75_merge_hours, outside_authors,
+closed_unmerged_prs, closed_unmerged_capped, closed_unmerged_share, open_prs,
+last_merged_at, primary_language, archived, owner, healthy}, or null when
+unknown) and `meta.health_check`.";
+
+const APPLIED_HELP: &str = "\
+Drips posts a comment from your GitHub account (\"... has applied to work on
+this issue\") when you apply, so GitHub search finds every application
+(1 request per 100), and reading each issue's comments dates it (1 GraphQL
+request per 100 issues with a token, 1 REST request per issue without).
+
+Status: assigned (assigned to you on GitHub or Wave), pending (open and not
+assigned to you, including issues GitHub shows assigned to someone else),
+closed. Drips allows 15 pending applications, and assigns at most 4 issues
+per organization per wave; select a wave with --wave or --since to check the
+per-organization limit.";
+
+#[derive(Args)]
+pub struct AppliedArgs {
+    /// GitHub login to look for [default: the login of the GitHub token].
+    /// Without a token the search runs unauthenticated (10 searches/minute).
+    #[arg(long, value_name = "LOGIN")]
+    pub user: Option<String>,
+
+    /// Count only applications made since then: a duration (7d), a date
+    /// (2026-12-01, UTC midnight), or an RFC 3339 time.
+    #[arg(long, value_name = "DURATION|DATE", conflicts_with = "wave")]
+    pub since: Option<String>,
+
+    /// Count only applications made during wave N, or the active wave
+    /// (`current`), from the program's wave schedule.
+    #[arg(long, value_name = "N|current", value_parser = wave_arg)]
+    pub wave: Option<WaveSelector>,
+}
+
+/// A wave chosen by number or as the one active now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveSelector {
+    Current,
+    Number(u32),
+}
+
+fn wave_arg(raw: &str) -> Result<WaveSelector, String> {
+    if raw.eq_ignore_ascii_case("current") {
+        return Ok(WaveSelector::Current);
+    }
+    raw.parse::<u32>()
+        .ok()
+        .filter(|number| *number > 0)
+        .map(WaveSelector::Number)
+        .ok_or_else(|| format!("invalid wave {raw:?}; use a positive wave number or current"))
+}
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
@@ -252,6 +328,9 @@ pub struct ReposArgs {
     /// A complete catalogue with one identified repository narrows that
     /// sync to it. An empty catalogue skips it. Other sorts use cached counts.
     /// Defaults to issues; with --search the default is best name match first.
+    /// merge-speed is ascending (fastest median merge first, unknown last) and
+    /// ranks only the top --candidates (default 30) of the --candidates-by
+    /// order, fetching their GitHub health (1 request per 20 uncached).
     #[arg(long, value_enum)]
     pub sort: Option<RepoSortArg>,
 
@@ -262,6 +341,52 @@ pub struct ReposArgs {
     /// One-based result page.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
+
+    /// Leave out repositories marked FARM (templated issue farms), judged from
+    /// the cached available-issue scope; needs that scope synced.
+    #[arg(long)]
+    pub hide_farms: bool,
+
+    /// Add GitHub merge health for the repositories on this page: merged PRs,
+    /// median and p75 hours to merge, outside authors, closed-unmerged share,
+    /// open PRs, and last merge over the last 30 days. Needs a GitHub token;
+    /// one GraphQL request per 20 uncached repositories (so at most 5 for a
+    /// page of 100), cached per repository for health_ttl (12h).
+    #[arg(long)]
+    pub health: bool,
+
+    /// With --sort merge-speed: how many repositories to rank, taken from the
+    /// top of the --candidates-by order (1-100). Each 20 uncached candidates
+    /// cost one GitHub request.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub candidates: Option<u32>,
+
+    /// With --sort merge-speed: the order the candidates are taken in
+    /// [default: issues, or name match with --search].
+    #[arg(long, value_name = "SORT", value_parser = candidates_by_parser())]
+    pub candidates_by: Option<RepoSortArg>,
+}
+
+impl ReposArgs {
+    pub const DEFAULT_CANDIDATES: u32 = 30;
+
+    /// Whether the listing needs repository health.
+    pub fn wants_health(&self) -> bool {
+        self.health || matches!(self.sort, Some(RepoSortArg::MergeSpeed))
+    }
+}
+
+/// `--candidates-by`: every repository sort except merge-speed, which
+/// candidates are ranked by and cannot be taken in.
+fn candidates_by_parser() -> impl clap::builder::TypedValueParser<Value = RepoSortArg> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser};
+    PossibleValuesParser::new(
+        RepoSortArg::value_variants()
+            .iter()
+            .filter(|sort| !matches!(sort, RepoSortArg::MergeSpeed))
+            .filter_map(ValueEnum::to_possible_value),
+    )
+    .map(|name| RepoSortArg::from_str(&name, false).expect("a listed repository sort"))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -271,6 +396,9 @@ pub enum RepoSortArg {
     Forks,
     Available,
     Weighted,
+    /// Median hours to merge, fastest first, over the --candidates top
+    /// repositories only (implies --health).
+    MergeSpeed,
 }
 
 impl From<RepoSortArg> for RepoOrder {
@@ -281,6 +409,8 @@ impl From<RepoSortArg> for RepoOrder {
             RepoSortArg::Forks => Self::Forks,
             RepoSortArg::Available => Self::Available,
             RepoSortArg::Weighted => Self::Weighted,
+            // Ranked after the health lookup; candidates come in issue order.
+            RepoSortArg::MergeSpeed => Self::Issues,
         }
     }
 }
@@ -344,7 +474,12 @@ pub enum WatchCommand {
         refs: Vec<String>,
     },
     /// List watched issues.
-    List,
+    List {
+        /// Mark each issue you applied to, from GitHub search and the
+        /// issue's comments (needs a GitHub token).
+        #[arg(long)]
+        applied: bool,
+    },
     /// Refresh and compare watched issues. Exit 10 when changes are found.
     Check {
         /// Cross-check watched issues with GitHub, 100 issues per request.
@@ -471,6 +606,12 @@ pub struct FilterArgs {
     /// Match issues updated within this duration (for example, 7d).
     #[arg(long, value_parser = duration_arg)]
     updated_since: Option<Duration>,
+
+    /// Leave out issues you applied to, found with GitHub search (cached
+    /// for github_ttl) and confirmed on the listed issues by reading their
+    /// comments. Needs a GitHub token. Ignored by `sync`.
+    #[arg(long)]
+    exclude_applied: bool,
 }
 
 impl FilterArgs {
@@ -510,6 +651,9 @@ impl FilterArgs {
         }
         if let Some(duration) = self.updated_since {
             filter.updated_since = Some(duration.as_secs());
+        }
+        if self.exclude_applied {
+            filter.exclude_applied = true;
         }
         validate_filter(&filter)?;
         Ok(filter)

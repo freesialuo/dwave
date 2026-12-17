@@ -1,5 +1,7 @@
+mod applied;
 mod args;
 mod render;
+mod repo_health;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
@@ -16,8 +18,10 @@ use wave_core::{
     config::{
         default_config_path, default_db_path, parse_duration, validate_slug, Config, ConfigFile,
     },
+    drift::{wave_drift, Drift},
     engine::{
         Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
+        AUTO_MAX_REQUESTS,
     },
     filter::{Bound, Filter, GitHubCost, NextSync, Plan, Sort},
     gateway::{Gateway, HostPolicy},
@@ -202,6 +206,8 @@ impl<'a> App<'a> {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<Self> {
+        // Without --max-requests, a first full sync may raise the budget.
+        let auto_max_requests = max_requests.is_none().then_some(AUTO_MAX_REQUESTS);
         let max_requests = max_requests.unwrap_or(config.max_requests);
         let gateway = Arc::new(Gateway::new(
             max_requests,
@@ -219,6 +225,7 @@ impl<'a> App<'a> {
             overlap: parse_duration(&config.overlap)?,
             full_interval: parse_duration(&config.full_interval)?,
             max_requests: u64::from(max_requests),
+            auto_max_requests,
         };
         Ok(Self {
             config,
@@ -249,6 +256,7 @@ impl<'a> App<'a> {
                 body,
             }) => self.issue(program, reference, *github, *body),
             Command::Watch(command) => self.watch(program, command),
+            Command::Applied(args) => self.applied(program, args),
             _ => unreachable!("local commands are handled before opening the engine"),
         }
     }
@@ -286,6 +294,9 @@ impl<'a> App<'a> {
     }
 
     fn repos(&mut self, program: &str, args: &ReposArgs) -> Result<Report> {
+        if args.wants_health() || args.candidates.is_some() || args.candidates_by.is_some() {
+            return self.repos_with_health(program, args);
+        }
         let options = RepoOptions {
             freshness: self.freshness,
             search: args.search.clone(),
@@ -293,6 +304,7 @@ impl<'a> App<'a> {
             sort: args.sort.map(Into::into),
             limit: args.limit,
             page: args.page,
+            hide_farms: args.hide_farms,
         };
         let listing = self.engine().ranked_repos(program, &options)?;
         let mut report =
@@ -328,7 +340,7 @@ impl<'a> App<'a> {
         // the groups, not to the issues.
         let whole = args.all || args.group_by.is_some() || paged_verify;
         let limit = args.limit.unwrap_or(IssuesArgs::DEFAULT_LIMIT);
-        let options = ListingOptions {
+        let mut options = ListingOptions {
             freshness: self.freshness,
             sort: args.sort(),
             limit: if whole {
@@ -345,17 +357,82 @@ impl<'a> App<'a> {
             sync: false,
             all: whole,
         };
+        // --exclude-applied leaves out the issues the user applied to. A
+        // page is read with room for the rows it may leave out, then cut.
+        let mut exclusion = if filter.exclude_applied {
+            let freshness = if args.explain {
+                Freshness::Offline
+            } else {
+                self.freshness
+            };
+            // A rollup reads no comments, so it rechecks none either.
+            match self.exclusion(freshness, args.group_by.is_none()) {
+                Ok(exclusion) => Some(exclusion),
+                Err(_) if args.explain => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let lookahead = exclusion
+            .as_ref()
+            .filter(|_| !whole && !args.new_since_last)
+            .map(|exclusion| exclusion.lookahead(&filter));
+        if let Some(extra) = lookahead {
+            options.limit =
+                u32::try_from(u64::from(args.page) * u64::from(limit) + extra).unwrap_or(u32::MAX);
+            options.page = 1;
+        }
         // A paged verification stops once it has the page and one row more.
         let needed = paged_verify.then(|| {
             usize::try_from(u64::from(args.page) * u64::from(limit) + 1).unwrap_or(usize::MAX)
         });
         if args.explain {
             let github = args.github.then_some(needed.is_some());
-            return self.explain(program, &filter, options, github);
+            let mut report = self.explain(program, &filter, options, github)?;
+            if filter.exclude_applied {
+                // The listed issues' comments are read; a rollup reads none.
+                let rows = match (args.group_by, args.all) {
+                    (Some(_), _) => Some(0),
+                    (None, true) => None,
+                    (None, false) => Some(u64::from(limit)),
+                };
+                let recheck = exclusion
+                    .as_ref()
+                    .filter(|_| args.group_by.is_none())
+                    .map_or(0, |exclusion| exclusion.stale());
+                self.explain_applied(&mut report, rows, recheck)?;
+            }
+            return Ok(report);
         }
         let mut listing = self.engine().list(program, &filter, options)?;
         let mut issues = std::mem::take(&mut listing.data);
         let (mut total, mut total_exact) = (listing.total, listing.total_exact);
+        if let Some(exclusion) = &mut exclusion {
+            let read = issues.len() as u64;
+            let (kept, excluded) = exclusion.exclude(issues);
+            issues = kept;
+            total = total.saturating_sub(excluded.len() as u64);
+            if options.hold_new {
+                // Settled: an application is never a new candidate.
+                let settled: Vec<_> = excluded.iter().map(String::as_str).collect();
+                self.engine().acknowledge_new(&listing, &settled)?;
+            }
+            if lookahead.is_some() {
+                // Rows past those read may hold more applications.
+                total_exact &= read >= listing.total || !exclusion.unseen(&filter);
+                let offset = usize::try_from(u64::from(args.page - 1) * u64::from(limit))
+                    .unwrap_or(usize::MAX);
+                issues = issues
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit as usize)
+                    .collect();
+            }
+            let (warnings, partial) = exclusion.warnings();
+            listing.warnings.extend(warnings);
+            listing.partial |= partial;
+        }
         // The rows that paging walks through, when that is not `total`.
         let mut queued = None;
         let mut check = None;
@@ -428,6 +505,19 @@ impl<'a> App<'a> {
                 .take(limit as usize)
                 .collect();
         }
+        if let Some(exclusion) = &mut exclusion {
+            // Search lags behind new comments: read the listed issues' own.
+            if args.group_by.is_none() {
+                let listed = issues.len();
+                issues = self.confirm_listed(exclusion, issues, &mut listing.warnings)?;
+                total = total.saturating_sub((listed - issues.len()) as u64);
+                // A listed issue whose comments could not be read may be an
+                // application. The rows stay listed, so with
+                // --new-since-last the run still reports them (exit 10);
+                // partial alone never turns new rows into exit 1.
+                listing.partial |= exclusion.unconfirmed() > 0;
+            }
+        }
         let changed = args.new_since_last && !issues.is_empty();
         let mut report = if let Some(GroupByArg::Repo) = args.group_by {
             let mut groups = group_by_repo(&issues);
@@ -480,6 +570,7 @@ impl<'a> App<'a> {
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         report.meta.github_check = check;
+        report.meta.applied_check = exclusion.as_ref().map(applied::Exclusion::meta);
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
         let listed = report
             .data
@@ -558,6 +649,7 @@ impl<'a> App<'a> {
                     .as_ref()
                     .filter(|_| verified)
                     .and_then(|status| status.taken_by);
+                check.count_drift(&drift(&issue, &result).unwrap_or_default());
                 attach(&mut issue, &result)?;
                 warnings.extend(result.warnings);
                 if result.missing {
@@ -828,7 +920,13 @@ impl<'a> App<'a> {
                 }
                 (View::WatchRemoved, Value::Array(removed))
             }
-            WatchCommand::List => (View::WatchList, to_json(self.store.watchlist()?)?),
+            WatchCommand::List { applied } => {
+                let mut entries = to_json(self.store.watchlist()?)?;
+                if *applied {
+                    self.watch_applied(&mut entries, &mut warnings, &mut partial)?;
+                }
+                (View::WatchList, entries)
+            }
             WatchCommand::Check { github } => {
                 let client = github.then(|| self.github()).transpose()?;
                 let mut watcher = Watcher::new(
@@ -917,11 +1015,22 @@ fn asks_for_availability(filter: &Filter) -> bool {
         && (filter.has_pr == Some(false) || filter.assigned == Some(false))
 }
 
-/// Records a GitHub check in the issue's `github` and `github_as_of` fields.
+/// Where what GitHub reported disagrees with the Wave record `issue`;
+/// `None` when the check read nothing to compare.
+fn drift(issue: &Value, result: &GitHubResult) -> Option<Vec<Drift>> {
+    result.observed().map(|status| wave_drift(issue, status))
+}
+
+/// Records a GitHub check in the issue's `github` and `github_as_of` fields,
+/// and where GitHub disagrees with Wave in `github_drift`.
 fn attach(issue: &mut Value, result: &GitHubResult) -> Result<()> {
+    let drift = drift(issue, result);
     if let Some(fields) = issue.as_object_mut() {
         fields.insert("github".into(), to_json(&result.status)?);
         fields.insert("github_as_of".into(), to_json(result.as_of)?);
+        if let Some(drift) = drift {
+            fields.insert("github_drift".into(), to_json(drift)?);
+        }
         // Tells "GitHub has no such issue" from a check that failed.
         if result.missing {
             fields.insert("github_missing".into(), Value::Bool(true));
@@ -1216,6 +1325,8 @@ mod tests {
                     "filtered": true, "scope": "matching", "issues": 130, "verified": 3, "taken": 1,
                     "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 1, "referencing_pr": 0 },
                     "removed": 1, "missing": 0, "unverified": 127, "unchecked": 0,
+                    "drift": 0,
+                    "drift_by": { "assignee": 0, "pr": 0, "closed": 0, "applications": 0 },
                 })
             );
             let mut expected = budget_warnings(token);
@@ -1472,6 +1583,416 @@ mod tests {
         }
     }
 
+    /// Answers GitHub requests from a script: GETs by URL prefix, and
+    /// GraphQL queries in order. Anything else panics.
+    struct FakeGitHub {
+        gets: std::sync::Mutex<Vec<(&'static str, Value)>>,
+        graphql: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl FakeGitHub {
+        fn new(gets: Vec<(&'static str, Value)>, graphql: Vec<Value>) -> Self {
+            Self {
+                gets: std::sync::Mutex::new(gets),
+                graphql: std::sync::Mutex::new(graphql),
+            }
+        }
+
+        fn reply(body: &Value) -> wave_core::gateway::HttpResponse {
+            wave_core::gateway::HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: serde_json::to_vec(body).unwrap(),
+            }
+        }
+    }
+
+    impl wave_core::gateway::HttpTransport for FakeGitHub {
+        fn get(
+            &self,
+            _: &wave_core::gateway::GetRequest,
+            url: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            let mut gets = self.gets.lock().unwrap();
+            let index = gets
+                .iter()
+                .position(|(prefix, _)| url.as_str().starts_with(prefix))
+                .unwrap_or_else(|| panic!("unexpected GET {url}"));
+            Ok(Self::reply(&gets.remove(index).1))
+        }
+
+        fn post_graphql(
+            &self,
+            _: &wave_core::gateway::GraphQlRequest,
+            _: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            let mut queries = self.graphql.lock().unwrap();
+            assert!(!queries.is_empty(), "unexpected GraphQL query");
+            Ok(Self::reply(&queries.remove(0)))
+        }
+    }
+
+    const APPLICANT: &str = "fixture-user";
+
+    /// An app with a cached login and search listing o/r#1 and o/r#2. The
+    /// comments of #1 were read two hours ago and of #2 just now; neither
+    /// read found an application.
+    fn stale_exclusion_app(
+        config: &Config,
+        freshness: Freshness,
+        transport: Option<FakeGitHub>,
+    ) -> App<'_> {
+        use wave_core::applied::{cache_applications, cache_comment_check, cache_login};
+        let mut app = app_without_budget(config, Some("fixture-token"));
+        app.freshness = freshness;
+        if let Some(transport) = transport {
+            app.gateway =
+                Arc::new(Gateway::with_transport(5, HostPolicy::default(), transport).unwrap());
+        }
+        let now = app.now;
+        cache_login(&app.store, APPLICANT, Some("fixture-token"), now).unwrap();
+        let application = |number: u64| wave_core::applied::Application {
+            repo: "o/r".into(),
+            number,
+            title: String::new(),
+            state: "open".into(),
+            assignees: Vec::new(),
+            url: None,
+            updated_at: None,
+            applied_at: None,
+        };
+        cache_applications(
+            &app.store,
+            APPLICANT,
+            &[application(1), application(2)],
+            now,
+        )
+        .unwrap();
+        let old = now - chrono::TimeDelta::hours(2);
+        cache_comment_check(&app.store, APPLICANT, "o/r", 1, None, old).unwrap();
+        cache_comment_check(&app.store, APPLICANT, "o/r", 2, None, now).unwrap();
+        app
+    }
+
+    /// The numbers the exclusion leaves out of o/r#1..=2, its counters, and
+    /// its warnings.
+    fn excluded_numbers(
+        app: &App,
+        freshness: Freshness,
+        recheck: bool,
+    ) -> (Vec<String>, Value, Vec<String>) {
+        let mut exclusion = app.exclusion(freshness, recheck).unwrap();
+        let (_, ids) = exclusion.exclude(rows(1..=2));
+        let (warnings, _) = exclusion.warnings();
+        (ids, exclusion.meta(), warnings)
+    }
+
+    fn graphql_comments(first: &[(u64, bool)]) -> Value {
+        let phrase = format!("@{APPLICANT} has applied to work on this issue");
+        let mut repo = serde_json::Map::new();
+        for (number, applied) in first {
+            let nodes = if *applied {
+                json!([{"author": {"__typename": "User", "login": APPLICANT}, "body": phrase, "createdAt": "2026-12-16T00:00:00Z"}])
+            } else {
+                json!([{"author": {"__typename": "User", "login": APPLICANT}, "body": "a question"}])
+            };
+            repo.insert(
+                format!("i{number}"),
+                json!({"comments": {"pageInfo": {"hasNextPage": false}, "nodes": nodes}}),
+            );
+        }
+        json!({"data": {"r0": repo}})
+    }
+
+    #[test]
+    fn an_old_read_without_an_application_counts_the_search_hit_unless_read_again() {
+        let config = Config::default();
+        // A rollup reads no comments: the old read's hit counts as applied,
+        // the recent read's does not.
+        let app = stale_exclusion_app(&config, Freshness::Default, None);
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, false);
+        assert_eq!(ids, ["issue-1"]);
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(0), &json!(1))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("--group-by reads no comments")),
+            "{warnings:?}"
+        );
+        // A listing reads it again, but the budget is spent.
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, true);
+        assert_eq!(ids, ["issue-1"]);
+        assert_eq!(meta["assumed_applied"], 1);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("could not be read again")),
+            "{warnings:?}"
+        );
+        assert_eq!(app.gateway.metrics().requests, 0);
+
+        // With budget, one GraphQL query reads #1 again: still no application.
+        let fake = FakeGitHub::new(vec![], vec![graphql_comments(&[(1, false)])]);
+        let app = stale_exclusion_app(&config, Freshness::Default, Some(fake));
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, true);
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(1), &json!(0))
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(app.gateway.metrics().requests, 1);
+        // The new read is cached: the next run trusts it without a request.
+        let (ids, meta, _) = excluded_numbers(&app, Freshness::Default, true);
+        assert!(ids.is_empty());
+        assert_eq!(meta["rechecked"], 0);
+        assert_eq!(app.gateway.metrics().requests, 1);
+    }
+
+    #[test]
+    fn fresh_reads_every_check_that_found_no_application_again() {
+        let config = Config::default();
+        let items: Vec<Value> = [1, 2]
+            .iter()
+            .map(|number| {
+                json!({
+                    "repository_url": "https://api.github.com/repos/o/r", "number": number,
+                    "title": "t", "state": "open", "assignees": [],
+                })
+            })
+            .collect();
+        let search = json!({ "items": items });
+        // The user applied to #2 since its recent read.
+        let fake = FakeGitHub::new(
+            vec![
+                ("https://api.github.com/user", json!({"login": APPLICANT})),
+                ("https://api.github.com/search/issues", search),
+            ],
+            vec![graphql_comments(&[(1, false), (2, true)])],
+        );
+        let app = stale_exclusion_app(&config, Freshness::Fresh, Some(fake));
+        let mut exclusion = app.exclusion(Freshness::Fresh, true).unwrap();
+        let (kept, ids) = exclusion.exclude(rows(1..=2));
+        assert_eq!(ids, ["issue-2"]);
+        let meta = exclusion.meta();
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(2), &json!(0))
+        );
+        assert_eq!(app.gateway.metrics().requests, 3);
+        // The listed #1 was just read again: it is not read a second time.
+        let mut warnings = Vec::new();
+        let kept = app
+            .confirm_listed(&mut exclusion, kept, &mut warnings)
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(app.gateway.metrics().requests, 3);
+        // A --fresh rollup reads nothing again: both hits count as applied.
+        let app = stale_exclusion_app(&config, Freshness::Fresh, None);
+        let (ids, meta, _) = excluded_numbers(&app, Freshness::Fresh, false);
+        assert_eq!(ids, ["issue-1", "issue-2"]);
+        assert_eq!(meta["assumed_applied"], 2);
+    }
+
+    /// `dwave applied` with the GitHub side cached: o/r#1 and o/r#2 (both
+    /// on Wave) and gone/repo#3 (a repository outside the program). Wave
+    /// answers through `transport`, within `budget` requests.
+    fn applied_through_wave(config: &Config, budget: u32, transport: FakeGitHub) -> (Report, u32) {
+        use wave_core::applied::{cache_applications, cache_comment_check, cache_login};
+        let mut app = app_without_budget(config, Some("fixture-token"));
+        app.gateway =
+            Arc::new(Gateway::with_transport(budget, HostPolicy::default(), transport).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.engine_config.max_requests = u64::from(budget);
+        let now = app.now;
+        cache_login(&app.store, APPLICANT, Some("fixture-token"), now).unwrap();
+        let application = |repo: &str, number: u64| wave_core::applied::Application {
+            repo: repo.into(),
+            number,
+            title: format!("Issue {number}"),
+            state: "open".into(),
+            assignees: Vec::new(),
+            url: None,
+            updated_at: None,
+            applied_at: None,
+        };
+        let apps = [
+            application("o/r", 1),
+            application("o/r", 2),
+            application("gone/repo", 3),
+        ];
+        cache_applications(&app.store, APPLICANT, &apps, now).unwrap();
+        for app_row in &apps {
+            cache_comment_check(
+                &app.store,
+                APPLICANT,
+                &app_row.repo,
+                app_row.number,
+                Some(now),
+                now,
+            )
+            .unwrap();
+        }
+        let args = args::AppliedArgs {
+            user: None,
+            since: None,
+            wave: None,
+        };
+        let report = app.applied("stellar", &args).unwrap();
+        (report, app.gateway.metrics().requests)
+    }
+
+    /// The Wave record of o/r#`number`.
+    fn wave_issue(number: u64) -> Value {
+        json!({
+            "id": format!("wave-{number}"), "state": "open", "points": 50 * number,
+            "title": format!("Issue {number}"),
+            "waveProgramId": "program-id", "gitHubIssueNumber": number,
+            "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"},
+        })
+    }
+
+    const WAVE_PROGRAM: &str = "https://wave-api.drips.network/api/wave-programs/stellar";
+    const WAVE_REPOS: &str = "https://wave-api.drips.network/api/wave-programs/program-id/repos";
+    const WAVE_ISSUES: &str = "https://wave-api.drips.network/api/issues?waveProgramId=program-id";
+
+    fn wave_page(data: Vec<Value>) -> Value {
+        let total = data.len();
+        json!({"data": data, "pagination": {"hasNextPage": false, "nextCursor": null, "total": total}})
+    }
+
+    fn no_repos() -> Value {
+        json!({"data": [], "pagination": {"hasNextPage": false, "total": 0}})
+    }
+
+    /// Wave's answers when the repository search finds o/r but not
+    /// gone/repo, whose issue #3 is then looked up by its GitHub title and
+    /// in the program's only page of issues.
+    fn wave_answers() -> Vec<(&'static str, Value)> {
+        vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (
+                WAVE_REPOS,
+                json!({"data": [{"id": "record", "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"}}],
+                       "pagination": {"hasNextPage": false, "total": 1}}),
+            ),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
+            (WAVE_REPOS, no_repos()),
+            (
+                "https://api.github.com/repos/gone/repo/issues/3",
+                json!({"number": 3, "title": "Gone issue"}),
+            ),
+            // The search by title, then the program's issues.
+            (WAVE_ISSUES, wave_page(Vec::new())),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
+        ]
+    }
+
+    #[test]
+    fn applied_fills_wave_details_per_repository_and_marks_the_rest() {
+        let config = Config::default();
+        let (report, requests) =
+            applied_through_wave(&config, 10, FakeGitHub::new(wave_answers(), vec![]));
+        let rows = report.data.as_array().unwrap();
+        let by_number = |number: u64| rows.iter().find(|row| row["number"] == number).unwrap();
+        assert_eq!(by_number(1)["wave_id"], "wave-1");
+        assert_eq!(by_number(2)["points"], 100);
+        assert_eq!(by_number(1)["wave_lookup"], "fetched");
+        assert_eq!(by_number(3)["wave_lookup"], "not_in_wave");
+        let summary = report.meta.applications.as_ref().unwrap();
+        assert_eq!(
+            summary["wave_lookup"],
+            json!({"cached": 0, "fetched": 2, "not_in_wave": 1,
+                   "skipped_offline": 0, "skipped_budget": 0, "error": 0})
+        );
+        assert!(!report.meta.partial, "{:?}", report.meta.warnings);
+        assert_eq!(report.meta.warnings, Vec::<String>::new());
+        // The program, one search and one listing for o/r; for gone/repo,
+        // a search that misses it, its GitHub title, a Wave search by that
+        // title, and the program's issues, which lack it.
+        assert_eq!(requests, 7);
+    }
+
+    #[test]
+    fn applied_finds_the_issues_of_a_repository_the_search_misses() {
+        let config = Config::default();
+        // Wave's fuzzy repository search lists neither repository.
+        let answers = vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (WAVE_REPOS, no_repos()),
+            (
+                "https://api.github.com/repos/o/r/issues/1",
+                json!({"number": 1, "title": "Issue 1"}),
+            ),
+            // The search by title finds o/r#1, whose record carries the
+            // repository's UUID, so o/r#2 comes from its listing.
+            (WAVE_ISSUES, wave_page(vec![wave_issue(1)])),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
+            (WAVE_REPOS, no_repos()),
+            (
+                "https://api.github.com/repos/gone/repo/issues/3",
+                json!({"number": 3, "title": "Gone issue"}),
+            ),
+            (WAVE_ISSUES, wave_page(Vec::new())),
+            // The program has more issues than this page: #3 is unsettled.
+            (
+                WAVE_ISSUES,
+                json!({"data": [wave_issue(2), wave_issue(1)],
+                       "pagination": {"hasNextPage": true, "nextCursor": "next", "total": 500}}),
+            ),
+        ];
+        let (report, requests) =
+            applied_through_wave(&config, 20, FakeGitHub::new(answers, vec![]));
+        let rows = report.data.as_array().unwrap();
+        let by_number = |number: u64| rows.iter().find(|row| row["number"] == number).unwrap();
+        assert_eq!(
+            (&by_number(1)["wave_lookup"], &by_number(1)["wave_id"]),
+            (&json!("fetched"), &json!("wave-1"))
+        );
+        assert_eq!(
+            (&by_number(2)["wave_lookup"], &by_number(2)["points"]),
+            (&json!("fetched"), &json!(100))
+        );
+        assert_eq!(by_number(3)["wave_lookup"], "error");
+        let warnings = report.meta.warnings.join("\n");
+        assert!(
+            warnings.contains("could not find gone/repo#3 on Wave")
+                && warnings.contains("`dwave issue show gone/repo#3`"),
+            "{warnings}"
+        );
+        assert!(report.meta.partial);
+        assert_eq!(requests, 9);
+    }
+
+    #[test]
+    fn applied_says_when_the_budget_ran_out_before_wave_was_asked() {
+        let config = Config::default();
+        // Two requests: after the program, one is left, too few for a
+        // repository search and a listing, so it is not spent.
+        let (report, requests) =
+            applied_through_wave(&config, 2, FakeGitHub::new(wave_answers(), vec![]));
+        assert_eq!(requests, 1);
+        let rows = report.data.as_array().unwrap();
+        assert!(rows
+            .iter()
+            .all(|row| row["wave_lookup"] == "skipped_budget" && row["wave_id"].is_null()));
+        assert!(report.meta.partial);
+        assert!(
+            report.meta.warnings.iter().any(|w| w.starts_with(
+                "3 application(s) have no Wave ID or points (wave_lookup: skipped_budget)"
+            ) && w.contains("--max-requests")),
+            "{:?}",
+            report.meta.warnings
+        );
+    }
+
     #[test]
     fn broken_pipes_are_recognized_inside_json_errors() {
         let pipe = || io::Error::from(io::ErrorKind::BrokenPipe);
@@ -1481,5 +2002,115 @@ mod tests {
             &serde_json::Error::io(io::Error::from(io::ErrorKind::Other)).into()
         ));
         assert!(!is_broken_pipe(&anyhow!("unrelated")));
+    }
+
+    /// Answers the one GraphQL query of a check with `body`, and refuses
+    /// anything else: the test never reaches the network.
+    struct FakeGraphql(std::sync::Mutex<Option<Value>>);
+
+    impl wave_core::gateway::HttpTransport for FakeGraphql {
+        fn get(
+            &self,
+            _: &wave_core::gateway::GetRequest,
+            url: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            panic!("unexpected GET {url}");
+        }
+
+        fn post_graphql(
+            &self,
+            request: &wave_core::gateway::GraphQlRequest,
+            _: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            assert_eq!(request.bearer_token, "fixture-token");
+            let query: Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(query["query"]
+                .as_str()
+                .unwrap()
+                .contains("comments(last:20)"));
+            let body = self.0.lock().unwrap().take().expect("one GraphQL query");
+            Ok(wave_core::gateway::HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_graphql_check_reports_applicants_and_where_wave_lags() {
+        let config = Config::default();
+        let mut app = app_without_budget(&config, Some("fixture-token"));
+        let comment = |login: &str, at: &str, text: &str| json!({"createdAt": at, "body": text, "author": {"__typename": "User", "login": login}});
+        let phrase = "has applied to work on this issue";
+        let node = |state: &str, assignees: &[&str], closing: Value, comments: Value| {
+            json!({
+                "state": state,
+                "assignees": {"nodes": assignees.iter().map(|login| json!({"login": login})).collect::<Vec<_>>()},
+                "closedByPullRequestsReferences": {"nodes": closing},
+                "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []},
+                "comments": {"pageInfo": {"hasPreviousPage": false}, "nodes": comments},
+            })
+        };
+        let pull =
+            json!({"url": "https://github.com/o/r/pull/9", "state": "OPEN", "isDraft": false});
+        let response = json!({"data": {"r0": {
+            // Free on GitHub too, but two people applied through Drips.
+            "i1": node("OPEN", &[], json!([]), json!([
+                comment("alice", "2026-12-15T08:00:00Z", phrase),
+                comment("bob", "2026-12-16T07:00:00Z", phrase),
+                comment("carol", "2026-12-16T07:30:00Z", "nice idea"),
+            ])),
+            // Assigned with an open PR, which Wave does not show yet.
+            "i2": node("OPEN", &["dana"], json!([pull]), json!([])),
+            // Closed on GitHub, open on Wave.
+            "i3": node("CLOSED", &[], json!([]), json!([])),
+        }}});
+        app.gateway = Arc::new(
+            Gateway::with_transport(
+                1,
+                HostPolicy::default(),
+                FakeGraphql(std::sync::Mutex::new(Some(response))),
+            )
+            .unwrap(),
+        );
+        let rows: Vec<_> = (1..=3)
+            .map(|number| {
+                json!({
+                    "id": format!("issue-{number}"), "state": "open", "gitHubIssueNumber": number,
+                    "repo": { "gitHubRepoFullName": "o/r" }, "assignees": [],
+                    "assignedApplicant": null, "prLink": null, "pendingApplicationsCount": 0,
+                })
+            })
+            .collect();
+        let mut warnings = Vec::new();
+        let (kept, check, _) = app
+            .github_check(rows, CheckScope::Listed, None, &mut warnings)
+            .unwrap();
+        assert_eq!(app.gateway.metrics().requests, 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Applicants never make the issue taken.
+        assert_eq!(kept[0]["github"]["available"], true);
+        assert_eq!(
+            kept[0]["github"]["applications"],
+            json!({"count": 2, "applicants": ["alice", "bob"], "latest_at": "2026-12-16T07:00:00Z"})
+        );
+        assert_eq!(kept[0]["github_drift"], json!(["applications"]));
+        assert_eq!(kept[1]["github_drift"], json!(["assignee", "pr"]));
+        assert_eq!(kept[2]["github_drift"], json!(["closed"]));
+        assert_eq!(
+            serde_json::to_value(&check).unwrap(),
+            json!({
+                "filtered": false, "scope": "listed", "issues": 3, "verified": 3, "taken": 2,
+                "taken_by": { "closed": 1, "assignee": 1, "closing_pr": 0, "referencing_pr": 0 },
+                "removed": 0, "missing": 0, "unverified": 0, "unchecked": 0,
+                "drift": 3,
+                "drift_by": { "assignee": 1, "pr": 1, "closed": 1, "applications": 1 },
+            })
+        );
     }
 }

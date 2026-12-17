@@ -7,10 +7,12 @@ use std::{
     io::{self, IsTerminal, Write},
 };
 use wave_core::{
+    drift::Drift,
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
-    github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
+    github::{GhIssueStatus, GhPr, COMMENTS, TIMELINE_EVENTS},
+    health::{HealthCheck, HEALTH_FIELD},
     repos::AVAILABLE_FIELD,
     rollup::weighted_points,
     store::Store,
@@ -38,10 +40,16 @@ pub enum View {
         now: DateTime<Utc>,
     },
     Repos,
+    /// Repositories with GitHub merge health; `now` dates the last merge.
+    ReposHealth {
+        now: DateTime<Utc>,
+    },
     WatchList,
     WatchRemoved,
     Changes,
     History,
+    /// `dwave applied`: one row per application.
+    Applied,
 }
 
 #[derive(Default, Serialize)]
@@ -53,6 +61,15 @@ pub struct Meta {
     /// What `issues --github` found, when it checked anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_check: Option<GitHubCheck>,
+    /// `dwave applied`: counts against the Drips limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applications: Option<Value>,
+    /// `issues --exclude-applied`: what was left out as applied to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_check: Option<Value>,
+    /// What `repos --health` looked up, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<HealthCheck>,
     #[serde(flatten)]
     pub metrics: Metrics,
 }
@@ -88,6 +105,38 @@ pub struct GitHubCheck {
     /// Matching issues that were not checked because the requested page was
     /// already full; they belong to later pages.
     pub unchecked: u64,
+    /// Checked issues where GitHub disagrees with Wave (each row's
+    /// `github_drift`), including taken issues that were left out.
+    pub drift: u64,
+    pub drift_by: DriftCounts,
+}
+
+/// Issues where GitHub disagrees with Wave, by reason; an issue counts
+/// under every reason that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DriftCounts {
+    pub assignee: u64,
+    pub pr: u64,
+    pub closed: u64,
+    pub applications: u64,
+}
+
+impl GitHubCheck {
+    /// Counts one checked issue's disagreements with Wave.
+    pub fn count_drift(&mut self, reasons: &[Drift]) {
+        if reasons.is_empty() {
+            return;
+        }
+        self.drift += 1;
+        for reason in reasons {
+            *match reason {
+                Drift::Assignee => &mut self.drift_by.assignee,
+                Drift::Pr => &mut self.drift_by.pr,
+                Drift::Closed => &mut self.drift_by.closed,
+                Drift::Applications => &mut self.drift_by.applications,
+            } += 1;
+        }
+    }
 }
 
 /// The issues a GitHub check looked at.
@@ -390,6 +439,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     writeln!(out, "The estimate covers all matches. A page can stop after one extra confirmed issue.")?;
                 }
             }
+            if let Some(line) = applied_cost(plan) {
+                writeln!(out, "Applied check: {line}")?;
+            }
             if let Some(budget) = plan["max_requests"].as_u64() {
                 writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
             }
@@ -464,7 +516,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     page.next_hint()
                 )?;
             }
-            github_footer(out, report)
+            github_footer(out, report)?;
+            applied_footer(out, report)
         }
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
@@ -518,7 +571,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 None => {}
             }
-            github_footer(out, report)
+            github_footer(out, report)?;
+            applied_footer(out, report)
         }
         View::Issue { body } => {
             heading(out, color, &cell(&data["title"]))?;
@@ -560,6 +614,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     writeln!(out, "GitHub: not found (see warnings)")?;
                 } else {
                     for line in github_lines(github, repo_name(data)) {
+                        writeln!(out, "{line}")?;
+                    }
+                    if let Some(line) = drift_line(data) {
                         writeln!(out, "{line}")?;
                     }
                 }
@@ -615,6 +672,11 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     fit(&languages(&row["repo"]["languages"]), 28),
                     fit(&tags(&row["repo"]["tags"]), 40),
                 )?;
+                if let Some(note) =
+                    wave_core::farm::farm_note(&row[wave_core::farm::AUTHORSHIP_FIELD])
+                {
+                    writeln!(out, "  ^ {}", clean(&note))?;
+                }
             }
             match &report.page {
                 Some(page) if rows.is_empty() && !page.total_exact => writeln!(
@@ -647,6 +709,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
+        View::ReposHealth { now } => repos_health(out, color, report, rows, now),
         View::WatchList => {
             let width = rows
                 .iter()
@@ -665,7 +728,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     "{:<width$} {:<30} {}",
                     report.watch_label(row),
                     cell(&row["added_at"]),
-                    cell(&row["note"])
+                    watch_note(row)
                 )?;
             }
             if rows.is_empty() {
@@ -713,6 +776,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
+        View::Applied => applied(out, report, color),
     }
 }
 
@@ -862,7 +926,12 @@ fn next_run(next: &str, plan: &Value) -> String {
         format!("{}; {what}", parts.join(" + "))
     };
     let budget = match (plan["suggested_max_requests"].as_u64(), next, bound) {
-        (None, ..) => String::new(),
+        (None, ..) => match plan["auto_max_requests"].as_u64() {
+            Some(raised) => format!(
+                "; more than the request budget, so the run raises it to {raised} (--max-requests caps it)"
+            ),
+            None => String::new(),
+        },
         (Some(enough), "full", Some("at_most")) => {
             format!("; may exceed the request budget, --max-requests {enough} is enough")
         }
@@ -1109,7 +1178,11 @@ fn github_label(issue: &Value) -> String {
         .as_ref()
         .and_then(|status| status.verdict(repo_name(issue)))
     {
-        Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        Some(verdict) => format!(
+            " [GitHub: {}{}]",
+            clean(&verdict.replace(" on GitHub", "")),
+            status.as_ref().map_or_else(String::new, applicants_note)
+        ),
         None if issue["github_missing"] == true => " [GitHub: not found]".into(),
         None if github.is_null() => " [GitHub unavailable]".into(),
         // A record without a verdict, as stored before 0.3.2.
@@ -1120,6 +1193,45 @@ fn github_label(issue: &Value) -> String {
             github["linked_prs"].as_array().map_or(0, Vec::len),
         ),
     }
+}
+
+/// ` · 2 applicants` when GitHub shows Drips application comments.
+fn applicants_note(status: &GhIssueStatus) -> String {
+    match status.applications.as_ref().map_or(0, |found| found.count) {
+        0 => String::new(),
+        1 => " · 1 applicant".into(),
+        count => format!(" · {count} applicants"),
+    }
+}
+
+/// `issue show --github`: who applied through Drips, as GitHub comments
+/// show it. `None` when the comments were not read.
+fn applicants_line(status: &GhIssueStatus) -> Option<String> {
+    let found = status.applications.as_ref()?;
+    let window = if found.truncated {
+        format!(" (only the last {COMMENTS} comments were read)")
+    } else {
+        String::new()
+    };
+    Some(match &found.latest_at {
+        Some(latest) if !found.applicants.is_empty() => format!(
+            "GitHub applicants: {} (latest {}){window}",
+            clean(&found.applicants.join(", ")),
+            latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        _ if !found.applicants.is_empty() => format!(
+            "GitHub applicants: {}{window}",
+            clean(&found.applicants.join(", "))
+        ),
+        _ => format!("GitHub applicants: none{window}"),
+    })
+}
+
+/// The reasons in a row's `github_drift`, in words.
+fn drift_line(issue: &Value) -> Option<String> {
+    let reasons: Vec<Drift> = serde_json::from_value(issue.get("github_drift")?.clone()).ok()?;
+    let words: Vec<_> = reasons.iter().map(|reason| reason.describe()).collect();
+    (!words.is_empty()).then(|| format!("GitHub disagrees with Wave: {}", words.join("; ")))
 }
 
 /// A `github` value as the status it stores, if it is one.
@@ -1161,6 +1273,7 @@ fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
             clean(&status.assignees.join(", "))
         }
     ));
+    lines.extend(applicants_line(&status));
     match &status.prs {
         Some(prs) if !prs.is_empty() => {
             for pr in prs {
@@ -1227,6 +1340,10 @@ fn github_summary(github: &Value) -> String {
         (false, false) => format!("PR {}", prs.join(", PR ")),
         (false, true) => format!("PR {} ({})", prs.join(", PR "), timeline_note()),
     });
+    let applicants = applicants_note(&status);
+    if let Some(count) = applicants.strip_prefix(" · ") {
+        parts.push(count.to_owned());
+    }
     parts.extend(status.verdict(None));
     clean(&parts.join("; "))
 }
@@ -1301,6 +1418,23 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
             check.unchecked
         ));
     }
+    if check.drift > 0 {
+        let reasons: Vec<_> = [
+            (check.drift_by.assignee, "assigned"),
+            (check.drift_by.pr, "open PR"),
+            (check.drift_by.closed, "closed"),
+            (check.drift_by.applications, "with applicants"),
+        ]
+        .into_iter()
+        .filter(|(issues, _)| *issues > 0)
+        .map(|(issues, reason)| format!("{issues} {reason}"))
+        .collect();
+        parts.push(format!(
+            "{} out of date on Wave ({})",
+            check.drift,
+            reasons.join(", ")
+        ));
+    }
     writeln!(out, "GitHub: {}", parts.join(" · "))
 }
 
@@ -1350,6 +1484,338 @@ fn github_cost(plan: &Value) -> Option<String> {
         _ => String::new(),
     };
     Some(format!("{amount} ({}){budget}", notes.join("; ")))
+}
+
+/// `dwave applied`: the applications, then the counts per organization.
+fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
+    let rows = report
+        .data
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let summary = report.meta.applications.as_ref().unwrap_or(&Value::Null);
+    let login = cell(&summary["login"]);
+    if rows.is_empty() {
+        writeln!(out, "No applications found for {login}")?;
+    } else {
+        let references: Vec<_> = rows
+            .iter()
+            .map(|row| format!("{}#{}", cell(&row["repo"]), cell(&row["number"])))
+            .collect();
+        let width = references
+            .iter()
+            .map(|reference| reference.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(24);
+        heading(
+            out,
+            color,
+            &format!(
+                "{:<8} {:<width$} {:<6} {:<16} {:<11} {:>6}  TITLE",
+                "STATUS", "REPO#ISSUE", "STATE", "APPLIED (UTC)", "WAVE ID", "POINTS"
+            ),
+        )?;
+        for (row, reference) in rows.iter().zip(references) {
+            let applied = row["applied_at"]
+                .as_str()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map_or_else(
+                    || "-".to_owned(),
+                    |at| at.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
+                );
+            // An issue Wave does not have is marked; one not looked up is
+            // blank, and a warning says why.
+            let wave_id = if row["wave_lookup"] == "not_in_wave" {
+                "not in Wave".to_owned()
+            } else {
+                fit(&cell(&row["wave_id"]), 8)
+            };
+            writeln!(
+                out,
+                "{:<8} {reference:<width$} {:<6} {applied:<16} {wave_id:<11} {:>6}  {}",
+                cell(&row["status"]),
+                cell(&row["state"]),
+                cell(&row["points"]),
+                fit(&cell(&row["title"]), 80),
+            )?;
+        }
+    }
+    let window = &summary["window"];
+    let span = match (window["since"].as_str(), window["until"].as_str()) {
+        (Some(since), Some(until)) => format!(" from {since} until {until}"),
+        (Some(since), None) => format!(" since {since}"),
+        _ => String::new(),
+    };
+    writeln!(
+        out,
+        "{} by {login}{span} · {} pending (Drips limit {}) · {} assigned · {} closed",
+        count(summary["applications"].as_u64().unwrap_or(0), "application"),
+        cell(&summary["pending"]),
+        cell(&summary["pending_limit"]),
+        cell(&summary["assigned"]),
+        cell(&summary["closed"]),
+    )?;
+    let orgs = summary["orgs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !orgs.is_empty() {
+        let width = name_width(orgs.iter().map(|org| &org["org"]), 24);
+        heading(
+            out,
+            color,
+            &format!(
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
+                "ORGANIZATION", "APPLIED", "PENDING", "ASSIGNED", "CLOSED"
+            ),
+        )?;
+        for org in orgs {
+            writeln!(
+                out,
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
+                cell(&org["org"]),
+                cell(&org["applications"]),
+                cell(&org["pending"]),
+                format!(
+                    "{}/{}",
+                    cell(&org["assigned"]),
+                    cell(&summary["org_assigned_limit"])
+                ),
+                cell(&org["closed"]),
+            )?;
+        }
+        if window.is_null() {
+            writeln!(out, "Counts cover every application; use --wave N or --since to check the per-organization limit of one wave")?;
+        }
+    }
+    Ok(())
+}
+
+/// What `--exclude-applied` left out of an issue listing or rollup.
+fn applied_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    let Some(check) = &report.meta.applied_check else {
+        return Ok(());
+    };
+    let left_out =
+        check["excluded"].as_u64().unwrap_or(0) + check["confirmed"].as_u64().unwrap_or(0);
+    let mut line = format!(
+        "Applied: {left_out} issue(s) you applied to left out ({} known application(s) of {})",
+        cell(&check["applications"]),
+        cell(&check["login"])
+    );
+    if let Some(unconfirmed) = check["unconfirmed"].as_u64().filter(|count| *count > 0) {
+        line.push_str(&format!(
+            " · {unconfirmed} listed issue(s) not checked for an application of the last few minutes"
+        ));
+    }
+    writeln!(out, "{line}")
+}
+
+/// The GitHub requests `--exclude-applied` adds to the run.
+fn applied_cost(plan: &Value) -> Option<String> {
+    let cost = plan["next_run"]
+        .get("applied")
+        .or_else(|| plan.get("applied"))?;
+    let amount = match (cost["requests"].as_u64(), cost["bound"].as_str()) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let mut notes = Vec::new();
+    if cost["identity"]
+        .as_u64()
+        .is_some_and(|requests| requests > 0)
+    {
+        notes.push("1 to read the token's login".to_owned());
+    }
+    match cost["search"].as_u64() {
+        Some(0) if cost["cached"].as_bool() == Some(true) => {
+            notes.push("search for applications cached".into())
+        }
+        Some(0) => notes.push("offline: cached applications only".into()),
+        Some(pages) => notes.push(format!("{} of GitHub search", count(pages, "page"))),
+        None => notes.push("1 or more pages of GitHub search".into()),
+    }
+    match cost["comments"].as_u64() {
+        Some(0) => {}
+        Some(requests) => notes.push(format!(
+            "up to {} to read the listed issues' comments",
+            count(requests, "request")
+        )),
+        None => notes.push("comment reads for every listed issue".into()),
+    }
+    // Without a token a cached login still serves; only a missing one fails.
+    if cost["authenticated"].as_bool() != Some(true) && cost["login_known"].as_bool() != Some(true)
+    {
+        notes.push("no GitHub token: needs one to know your login".into());
+    }
+    Some(format!("{amount} ({})", notes.join("; ")))
+}
+
+/// A watch entry's note, marked when `watch list --applied` checked it.
+fn watch_note(row: &Value) -> String {
+    let note = cell(&row["note"]);
+    let Some(applied) = row.get("applied") else {
+        return note;
+    };
+    let mark = match applied.as_bool() {
+        Some(true) => match row["applied_at"].as_str() {
+            Some(at) => format!("[applied {}]", at.get(..10).unwrap_or(at)),
+            None => "[applied]".into(),
+        },
+        Some(false) => "[not applied]".into(),
+        None => "[applied: unknown]".into(),
+    };
+    if row["note"].is_null() {
+        mark
+    } else {
+        format!("{mark} {note}")
+    }
+}
+
+/// The repository table with merge health, and a footer on what it cost.
+fn repos_health(
+    out: &mut impl Write,
+    color: bool,
+    report: &Report,
+    rows: &[Value],
+    now: DateTime<Utc>,
+) -> io::Result<()> {
+    let width = name_width(
+        rows.iter().map(|row| &row["repo"]["gitHubRepoFullName"]),
+        32,
+    );
+    heading(
+        out,
+        color,
+        &format!(
+            "{:<width$} {:>8} {:>9} {:>10} {:>7} {:>7} {:>7} {:>6} {:>8} {:>10}  HEALTHY",
+            "REPO",
+            "ALL OPEN",
+            "AVAILABLE",
+            "MERGED 30D",
+            "MEDIAN",
+            "P75",
+            "AUTHORS",
+            "CLOSED",
+            "OPEN PRS",
+            "LAST MERGE",
+        ),
+    )?;
+    for row in rows {
+        let health = &row[HEALTH_FIELD];
+        let known = !health.is_null();
+        let merged = match health["merged_prs"].as_u64() {
+            Some(count) if health["merged_prs_capped"] == true => format!("{count}+"),
+            Some(count) => count.to_string(),
+            None => "-".into(),
+        };
+        let closed = health["closed_unmerged_share"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |share| format!("{:.0}%", share * 100.0));
+        let last = health["last_merged_at"]
+            .as_str()
+            .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+            .map_or_else(
+                || if known { "never".into() } else { "-".into() },
+                |time| format!("{}d ago", (now - time).num_days().max(0)),
+            );
+        let verdict = if !known {
+            "-"
+        } else if health["archived"] == true {
+            "archived"
+        } else if health["healthy"] == true {
+            "yes"
+        } else {
+            "no"
+        };
+        writeln!(
+            out,
+            "{:<width$} {:>8} {:>9} {:>10} {:>7} {:>7} {:>7} {:>6} {:>8} {:>10}  {verdict}",
+            cell(&row["repo"]["gitHubRepoFullName"]),
+            cell(&row["issueCount"]),
+            cell(&row[AVAILABLE_FIELD]["issues"]),
+            merged,
+            hours(&health["median_merge_hours"]),
+            hours(&health["p75_merge_hours"]),
+            cell(&health["outside_authors"]),
+            closed,
+            cell(&health["open_prs"]),
+            last,
+        )?;
+        if let Some(note) = wave_core::farm::farm_note(&row[wave_core::farm::AUTHORSHIP_FIELD]) {
+            writeln!(out, "  ^ {}", clean(&note))?;
+        }
+    }
+    match &report.page {
+        Some(page) if rows.is_empty() && !page.total_exact => writeln!(
+            out,
+            "No repositories on page {} of the {} listed so far",
+            page.page, page.total
+        )?,
+        Some(page) if rows.is_empty() && page.total > 0 => writeln!(
+            out,
+            "No repositories on page {} of {}",
+            page.page, page.pages
+        )?,
+        _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
+        Some(page) => {
+            let qualifier = if page.total_exact {
+                ""
+            } else {
+                " listed so far"
+            };
+            writeln!(
+                out,
+                "{} · {} of {} repositories{qualifier}{} · use one with: dwave issues --repo OWNER/REPO",
+                page.label(),
+                rows.len(),
+                page.total,
+                page.next_hint()
+            )?;
+        }
+        None => {}
+    }
+    if let Some(check) = &report.meta.health_check {
+        if let Some(candidates) = &check.candidates {
+            writeln!(
+                out,
+                "Merge speed: ranked {} of {} matching repositories, taken in {} order (--candidates {})",
+                candidates.ranked,
+                candidates.matching,
+                candidates.order.replace('_', " "),
+                candidates.limit
+            )?;
+        }
+        let requests = if check.requests == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        writeln!(
+            out,
+            "Health (GitHub, last 30 days): {} of {} repositories known ({} cached, {} fetched, {} stale) · {} GitHub {requests}, {} repositories per request",
+            check.repos - check.unavailable,
+            check.repos,
+            check.cached,
+            check.fetched,
+            check.stale,
+            check.requests,
+            check.batch_size,
+        )?;
+    }
+    Ok(())
+}
+
+/// Hours to merge, in days past two days.
+fn hours(value: &Value) -> String {
+    match value.as_f64() {
+        Some(hours) if hours >= 48.0 => format!("{:.1}d", hours / 24.0),
+        Some(hours) => format!("{hours:.1}h"),
+        None => "-".into(),
+    }
 }
 
 pub fn clean(value: &str) -> String {
@@ -1835,6 +2301,7 @@ mod tests {
             missing: 1,
             unverified: 1,
             unchecked: 1,
+            ..GitHubCheck::default()
         });
         let output = rendered(&report);
         let lines: Vec<_> = output.lines().collect();
@@ -2130,6 +2597,19 @@ mod tests {
     }
 
     #[test]
+    fn plan_says_when_a_first_full_sync_raises_its_own_budget() {
+        let plan = json!({
+            "mode": "scoped_sync", "estimated_requests": 160, "max_requests": 50,
+            "next_run": { "requests": 160, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 160 },
+            "auto_max_requests": 170,
+        });
+        assert_eq!(
+            next_run("full", &plan),
+            "~160 requests (160 pages; full sync); more than the request budget, so the run raises it to 170 (--max-requests caps it)"
+        );
+    }
+
+    #[test]
     fn plan_labels_bounds_and_unknown_sizes_honestly() {
         let bounded = json!({
             "mode": "scoped_sync", "estimated_requests": 81, "estimated_issues": 8063,
@@ -2317,5 +2797,91 @@ mod tests {
         assert_eq!(usd(&json!("-1000.00")), "-$1,000");
         assert_eq!(usd(&Value::Null), "-");
         assert_eq!(usd(&json!("n/a")), "n/a");
+    }
+
+    #[test]
+    fn applicants_and_wave_drift_show_on_rows_issue_details_and_footers() {
+        use wave_core::applications::GhApplications;
+
+        let applied = |count: u64, truncated: bool| {
+            let status = GhIssueStatus {
+                applications: Some(Box::new(GhApplications {
+                    count,
+                    applicants: ["alice", "bob"][..count as usize]
+                        .iter()
+                        .map(|login| (*login).to_owned())
+                        .collect(),
+                    latest_at: (count > 0).then(|| "2026-12-16T07:00:00Z".parse().unwrap()),
+                    truncated,
+                })),
+                ..GhIssueStatus::new("org/project", "open", [], [])
+            };
+            serde_json::to_value(status).unwrap()
+        };
+        let row = |github: Value| {
+            json!({
+                "id": "a", "title": "Row", "points": 10, "pendingApplicationsCount": 0,
+                "repo": { "gitHubRepoFullName": "org/project" }, "gitHubIssueNumber": 7,
+                "github": github, "github_as_of": "2026-12-16T08:00:00Z",
+                "github_drift": ["applications"],
+            })
+        };
+        assert_eq!(
+            github_label(&row(applied(2, false))),
+            " [GitHub: available · 2 applicants]"
+        );
+        assert_eq!(
+            github_label(&row(applied(1, false))),
+            " [GitHub: available · 1 applicant]"
+        );
+        assert_eq!(
+            github_label(&row(applied(0, false))),
+            " [GitHub: available]"
+        );
+        assert_eq!(
+            github_summary(&applied(2, false)),
+            "open; no assignee; no PR; 2 applicants; available on GitHub"
+        );
+
+        let show = |github: Value| {
+            let mut data = row(github);
+            data["title"] = json!("Fix it");
+            rendered(&Report::new(View::Issue { body: false }, data, None))
+        };
+        assert_eq!(
+            github_part(&show(applied(2, true))),
+            [
+                "GitHub: available on GitHub",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub applicants: alice, bob (latest 2026-12-16T07:00:00Z) (only the last 20 comments were read)",
+                "GitHub PRs: none",
+                "GitHub disagrees with Wave: applicants on GitHub, none pending on Wave",
+                "GitHub as of: 2026-12-16T08:00:00Z",
+            ]
+        );
+        assert!(github_part(&show(applied(0, false))).contains(&"GitHub applicants: none"));
+        // A status that did not read the comments says nothing about them.
+        assert!(!show(github("open", &[], vec![])).contains("GitHub applicants"));
+
+        let mut report = Report::new(
+            View::Issues { weighted: false },
+            json!([row(applied(2, false))]),
+            None,
+        );
+        report.page = Some(Page::new(1, 20, 1));
+        let mut check = GitHubCheck {
+            issues: 3,
+            verified: 3,
+            ..GitHubCheck::default()
+        };
+        check.count_drift(&[Drift::Applications]);
+        check.count_drift(&[Drift::Assignee, Drift::Pr]);
+        check.count_drift(&[]);
+        assert_eq!(check.drift, 2);
+        report.meta.github_check = Some(check);
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 3 of 3 listed issue(s) checked · none taken · 2 out of date on Wave (1 assigned, 1 open PR, 1 with applicants)\n"
+        ));
     }
 }

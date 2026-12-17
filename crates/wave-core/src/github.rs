@@ -11,6 +11,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::applications::{self, Comment, GhApplications};
 use crate::engine::Freshness;
 use crate::filter::{github_issue_number, repo_name};
 use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpStatus};
@@ -19,12 +20,13 @@ use crate::store::Store;
 const HOST: &str = "api.github.com";
 
 /// Issues checked by one GraphQL request. Each issue asks for at most
-/// [`ASSIGNEES`] + [`CLOSING_PRS`] + [`TIMELINE_EVENTS`] nodes, so a full
-/// batch stays under 15,000 of GitHub's 500,000 nodes per query and costs
-/// about 4 of the 5,000 hourly rate-limit points. A full batch answers in
-/// well under GitHub's 10 s query timeout and its response is a few hundred
-/// kilobytes (at most a few megabytes), below the gateway's 16 MB cap. It is
-/// also the size of one Wave listing page.
+/// [`ASSIGNEES`] + [`CLOSING_PRS`] + [`TIMELINE_EVENTS`] + [`COMMENTS`]
+/// nodes, so a full batch stays under 17,000 of GitHub's 500,000 nodes per
+/// query and costs about 5 of the 5,000 hourly rate-limit points. A full
+/// batch answers in well under GitHub's 10 s query timeout and its response
+/// is a few hundred kilobytes (at most a few megabytes, since comment texts
+/// are included), below the gateway's 16 MB cap. It is also the size of one
+/// Wave listing page.
 pub const BATCH_SIZE: usize = 100;
 const ASSIGNEES: u32 = 20;
 /// Open pull requests come first (`orderByState`), so one that would close
@@ -35,6 +37,11 @@ const CLOSING_PRS: u32 = 25;
 /// [`GhIssueStatus::truncated`], and is only trusted when what was read
 /// already shows it as taken.
 pub const TIMELINE_EVENTS: u32 = 100;
+/// The most recent issue comments read for Drips application comments (see
+/// [`crate::applications`]). Their text is needed to recognize one, so the
+/// window stays small: an issue with more comments is marked
+/// [`GhApplications::truncated`].
+pub const COMMENTS: u32 = 20;
 
 const BUDGET_WARNING: &str =
     "request budget reached before GitHub checked every issue; rerun to continue (checked issues stay cached), or raise --max-requests";
@@ -164,6 +171,11 @@ pub struct GhIssueStatus {
     /// `linked_prs` and `prs` may lack pull requests.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// The Drips application comments on the issue: who applied and when.
+    /// They never make an issue taken. `None` when they were not read, as
+    /// in records written before they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applications: Option<Box<GhApplications>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -242,20 +254,24 @@ impl GhIssueStatus {
             available,
             taken_by,
             truncated,
+            applications: None,
         }
     }
 
     /// Applies the current availability rule to a stored record.
     fn rederived(self, repo: &str) -> Self {
         match self.prs {
-            Some(prs) => Self::derive(
-                repo,
-                &self.state,
-                self.assignees,
-                prs,
-                Some(self.linked_prs),
-                self.truncated,
-            ),
+            Some(prs) => Self {
+                applications: self.applications,
+                ..Self::derive(
+                    repo,
+                    &self.state,
+                    self.assignees,
+                    prs,
+                    Some(self.linked_prs),
+                    self.truncated,
+                )
+            },
             None => self,
         }
     }
@@ -348,9 +364,19 @@ impl GhIssueStatus {
     /// unknown is no change (the pull request behind it may only have left
     /// the window), while an unknown one that became "taken" is: something
     /// new takes the issue.
+    ///
+    /// A Drips application comment newer than any the earlier record saw
+    /// is a change too. Only records that both read the comments compare
+    /// them, and an older application leaving the window of read comments
+    /// is none.
     pub fn differs_from(&self, other: &Self) -> bool {
         if self.state != other.state || self.assignees != other.assignees {
             return true;
+        }
+        if let (Some(before), Some(after)) = (&self.applications, &other.applications) {
+            if after.latest_at > before.latest_at {
+                return true;
+            }
         }
         // What differs about one pull request that both records hold.
         let pr_differs = |left: &GhPr, right: &GhPr| {
@@ -420,6 +446,9 @@ struct PrLinks {
     /// [`GhIssueStatus::linked_prs`]: 0.3.1 added a pull request for a
     /// mention or a link and dropped it for an unlink, whatever came before.
     listed: BTreeSet<String>,
+    /// Drips application comments among the REST timeline's events: when
+    /// each was posted and by whom.
+    applied: Vec<(Option<DateTime<Utc>>, String)>,
 }
 
 impl PrLinks {
@@ -1315,11 +1344,16 @@ impl GitHubClient {
             result.status = Some(status);
             return Ok((result, facts));
         }
-        let Some(links) = links else {
+        let Some(mut links) = links else {
             return Ok((result, facts));
         };
+        // Every page of the timeline was read, so no application is missing.
+        let applied = applications::summarize(std::mem::take(&mut links.applied), false);
         let (prs, listed) = links.finish();
-        let status = GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), false);
+        let status = GhIssueStatus {
+            applications: Some(Box::new(applied)),
+            ..GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), false)
+        };
         // REST does not say whether a cross-reference closes the issue, so
         // an open pull request elsewhere leaves the answer open.
         if let Some(doubt) = status.doubt(repo, number) {
@@ -1365,6 +1399,12 @@ impl GitHubClient {
             read |= !result.partial;
             for event in events {
                 apply_pr_event(event, &mut links);
+                let applicant = rest_comment(event).and_then(|comment| {
+                    applications::applicant(&comment).map(|login| (comment.created_at, login))
+                });
+                if let Some((at, login)) = applicant {
+                    links.applied.push((at, login.to_owned()));
+                }
             }
             next = page.next;
         }
@@ -1374,7 +1414,7 @@ impl GitHubClient {
 
 /// Why a failed request stops the whole check, as a warning. The token is
 /// never part of it.
-fn halt_reason(error: &anyhow::Error) -> String {
+pub(crate) fn halt_reason(error: &anyhow::Error) -> String {
     match error.downcast_ref::<HttpStatus>() {
         Some(HttpStatus { status: 401, .. }) => {
             "GitHub rejected the token (HTTP 401); check GITHUB_TOKEN/GH_TOKEN or run `gh auth login`. The check stopped: it does not fall back to requests without a token".into()
@@ -1415,7 +1455,8 @@ fn issue_fields() -> String {
          timelineItems(last:{TIMELINE_EVENTS},itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
          ...on CrossReferencedEvent{{willCloseTarget source{{__typename ...on PullRequest{{{PR}}}}}}} \
          ...on ConnectedEvent{{subject{{__typename ...on PullRequest{{{PR}}}}}}} \
-         ...on DisconnectedEvent{{subject{{__typename ...on PullRequest{{url}}}}}}}}}}}}"
+         ...on DisconnectedEvent{{subject{{__typename ...on PullRequest{{url}}}}}}}}}} \
+         comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
     )
 }
 
@@ -1464,7 +1505,7 @@ fn batch_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
 }
 
 /// GitHub's message for one GraphQL error, shortened.
-fn error_message(error: &Value) -> String {
+pub(crate) fn error_message(error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("unknown error");
     let kind = error["type"].as_str().unwrap_or_default();
     let message: String = message
@@ -1544,14 +1585,46 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
         links.closes(pull_request(node, true)?);
     }
     let (prs, listed) = links.finish();
-    Some(GhIssueStatus::derive(
-        repo,
-        state,
-        assignees,
-        prs,
-        Some(listed),
-        truncated,
-    ))
+    Some(GhIssueStatus {
+        applications: parse_applications(&node["comments"]).map(Box::new),
+        ..GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), truncated)
+    })
+}
+
+/// The Drips applications among the last [`COMMENTS`] comments of a batch
+/// response's `issue` node. `None` when GitHub left them out: they never
+/// decide availability, so the rest of the status still stands.
+fn parse_applications(comments: &Value) -> Option<GhApplications> {
+    let truncated = comments["pageInfo"]["hasPreviousPage"].as_bool()?;
+    let nodes = comments["nodes"].as_array()?;
+    let comments = nodes.iter().map(|comment| Comment {
+        author: comment["author"]["login"].as_str(),
+        bot: comment["author"]["__typename"] == "Bot",
+        created_at: comment["createdAt"]
+            .as_str()
+            .and_then(|time| time.parse().ok()),
+        body: comment["body"].as_str().unwrap_or_default(),
+    });
+    Some(applications::scan(comments, truncated))
+}
+
+/// A `commented` event of the REST timeline as a comment.
+fn rest_comment(event: &Value) -> Option<Comment<'_>> {
+    (event["event"] == "commented").then(|| {
+        let user = if event["user"].is_object() {
+            &event["user"]
+        } else {
+            &event["actor"]
+        };
+        Comment {
+            author: user["login"].as_str(),
+            bot: user["type"] == "Bot",
+            created_at: event["created_at"]
+                .as_str()
+                .and_then(|time| time.parse().ok()),
+            body: event["body"].as_str().unwrap_or_default(),
+        }
+    })
 }
 
 fn valid_page(body: &Value, timeline: bool) -> bool {
@@ -1672,7 +1745,7 @@ fn apply_pr_event(event: &Value, links: &mut PrLinks) {
     }
 }
 
-fn github_token() -> Option<String> {
+pub(crate) fn github_token() -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Some(token) = env::var(key).ok().and_then(nonempty) {
             return Some(token);
@@ -3735,7 +3808,12 @@ mod tests {
         ]);
         let rest = rest_result(open, only_linked)?;
         assert!(rest.verified());
-        assert_eq!(rest.status, Some(GhIssueStatus::new("o/r", "open", [], [])));
+        // REST reads every comment, and found no application among them.
+        let free = GhIssueStatus {
+            applications: Some(Box::new(GhApplications::default())),
+            ..GhIssueStatus::new("o/r", "open", [], [])
+        };
+        assert_eq!(rest.status, Some(free));
         Ok(())
     }
 
@@ -4569,5 +4647,164 @@ mod tests {
             .enrich(&store, "o/r", 17, Freshness::Default, later)?;
         assert!(!stale.missing && !stale.verified());
         Ok(())
+    }
+
+    #[test]
+    fn the_batch_query_reads_recent_comments_and_counts_drips_applications() -> Result<()> {
+        let (body, _) = batch_query(&[("o/r", 1)]);
+        let query = body["query"].as_str().unwrap();
+        assert!(
+            query.contains(
+                "comments(last:20){pageInfo{hasPreviousPage} nodes{createdAt body author{__typename login}}}"
+            ),
+            "{query}"
+        );
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+
+        let store = Store::memory()?;
+        let comment = |login: &str, kind: &str, at: &str, text: &str| json!({"createdAt": at, "body": text, "author": {"__typename": kind, "login": login}});
+        let phrase = "has applied to work on this issue";
+        let mut applied = untouched();
+        applied["comments"] = json!({"pageInfo": {"hasPreviousPage": true}, "nodes": [
+            comment("alice", "User", "2026-12-15T10:00:00Z", phrase),
+            comment("drips", "Bot", "2026-12-15T11:00:00Z", phrase),
+            comment("bob", "User", "2026-12-16T09:30:00Z", "Bob HAS APPLIED to work on this issue."),
+            comment("carol", "User", "2026-12-16T10:00:00Z", "> bob has applied to work on this issue\n\nany update?"),
+            {"createdAt": "2026-12-16T10:30:00Z", "body": phrase, "author": null},
+        ]});
+        let mut quiet = untouched();
+        quiet["comments"] = json!({"pageInfo": {"hasPreviousPage": false}, "nodes": []});
+        let github = scripted(
+            5,
+            Some("fixture-token"),
+            [graphql(json!({"data": {"r0": {
+                "i1": applied, "i2": quiet, "i3": untouched(),
+            }}}))],
+        )?;
+        let batch = github.statuses(
+            &store,
+            &[("o/r", 1), ("o/r", 2), ("o/r", 3)],
+            Freshness::Default,
+            time(),
+        )?;
+        let status = |index: usize| batch.results[index].status.clone().unwrap();
+        // Applicants never take the issue.
+        assert_eq!(status(0).available, Some(true));
+        assert_eq!(
+            status(0).applications,
+            Some(Box::new(GhApplications {
+                count: 2,
+                applicants: vec!["alice".into(), "bob".into()],
+                latest_at: Some("2026-12-16T09:30:00Z".parse()?),
+                truncated: true,
+            }))
+        );
+        assert_eq!(
+            status(1).applications,
+            Some(Box::new(GhApplications::default()))
+        );
+        // A node without comments still answers for availability.
+        assert_eq!(status(2).applications, None);
+        assert_eq!(status(2).available, Some(true));
+
+        // The cache keeps them for the next run.
+        let cached = github.statuses(&store, &[("o/r", 1)], Freshness::Offline, time())?;
+        assert_eq!(cached.results[0].status, Some(status(0)));
+        assert_eq!(github.requests(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_rest_timeline_supplies_applications_without_extra_requests() -> Result<()> {
+        let store = Store::memory()?;
+        let github = scripted(
+            5,
+            None,
+            [
+                exchange(ISSUE, 200, None, None, None, json!({"state": "open"})),
+                exchange(
+                    TIMELINE,
+                    200,
+                    None,
+                    None,
+                    None,
+                    json!([
+                        {"event": "commented", "created_at": "2026-12-16T08:00:00Z",
+                         "user": {"login": "alice", "type": "User"},
+                         "body": "@alice has applied to work on this issue"},
+                        {"event": "commented", "created_at": "2026-12-16T09:00:00Z",
+                         "user": {"login": "wave-bot[bot]", "type": "Bot"},
+                         "body": "has applied to work on this issue"},
+                        {"event": "labeled", "created_at": "2026-12-16T09:30:00Z",
+                         "actor": {"login": "maintainer"}},
+                    ]),
+                ),
+            ],
+        )?;
+        let result = github
+            .client
+            .enrich(&store, "o/r", 17, Freshness::Default, time())?;
+        assert_eq!(github.requests(), 2);
+        let status = result.status.unwrap();
+        assert_eq!(status.available, Some(true));
+        let applications = status.applications.unwrap();
+        assert_eq!(applications.applicants, ["alice"]);
+        assert_eq!(
+            applications.latest_at,
+            Some("2026-12-16T08:00:00Z".parse()?)
+        );
+        assert!(!applications.truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn statuses_cached_before_applications_were_read_still_load() -> Result<()> {
+        let store = Store::memory()?;
+        // A record as 0.5.0 cached it: no `applications` field.
+        write_cache(
+            &store,
+            "status:o/r#17",
+            &CachedPage {
+                body: json!({"status": {
+                    "state": "open", "assignees": [], "linked_prs": [], "prs": [],
+                    "available": true, "taken_by": null,
+                }}),
+                etag: None,
+                fetched_at: time(),
+                next: None,
+            },
+        )?;
+        let github = scripted(0, Some("fixture-token"), [])?;
+        let result = github
+            .client
+            .enrich(&store, "o/r", 17, Freshness::Offline, time())?;
+        assert!(result.verified());
+        let status = result.status.unwrap();
+        assert_eq!(status.applications, None);
+        // And it serializes as before.
+        assert!(serde_json::to_value(&status)?.get("applications").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_application_is_a_change_but_a_shifting_window_is_not() {
+        let seen = |latest: Option<&str>| GhIssueStatus {
+            applications: Some(Box::new(GhApplications {
+                count: u64::from(latest.is_some()),
+                applicants: latest.iter().map(|_| "alice".to_owned()).collect(),
+                latest_at: latest.map(|at| at.parse().unwrap()),
+                truncated: false,
+            })),
+            ..GhIssueStatus::new("o/r", "open", [], [])
+        };
+        let unread = GhIssueStatus::new("o/r", "open", [], []);
+        let first = seen(Some("2026-12-15T10:00:00Z"));
+        let newer = seen(Some("2026-12-16T10:00:00Z"));
+        assert!(seen(None).differs_from(&first));
+        assert!(first.differs_from(&newer));
+        assert!(!newer.differs_from(&first));
+        assert!(!first.differs_from(&first.clone()));
+        // Records that did not read comments compare as before.
+        assert!(!unread.differs_from(&first) && !first.differs_from(&unread));
     }
 }

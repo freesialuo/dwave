@@ -1,0 +1,203 @@
+//! Drips Wave applications as GitHub shows them.
+//!
+//! The public Wave API reports no applications (`pendingApplicationsCount`
+//! is always 0). When someone applies through Drips, Drips posts a comment
+//! on the GitHub issue from the applicant's own account saying that they
+//! "have applied to work on this issue". Those comments are the only signal
+//! of competing applicants, and these helpers read them.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// The words of a Drips application comment, compared in lower case.
+pub const APPLICATION_PHRASE: &str = "has applied to work on this issue";
+
+/// The application comments found on one GitHub issue.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GhApplications {
+    /// Distinct applicants.
+    pub count: u64,
+    /// Their GitHub logins, earliest application first.
+    pub applicants: Vec<String>,
+    /// When the most recent application comment was posted.
+    pub latest_at: Option<DateTime<Utc>>,
+    /// Only the most recent comments were read, so older applications may
+    /// be missing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One issue comment, as either GitHub API reports it.
+#[derive(Clone, Copy, Debug)]
+pub struct Comment<'a> {
+    /// The author's login; `None` for a deleted account.
+    pub author: Option<&'a str>,
+    /// The author is a bot (GraphQL `__typename: Bot`, REST `type: Bot`).
+    pub bot: bool,
+    pub created_at: Option<DateTime<Utc>>,
+    pub body: &'a str,
+}
+
+/// Whether a comment body announces a Drips application. The phrase is
+/// matched case-insensitively, ignoring Markdown emphasis and line breaks,
+/// but not inside quoted lines (`> …`), which repeat someone else's words.
+pub fn is_application_comment(body: &str) -> bool {
+    let text: String = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .flat_map(|line| line.chars().chain([' ']))
+        .filter(|character| !matches!(character, '*' | '_' | '`' | '~'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .contains(APPLICATION_PHRASE)
+}
+
+/// The login of the user a comment shows applying, if it is a Drips
+/// application comment: Drips posts it from the applicant's account. Bots
+/// and deleted accounts never count as applicants.
+pub fn applicant<'a>(comment: &Comment<'a>) -> Option<&'a str> {
+    let login = comment.author.filter(|login| !login.trim().is_empty())?;
+    if comment.bot || login.ends_with("[bot]") {
+        return None;
+    }
+    is_application_comment(comment.body).then_some(login)
+}
+
+/// Collects the applications among an issue's comments, in any order.
+/// `truncated` says that only the most recent comments were given.
+pub fn scan<'a>(
+    comments: impl IntoIterator<Item = Comment<'a>>,
+    truncated: bool,
+) -> GhApplications {
+    summarize(
+        comments.into_iter().filter_map(|comment| {
+            applicant(&comment).map(|login| (comment.created_at, login.to_owned()))
+        }),
+        truncated,
+    )
+}
+
+/// The applications from `(posted at, applicant)` pairs already found by
+/// [`applicant`], in any order.
+pub fn summarize(
+    found: impl IntoIterator<Item = (Option<DateTime<Utc>>, String)>,
+    truncated: bool,
+) -> GhApplications {
+    let mut found: Vec<_> = found.into_iter().collect();
+    // Earliest first; a comment without a time sorts before the rest.
+    found.sort();
+    let mut applicants: Vec<String> = Vec::new();
+    for (_, login) in &found {
+        if !applicants
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(login))
+        {
+            applicants.push(login.clone());
+        }
+    }
+    GhApplications {
+        count: applicants.len() as u64,
+        applicants,
+        latest_at: found.iter().filter_map(|(at, _)| *at).max(),
+        truncated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(time: &str) -> Option<DateTime<Utc>> {
+        Some(time.parse().unwrap())
+    }
+
+    fn comment<'a>(author: &'a str, time: &str, body: &'a str) -> Comment<'a> {
+        Comment {
+            author: Some(author),
+            bot: false,
+            created_at: at(time),
+            body,
+        }
+    }
+
+    #[test]
+    fn the_phrase_matches_whatever_its_case_or_markup() {
+        for body in [
+            "has applied to work on this issue",
+            "@alice Has Applied To Work On This Issue as part of the Drips Wave program.",
+            "Hi! **has applied** to work on\nthis issue",
+            "`has applied to work on this issue`",
+        ] {
+            assert!(is_application_comment(body), "{body}");
+        }
+        for body in [
+            "",
+            "I would like to work on this issue",
+            "has applied to work on this",
+            "> bob has applied to work on this issue\nIs bob still on it?",
+        ] {
+            assert!(!is_application_comment(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn bots_deleted_accounts_and_other_comments_are_not_applicants() {
+        let phrase = "has applied to work on this issue";
+        let time = "2026-12-16T08:00:00Z";
+        assert_eq!(applicant(&comment("alice", time, phrase)), Some("alice"));
+        assert_eq!(applicant(&comment("drips[bot]", time, phrase)), None);
+        let bot = Comment {
+            bot: true,
+            ..comment("drips-wave", time, phrase)
+        };
+        assert_eq!(applicant(&bot), None);
+        let ghost = Comment {
+            author: None,
+            ..comment("", time, phrase)
+        };
+        assert_eq!(applicant(&ghost), None);
+        assert_eq!(applicant(&comment("bob", time, "Can I take this?")), None);
+    }
+
+    #[test]
+    fn applicants_are_distinct_in_order_of_their_first_application() {
+        let phrase = "has applied to work on this issue";
+        let found = scan(
+            [
+                comment("carol", "2026-12-16T09:00:00Z", phrase),
+                comment("alice", "2026-12-15T09:00:00Z", phrase),
+                comment("Alice", "2026-12-16T10:00:00Z", phrase),
+                comment("dave", "2026-12-16T11:00:00Z", "looks hard"),
+            ],
+            true,
+        );
+        assert_eq!(
+            found,
+            GhApplications {
+                count: 2,
+                applicants: vec!["alice".into(), "carol".into()],
+                latest_at: at("2026-12-16T10:00:00Z"),
+                truncated: true,
+            }
+        );
+        assert_eq!(scan([], false), GhApplications::default());
+    }
+
+    #[test]
+    fn serializes_without_a_false_truncated_flag() {
+        let value = serde_json::to_value(GhApplications::default()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"count": 0, "applicants": [], "latest_at": null})
+        );
+        let back: GhApplications = serde_json::from_value(value).unwrap();
+        assert!(!back.truncated);
+    }
+}

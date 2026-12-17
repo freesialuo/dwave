@@ -160,6 +160,16 @@ pub(crate) struct ScopeState {
     /// while this one is within the listing TTL.
     pub probed_at: Option<DateTime<Utc>>,
     pub run: Option<Scan>,
+    /// The issues read and Wave's count when the last full or passthrough
+    /// scan ended with fewer issues than Wave counted. Its rows stay visible
+    /// but never as a complete listing, and the generation before it is not
+    /// marked stale; the next complete full scan clears it.
+    pub short: Option<(u64, u64)>,
+    /// The issues read and Wave's count when a full or passthrough scan
+    /// ended short by the same number of issues as the short scan before
+    /// it: Wave counts more than it serves, so the listing is taken as
+    /// complete (with a warning) instead of retried after every TTL.
+    pub short_accepted: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +191,10 @@ pub(crate) struct Scan {
     pub seen_cursors: BTreeSet<String>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub high_water: Option<DateTime<Utc>>,
+    /// The distinct rows of other programs that Wave served in this scan
+    /// and that were dropped; Wave's count includes them.
+    #[serde(default)]
+    pub dropped_ids: BTreeSet<String>,
 }
 
 impl Scan {
@@ -199,6 +213,7 @@ impl Scan {
             seen_cursors: BTreeSet::new(),
             fetched_at: None,
             high_water: None,
+            dropped_ids: BTreeSet::new(),
         }
     }
 }
@@ -606,6 +621,32 @@ impl Store {
         row.map(|(raw, value)| read_cached(&raw, value)).transpose()
     }
 
+    /// The newest cached Wave record of `repo#number` that belongs to the
+    /// program: its `waveProgramId` names the program, or, lacking one, the
+    /// program it was cached under (if any) does.
+    pub(crate) fn cached_program_issue_by_github(
+        &self,
+        program_id: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<Cached<Value>>> {
+        let number = i64::try_from(number).context("GitHub issue number is too large")?;
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT raw_json, fetched_at FROM issues
+                 WHERE repo_name = ?2 AND issue_number = ?3 AND raw_json IS NOT NULL
+                   AND coalesce(json_extract(raw_json, '$.waveProgramId'), program_id, ?1) = ?1
+                 ORDER BY fetched_at DESC, id ASC LIMIT 1",
+                params![program_id, repo, number],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(raw, value)| read_cached(&raw, value)).transpose()
+    }
+
+    /// The Wave UUID cached for `repo#number` in the program: the newest
+    /// record Wave still has, or else the newest one it no longer has.
     pub(crate) fn cached_issue_reference(
         &self,
         program_id: &str,
@@ -618,7 +659,7 @@ impl Store {
             .query_row(
                 "SELECT id FROM issues
              WHERE program_id = ?1 AND repo_name = ?2 AND issue_number = ?3
-             ORDER BY fetched_at DESC, id ASC LIMIT 1",
+             ORDER BY raw_json IS NULL, fetched_at DESC, id ASC LIMIT 1",
                 params![program_id, repo, number],
                 |row| row.get(0),
             )
@@ -660,6 +701,59 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// When the cached UUID of a repository was last learned or confirmed.
+    pub(crate) fn repo_id_fetched_at(
+        &self,
+        program_id: &str,
+        name: &str,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let millis: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT fetched_at FROM repos WHERE program_id = ?1 AND name = ?2",
+                params![program_id, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        millis.map(timestamp).transpose()
+    }
+
+    /// The repository UUID recorded on the most recently cached Wave issue
+    /// of `name` in the program, for issues cached without being listed,
+    /// and when Wave served that issue.
+    pub(crate) fn cached_issue_repo_id(
+        &self,
+        program_id: &str,
+        name: &str,
+    ) -> Result<Option<(String, DateTime<Utc>)>> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId')), fetched_at
+                 FROM issues
+                 WHERE repo_name = ?2 AND raw_json IS NOT NULL
+                   AND (program_id = ?1 OR json_extract(raw_json, '$.waveProgramId') = ?1)
+                   AND coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId'), '') <> ''
+                 ORDER BY fetched_at DESC, id ASC LIMIT 1",
+                params![program_id, name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, millis)| Ok((id, timestamp(millis)?)))
+            .transpose()
+    }
+
+    /// Record the UUID of one repository.
+    pub(crate) fn save_repo_id(
+        &mut self,
+        program_id: &str,
+        name: &str,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        write_repo_id(&self.conn, program_id, name, id, now)
     }
 
     pub(crate) fn scope_state(&self, scope: &str) -> Result<Option<ScopeState>> {
@@ -727,7 +821,7 @@ impl Store {
         }
         // "Generation" holds the last completed replacement. Leave its membership
         // intact during a partial scan, and mark departures only on completion.
-        if state.run.is_none() && generation == state.generation {
+        if state.run.is_none() && generation == state.generation && state.short.is_none() {
             tx.execute(
                 "DELETE FROM scope_membership AS previous
                  WHERE previous.scope = ?1 AND previous.generation <> ?2
@@ -756,6 +850,24 @@ impl Store {
         let rows =
             statement.query_map(params![scope, generation], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// How many distinct issues generation `generation` of `scope` holds
+    /// once the issues `ids` join it.
+    pub(crate) fn scope_member_count(
+        &self,
+        scope: &str,
+        generation: i64,
+        ids: &[&str],
+    ) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM (
+                 SELECT issue_id FROM scope_membership WHERE scope = ?1 AND generation = ?2
+                 UNION SELECT value FROM json_each(?3))",
+            params![scope, generation, serde_json::to_string(ids)?],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
     }
 
     pub(crate) fn data_version(&self) -> Result<i64> {

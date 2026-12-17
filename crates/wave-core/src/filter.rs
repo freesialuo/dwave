@@ -40,6 +40,13 @@ pub struct Filter {
     pub search: Option<String>,
     /// Maximum age of an issue's update, in seconds.
     pub updated_since: Option<u64>,
+    /// Leave out issues the GitHub user applied to through Drips Wave
+    /// (`issues --exclude-applied`, see [`crate::applied`]). It is applied
+    /// locally after listing and never narrows the Wave query or its cache
+    /// scope. Omitted when false, so older presets and discovery names keep
+    /// their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_applied: bool,
 }
 
 impl Default for Filter {
@@ -55,6 +62,7 @@ impl Default for Filter {
             labels: Vec::new(),
             search: None,
             updated_since: None,
+            exclude_applied: false,
         }
     }
 }
@@ -216,6 +224,10 @@ pub struct Plan {
     /// sync, when the current budget does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_max_requests: Option<u64>,
+    /// Explain only: the budget the next run raises itself to for a first
+    /// full sync that does not fit the default one (no `--max-requests`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_max_requests: Option<u64>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -300,6 +312,7 @@ impl Filter {
             measured: None,
             next_run: None,
             suggested_max_requests: None,
+            auto_max_requests: None,
         }
     }
 
