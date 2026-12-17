@@ -94,6 +94,7 @@ Run `dwave <command> --help` for full option details on any subcommand.
 | `dwave program use <slug>` | Persist `<slug>` as `default_program` |
 | `dwave waves [--current\|--next\|--number <N>]` | List the program schedule with USD budgets, local dates and a countdown. Select active waves, the next start, or a specific wave number. |
 | `dwave repos [--search <text>] [--language <lang>]... [--sort issues\|stars\|forks\|available\|weighted] [--limit <n>] [--page <n>]` | List the program's repositories with open and available issue counts, points left, multipliers, and tags, sorted over every matching repository (default sort `issues`, default limit `20`, max `100`; `--page` walks the rest) |
+| `dwave repos --health` / `dwave repos --sort merge-speed [--candidates <n>] [--candidates-by <sort>]` | Add GitHub merge health (merged PRs, median and p75 hours to merge, outside authors, closed-unmerged share, open PRs, last merge over 30 days) to the listed page, or rank the top `--candidates` (default `30`) repositories by median merge time; needs a GitHub token, 1 GraphQL request per 20 uncached repositories |
 | `dwave issues [filters] [options]` | Query issues (after an implicit refresh when stale); `--github` keeps only GitHub-verified available issues when the filter asks for them, and otherwise annotates each row |
 | `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set (with `--github`, only issues GitHub shows as available) |
 | `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
@@ -210,6 +211,31 @@ The size of the complete catalogue determines the issue sync. With zero matches,
 
 When you drill into one repository, a compatible full program scan that started after the repository's last observation can supply newer results. An unfinished scan cannot replace a complete repository snapshot. Use `issues --repo OWNER/REPO --full` to request a full sync of that repository.
 
+**Repository merge health (`--health`, `--sort merge-speed`).** `dwave repos --health` adds GitHub merge health to the repositories on the listed page, never to the whole catalogue. For each repository, one GitHub GraphQL query reads the 60 most recently updated merged pull requests, the 40 most recently updated closed (unmerged) ones, and the open count. Up to 20 repositories share one request, so a page of 100 costs at most 5 requests. Over the 30 days before the health's `as_of` it derives:
+
+| Column | Meaning |
+|---|---|
+| `MERGED 30D` | Pull requests merged in the window; `60+` when the 60-PR sample is full and still inside the window, so more may have merged |
+| `MEDIAN`, `P75` | Hours from PR creation to merge (median, and nearest-rank 75th percentile), shown in days from 48 hours |
+| `AUTHORS` | Distinct authors of those merged PRs, leaving out the repository owner's login, bots (`Bot` accounts and `[bot]` logins), and deleted accounts. For an organization-owned repository, members count as outside authors. |
+| `CLOSED` | `closed_unmerged / (merged + closed_unmerged)` in the window (closed PRs come from a 40-PR sample) |
+| `OPEN PRS` | Open pull requests now |
+| `LAST MERGE` | Days since the latest merge in the sample |
+| `HEALTHY` | `yes` when the median merge is at most 12 hours (48 hours for Rust and Go, by GitHub's primary language), there are at least 8 outside authors, the last merge is within 10 days, and the repository is not archived; `no` otherwise (any unknown value fails), `archived`, or `-` when health is unknown |
+
+Health needs a GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth login`): without one `dwave` makes no GitHub request, warns, and shows only cached health. Each repository's health is cached for `health_ttl` (default `12h`); `--offline` reads the cache (warning `using stale repository health from …` past the TTL), and `--fresh` refetches it with the catalogue. GitHub requests count against `--max-requests` after the catalogue's own requests. When the budget runs out, the rest falls back to expired cache entries or `null`, and the result is partial with a warning; rerun to continue. A repository GitHub cannot find (renamed, deleted, or private) has `null` health and a warning, and is not asked about again within the TTL.
+
+`--sort merge-speed` ranks by median merge time, fastest first; unknown medians come last, and ties go to more merged PRs, then `ALL OPEN`, then the name. Ranking needs the health of every repository it orders, so it ranks a bounded candidate set rather than the catalogue: the first `--candidates N` repositories (default `30`, at most `100`) in the `--candidates-by` order (`issues`, `stars`, `forks`, `available`, or `weighted`; default `issues`, or name match with `--search`). `--limit` and `--page` then page the ranked candidates, and the footer and `meta.health_check.candidates` state the bound. When more repositories match than were ranked, a warning says so. Narrow the set with `--search` or `--language`, or rank candidates by available issues:
+
+```sh
+dwave repos --health                                              # health of the 20 repositories on page 1 (at most 1 request)
+dwave repos --sort merge-speed --language Rust --candidates 60    # fastest-merging Rust repositories (at most 3 requests)
+dwave repos --sort merge-speed --candidates-by available          # top 30 by available issues (syncs that scope first, see above)
+dwave --json repos --sort merge-speed --candidates 100 | jq '.data[] | select(.dwave_health.healthy)'
+```
+
+The thresholds are fixed reference values. To apply your own, filter the JSON fields, for example `jq '.data[] | select(.dwave_health.median_merge_hours <= 24 and .dwave_health.outside_authors >= 5)'`.
+
 **Roll up issues per repository:** `--group-by repo` counts the whole matching set rather than one page, so it always runs as a scoped sync on the same cache scope as `dwave sync --scope <preset>`. Sync once (the `unassigned` scope takes about 26 requests for Stellar, within the default budget of 50), then roll up and drill in for free while the cache is fresh:
 
 ```sh
@@ -259,6 +285,8 @@ The CLI omits `page.total_exact` when the total is exact. A value of `false` mea
 `dwave repos` records also carry `dwave_authorship`: `{"issues", "top_author", "top_author_issues", "top_author_share", "authors", "similar_titles", "similar_share", "sample_title", "farm"}` over the same available issues (shares are fractions rounded to 3 decimals; `farm` is the **Issue farms** flag above), or `null` while that scope is not completely synced.
 
 `dwave repos` records are Wave's program-repository records with one added field, `dwave_available`: `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
+
+With `--health` or `--sort merge-speed`, `dwave repos` records also gain `dwave_health`, or `null` while health is unknown: `{"as_of", "window_days", "merged_prs", "merged_prs_capped", "median_merge_hours", "p75_merge_hours", "outside_authors", "closed_unmerged_prs", "closed_unmerged_capped", "closed_unmerged_share", "open_prs", "last_merged_at", "primary_language", "archived", "owner", "healthy"}`. Hours have one decimal place, the share three, and `median_merge_hours`, `p75_merge_hours`, `closed_unmerged_share`, and `last_merged_at` are `null` when nothing in the sample supplies them. `healthy` is evaluated when the command runs. `meta.health_check` is `{"repos", "cached", "fetched", "stale", "unavailable", "requests", "batch_size", "authenticated"}` (`authenticated` is `null` when the cache answered everything), plus `candidates: {"order", "limit", "ranked", "matching"}` for `--sort merge-speed`.
 
 With `--explain`, `data` is the plan. `estimated_requests` is the page requests of a full sync of the scope (or of an uncached passthrough listing), not the cost of the next run. Explain-only fields, omitted when they do not apply:
 
@@ -339,6 +367,7 @@ Durations accept `<n>s`, `<n>m`, `<n>h`, `<n>d`, or `<n>w`.
 | `listing_ttl` | `"10m"` | Cache TTL for issue query scopes |
 | `issue_ttl` | `"5m"` | Cache TTL for single-issue refreshes (`issue show`, `watch check`) |
 | `github_ttl` | `"30m"` | Cache TTL for each issue's GitHub status (`--github`) |
+| `health_ttl` | `"12h"` | Cache TTL for each repository's GitHub merge health (`repos --health`, `--sort merge-speed`) |
 | `overlap` | `"10m"` | Lookback overlap for incremental `updatedAt` syncs |
 | `full_interval` | `"24h"` | Interval for automatic full resyncs when within request budget |
 | `max_requests` | `50` | Default per-invocation HTTP request budget |

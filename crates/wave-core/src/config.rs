@@ -19,6 +19,7 @@ pub struct Config {
     pub listing_ttl: String,
     pub issue_ttl: String,
     pub github_ttl: String,
+    pub health_ttl: String,
     pub overlap: String,
     pub full_interval: String,
     pub max_requests: u32,
@@ -38,6 +39,7 @@ impl Default for Config {
             listing_ttl: "10m".into(),
             issue_ttl: "5m".into(),
             github_ttl: "30m".into(),
+            health_ttl: "12h".into(),
             overlap: "10m".into(),
             full_interval: "24h".into(),
             max_requests: 50,
@@ -67,6 +69,7 @@ impl Config {
             ("listing_ttl", &self.listing_ttl),
             ("issue_ttl", &self.issue_ttl),
             ("github_ttl", &self.github_ttl),
+            ("health_ttl", &self.health_ttl),
             ("overlap", &self.overlap),
             ("full_interval", &self.full_interval),
         ] {

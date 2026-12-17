@@ -1374,7 +1374,7 @@ impl GitHubClient {
 
 /// Why a failed request stops the whole check, as a warning. The token is
 /// never part of it.
-fn halt_reason(error: &anyhow::Error) -> String {
+pub(crate) fn halt_reason(error: &anyhow::Error) -> String {
     match error.downcast_ref::<HttpStatus>() {
         Some(HttpStatus { status: 401, .. }) => {
             "GitHub rejected the token (HTTP 401); check GITHUB_TOKEN/GH_TOKEN or run `gh auth login`. The check stopped: it does not fall back to requests without a token".into()
@@ -1464,7 +1464,7 @@ fn batch_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
 }
 
 /// GitHub's message for one GraphQL error, shortened.
-fn error_message(error: &Value) -> String {
+pub(crate) fn error_message(error: &Value) -> String {
     let message = error["message"].as_str().unwrap_or("unknown error");
     let kind = error["type"].as_str().unwrap_or_default();
     let message: String = message
@@ -1672,7 +1672,7 @@ fn apply_pr_event(event: &Value, links: &mut PrLinks) {
     }
 }
 
-fn github_token() -> Option<String> {
+pub(crate) fn github_token() -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Some(token) = env::var(key).ok().and_then(nonempty) {
             return Some(token);
