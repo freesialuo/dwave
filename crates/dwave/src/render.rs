@@ -11,6 +11,7 @@ use wave_core::{
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
     github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
+    health::{HealthCheck, HEALTH_FIELD},
     repos::AVAILABLE_FIELD,
     rollup::weighted_points,
     store::Store,
@@ -38,6 +39,10 @@ pub enum View {
         now: DateTime<Utc>,
     },
     Repos,
+    /// Repositories with GitHub merge health; `now` dates the last merge.
+    ReposHealth {
+        now: DateTime<Utc>,
+    },
     WatchList,
     WatchRemoved,
     Changes,
@@ -53,6 +58,9 @@ pub struct Meta {
     /// What `issues --github` found, when it checked anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_check: Option<GitHubCheck>,
+    /// What `repos --health` looked up, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<HealthCheck>,
     #[serde(flatten)]
     pub metrics: Metrics,
 }
@@ -647,6 +655,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
+        View::ReposHealth { now } => repos_health(out, color, report, rows, now),
         View::WatchList => {
             let width = rows
                 .iter()
@@ -1350,6 +1359,136 @@ fn github_cost(plan: &Value) -> Option<String> {
         _ => String::new(),
     };
     Some(format!("{amount} ({}){budget}", notes.join("; ")))
+}
+
+/// The repository table with merge health, and a footer on what it cost.
+fn repos_health(
+    out: &mut impl Write,
+    color: bool,
+    report: &Report,
+    rows: &[Value],
+    now: DateTime<Utc>,
+) -> io::Result<()> {
+    let width = name_width(
+        rows.iter().map(|row| &row["repo"]["gitHubRepoFullName"]),
+        32,
+    );
+    heading(
+        out,
+        color,
+        &format!(
+            "{:<width$} {:>8} {:>9} {:>10} {:>7} {:>7} {:>7} {:>6} {:>8} {:>10}  HEALTHY",
+            "REPO",
+            "ALL OPEN",
+            "AVAILABLE",
+            "MERGED 30D",
+            "MEDIAN",
+            "P75",
+            "AUTHORS",
+            "CLOSED",
+            "OPEN PRS",
+            "LAST MERGE",
+        ),
+    )?;
+    for row in rows {
+        let health = &row[HEALTH_FIELD];
+        let known = !health.is_null();
+        let merged = match health["merged_prs"].as_u64() {
+            Some(count) if health["merged_prs_capped"] == true => format!("{count}+"),
+            Some(count) => count.to_string(),
+            None => "-".into(),
+        };
+        let closed = health["closed_unmerged_share"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |share| format!("{:.0}%", share * 100.0));
+        let last = health["last_merged_at"]
+            .as_str()
+            .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+            .map_or_else(
+                || if known { "never".into() } else { "-".into() },
+                |time| format!("{}d ago", (now - time).num_days().max(0)),
+            );
+        let verdict = if !known {
+            "-"
+        } else if health["archived"] == true {
+            "archived"
+        } else if health["healthy"] == true {
+            "yes"
+        } else {
+            "no"
+        };
+        writeln!(
+            out,
+            "{:<width$} {:>8} {:>9} {:>10} {:>7} {:>7} {:>7} {:>6} {:>8} {:>10}  {verdict}",
+            cell(&row["repo"]["gitHubRepoFullName"]),
+            cell(&row["issueCount"]),
+            cell(&row[AVAILABLE_FIELD]["issues"]),
+            merged,
+            hours(&health["median_merge_hours"]),
+            hours(&health["p75_merge_hours"]),
+            cell(&health["outside_authors"]),
+            closed,
+            cell(&health["open_prs"]),
+            last,
+        )?;
+    }
+    match &report.page {
+        _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
+        Some(page) => {
+            let qualifier = if page.total_exact {
+                ""
+            } else {
+                " listed so far"
+            };
+            writeln!(
+                out,
+                "{} · {} of {} repositories{qualifier}{} · use one with: dwave issues --repo OWNER/REPO",
+                page.label(),
+                rows.len(),
+                page.total,
+                page.next_hint()
+            )?;
+        }
+        None => {}
+    }
+    if let Some(check) = &report.meta.health_check {
+        if let Some(candidates) = &check.candidates {
+            writeln!(
+                out,
+                "Merge speed: ranked {} of {} matching repositories, taken in {} order (--candidates {})",
+                candidates.ranked,
+                candidates.matching,
+                candidates.order.replace('_', " "),
+                candidates.limit
+            )?;
+        }
+        let requests = if check.requests == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        writeln!(
+            out,
+            "Health (GitHub, last 30 days): {} of {} repositories known ({} cached, {} fetched, {} stale) · {} GitHub {requests}, {} repositories per request",
+            check.repos - check.unavailable,
+            check.repos,
+            check.cached,
+            check.fetched,
+            check.stale,
+            check.requests,
+            check.batch_size,
+        )?;
+    }
+    Ok(())
+}
+
+/// Hours to merge, in days past two days.
+fn hours(value: &Value) -> String {
+    match value.as_f64() {
+        Some(hours) if hours >= 48.0 => format!("{:.1}d", hours / 24.0),
+        Some(hours) => format!("{hours:.1}h"),
+        None => "-".into(),
+    }
 }
 
 pub fn clean(value: &str) -> String {

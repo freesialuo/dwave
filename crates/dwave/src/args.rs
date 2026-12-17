@@ -110,7 +110,23 @@ Columns:
   MULT          The repository's points multiplier
 
 JSON keeps each Wave record and adds `dwave_available` ({issues, points,
-weighted_points, as_of}, or null while that scope is not synced).";
+weighted_points, as_of}, or null while that scope is not synced).
+
+With --health or --sort merge-speed (GitHub, last 30 days; needs a token):
+  MERGED 30D    PRs merged in the window (`60+`: the 60-PR sample is full)
+  MEDIAN, P75   Hours from PR creation to merge (median, 75th percentile)
+  AUTHORS       Distinct merged-PR authors other than the owner and bots
+  CLOSED        Share of decided PRs closed without merge
+  OPEN PRS      Open pull requests now
+  LAST MERGE    Days since the latest merge
+  HEALTHY       yes when median <= 12h (48h for Rust/Go), >= 8 authors, a
+                merge within 10 days, and not archived
+
+JSON adds `dwave_health` per record ({as_of, window_days, merged_prs,
+merged_prs_capped, median_merge_hours, p75_merge_hours, outside_authors,
+closed_unmerged_prs, closed_unmerged_capped, closed_unmerged_share, open_prs,
+last_merged_at, primary_language, archived, owner, healthy}, or null when
+unknown) and `meta.health_check`.";
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
@@ -252,6 +268,9 @@ pub struct ReposArgs {
     /// A complete catalogue with one identified repository narrows that
     /// sync to it. An empty catalogue skips it. Other sorts use cached counts.
     /// Defaults to issues; with --search the default is best name match first.
+    /// merge-speed is ascending (fastest median merge first, unknown last) and
+    /// ranks only the top --candidates (default 30) of the --candidates-by
+    /// order, fetching their GitHub health (1 request per 20 uncached).
     #[arg(long, value_enum)]
     pub sort: Option<RepoSortArg>,
 
@@ -262,6 +281,34 @@ pub struct ReposArgs {
     /// One-based result page.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
+
+    /// Add GitHub merge health for the repositories on this page: merged PRs,
+    /// median and p75 hours to merge, outside authors, closed-unmerged share,
+    /// open PRs, and last merge over the last 30 days. Needs a GitHub token;
+    /// one GraphQL request per 20 uncached repositories (so at most 5 for a
+    /// page of 100), cached per repository for health_ttl (12h).
+    #[arg(long)]
+    pub health: bool,
+
+    /// With --sort merge-speed: how many repositories to rank, taken from the
+    /// top of the --candidates-by order (1-100). Each 20 uncached candidates
+    /// cost one GitHub request.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=100))]
+    pub candidates: Option<u32>,
+
+    /// With --sort merge-speed: the order the candidates are taken in
+    /// [default: issues, or name match with --search].
+    #[arg(long, value_enum, value_name = "SORT")]
+    pub candidates_by: Option<RepoSortArg>,
+}
+
+impl ReposArgs {
+    pub const DEFAULT_CANDIDATES: u32 = 30;
+
+    /// Whether the listing needs repository health.
+    pub fn wants_health(&self) -> bool {
+        self.health || matches!(self.sort, Some(RepoSortArg::MergeSpeed))
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -271,6 +318,9 @@ pub enum RepoSortArg {
     Forks,
     Available,
     Weighted,
+    /// Median hours to merge, fastest first, over the --candidates top
+    /// repositories only (implies --health).
+    MergeSpeed,
 }
 
 impl From<RepoSortArg> for RepoOrder {
@@ -281,6 +331,8 @@ impl From<RepoSortArg> for RepoOrder {
             RepoSortArg::Forks => Self::Forks,
             RepoSortArg::Available => Self::Available,
             RepoSortArg::Weighted => Self::Weighted,
+            // Ranked after the health lookup; candidates come in issue order.
+            RepoSortArg::MergeSpeed => Self::Issues,
         }
     }
 }

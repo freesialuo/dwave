@@ -1,5 +1,6 @@
 mod args;
 mod render;
+mod repo_health;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
@@ -286,6 +287,9 @@ impl<'a> App<'a> {
     }
 
     fn repos(&mut self, program: &str, args: &ReposArgs) -> Result<Report> {
+        if args.wants_health() || args.candidates.is_some() || args.candidates_by.is_some() {
+            return self.repos_with_health(program, args);
+        }
         let options = RepoOptions {
             freshness: self.freshness,
             search: args.search.clone(),
