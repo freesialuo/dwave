@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Duration;
 use wave_core::engine::{
-    Engine, EngineConfig, Freshness, Listing, ListingOptions, RepoListing, RepoOptions,
+    Engine, EngineConfig, Freshness, Listing, ListingOptions, RepoListing, RepoOptions, WaveLookup,
 };
 use wave_core::filter::{Bound, Bounds, EstimateBasis, Filter, Measured, Mode, NextSync, Sort};
 use wave_core::repos::{available_filter, RepoOrder, AVAILABLE_FIELD};
@@ -1252,11 +1252,36 @@ fn cached_github_references_use_the_selected_program_and_keep_tombstones() -> Re
     let first = issue(FIRST, 10, false, RECENT);
     let mut second = issue(SECOND, 10, false, RECENT);
     second["waveProgramId"] = json!("second-program");
-    let source = Fixture::new([
-        Reply::Program,
-        Reply::ProgramRef("second", "second-program"),
-        Reply::Issue(None),
-    ]);
+    // A UUID Wave no longer has is not the last word: each online lookup
+    // then searches the program, which here proves the issue absent.
+    let lookup = || {
+        [
+            Reply::Title("Issue title".into()),
+            Reply::Listing {
+                limit: 20,
+                cursor: None,
+                search: Some("Issue title"),
+                page: Page {
+                    data: Vec::new(),
+                    total: Some(0),
+                    next_cursor: None,
+                },
+            },
+            page(100, None, None, 0, Vec::new()),
+        ]
+    };
+    let source = Fixture::new(
+        [
+            Reply::Program,
+            Reply::ProgramRef("second", "second-program"),
+            Reply::Issue(None),
+            // --fresh refreshes the program record too.
+            Reply::Program,
+        ]
+        .into_iter()
+        .chain(lookup())
+        .chain(lookup()),
+    );
     let now = Utc::now();
     store.upsert_issue(&first, now - TimeDelta::seconds(5))?;
     store.upsert_issue(&second, now)?;
@@ -5343,5 +5368,221 @@ fn offline_title_search_keeps_a_match_from_a_compatible_prefix() -> Result<()> {
     assert_eq!(plan.cached, Some(true));
     assert_eq!(plan.next_sync, Some(NextSync::Cached));
     source.complete();
+    Ok(())
+}
+
+/// A Wave issue listing reply with no cursor.
+fn last_page(
+    limit: u32,
+    search: Option<&'static str>,
+    total: Option<u64>,
+    data: Vec<Value>,
+) -> Reply {
+    Reply::Listing {
+        limit,
+        cursor: None,
+        search,
+        page: Page {
+            data,
+            total,
+            next_cursor: None,
+        },
+    }
+}
+
+/// Caches `uuid` as the UUID of [`REPO`] through a `--repo` listing
+/// that shows one of its issues, `#8`.
+fn cache_repo_uuid(store: &mut Store, uuid: &'static str) -> Result<()> {
+    let mut row = issue("eight", 1, false, RECENT);
+    row["gitHubIssueNumber"] = json!(8);
+    row["repo"]["id"] = json!(uuid);
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, uuid, 1, 0)],
+        ),
+        page(20, None, None, 1, vec![row]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    Engine::new(store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_under_a_stale_repo_uuid_relists_under_the_current_one() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, "stale-id")?;
+    let source = Fixture::new([
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        // The stale UUID selects nothing, which proves nothing.
+        last_page(100, None, Some(0), Vec::new()),
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 1, 0)],
+        ),
+        last_page(100, None, Some(1), vec![repo_issue("seven", 1)]),
+    ]);
+    let found = Engine::new(&mut store, &source, recheck_config()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert_eq!(
+        found.data.as_ref().map(|issue| &issue["id"]),
+        Some(&json!("seven"))
+    );
+    assert!(!found.partial, "{:?}", found.warnings);
+    assert_eq!(
+        source.repo_ids(),
+        [
+            Some("stale-id".to_owned()),
+            Some("stale-id".to_owned()),
+            Some(REPO_UUID.to_owned())
+        ]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_under_an_unconfirmed_repo_uuid_is_partial_not_absent() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, "stale-id")?;
+    let source = Fixture::new([
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        last_page(100, None, Some(0), Vec::new()),
+        // The repository search still names the same UUID, and the first
+        // page of the whole program is not all of it.
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, "stale-id", 1, 0)],
+        ),
+        page(100, None, Some("more"), 500, vec![other_repo_issue("x")]),
+    ]);
+    let lookup = Engine::new(&mut store, &source, recheck_config()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert!(lookup.data.is_none());
+    assert!(lookup.partial);
+    assert!(
+        lookup
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("could not complete lookup for owner/repo#7")),
+        "{:?}",
+        lookup.warnings
+    );
+    assert_eq!(
+        source.repo_ids(),
+        [
+            Some("stale-id".to_owned()),
+            Some("stale-id".to_owned()),
+            None
+        ]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_finds_an_issue_whose_cached_uuid_wave_no_longer_has() -> Result<()> {
+    let mut store = Store::memory()?;
+    store.upsert_issue(
+        &issue("old-uuid", 1, false, RECENT),
+        Utc::now() - TimeDelta::hours(1),
+    )?;
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::Issue(None),
+        Reply::Title("Issue title".into()),
+        last_page(
+            20,
+            Some("Issue title"),
+            Some(1),
+            vec![issue("new-uuid", 1, false, RECENT)],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.program("stellar", Freshness::Default)?;
+    let found = engine.issue("owner/repo#7", Freshness::Default, "stellar")?;
+    assert_eq!(
+        found.data.as_ref().map(|issue| &issue["id"]),
+        Some(&json!("new-uuid"))
+    );
+    assert!(!found.partial);
+    // The cache now answers with the issue Wave still has.
+    let cached = engine.issue("owner/repo#7", Freshness::Offline, "stellar")?;
+    assert_eq!(
+        cached.data.as_ref().map(|issue| &issue["id"]),
+        Some(&json!("new-uuid"))
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_without_waves_count_never_claims_not_found() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), None, Vec::new()),
+        last_page(100, None, None, vec![other_repo_issue("x")]),
+    ]);
+    let lookup = Engine::new(&mut store, &source, EngineConfig::default()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert!(lookup.data.is_none());
+    assert!(lookup.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn an_absence_inferred_from_a_listing_leaves_the_cached_uuid_alone() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, REPO_UUID)?;
+    let old = issue("old-uuid", 1, false, RECENT);
+    store.upsert_issue(&old, Utc::now() - TimeDelta::hours(1))?;
+    let mut eight = repo_issue("eight", 1);
+    eight["gitHubIssueNumber"] = json!(8);
+    let source = Fixture::new([Reply::Program, last_page(100, None, Some(1), vec![eight])]);
+    let references = [(REPO.to_owned(), 7)];
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let fresh = engine.issues_by_github("stellar", &references, Freshness::Fresh)?;
+    assert_eq!(fresh.results[0], (WaveLookup::NotInWave, None));
+    // The newer absence answers later lookups without a request.
+    let again = engine.issues_by_github("stellar", &references, Freshness::Default)?;
+    assert_eq!(again.results[0], (WaveLookup::NotInWave, None));
+    source.complete();
+    // Wave was never asked about the cached UUID, so it is not marked gone.
+    assert_eq!(
+        store.cached_issue("old-uuid")?.map(|cached| cached.data),
+        Some(old)
+    );
     Ok(())
 }

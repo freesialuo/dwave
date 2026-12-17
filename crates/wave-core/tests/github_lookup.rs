@@ -30,6 +30,8 @@ struct Source {
     stale: bool,
     /// The listing of `org/beta` counts more issues than it returns.
     short: bool,
+    /// The listing of `org/alpha` gives no count.
+    uncounted: bool,
 }
 
 fn wave_issue(repo: &str, repo_id: &str, number: u64) -> Value {
@@ -116,13 +118,25 @@ impl WaveSource for Source {
         self.requests
             .borrow_mut()
             .push(format!("issues {repo_id} {cursor:?}"));
+        // Wave counts the issues of org/alpha that it still has.
+        let alpha_total = (!self.uncounted).then(|| {
+            self.kept(vec![
+                wave_issue("org/alpha", "alpha-id", 1),
+                wave_issue("org/alpha", "alpha-id", 2),
+            ])
+            .len() as u64
+        });
         let (data, next_cursor, total) = match (repo_id.as_str(), cursor) {
             ("alpha-id", None) => (
                 vec![wave_issue("org/alpha", "alpha-id", 1)],
                 Some("2"),
-                None,
+                alpha_total,
             ),
-            ("alpha-id", Some("2")) => (vec![wave_issue("org/alpha", "alpha-id", 2)], None, None),
+            ("alpha-id", Some("2")) => (
+                vec![wave_issue("org/alpha", "alpha-id", 2)],
+                None,
+                alpha_total,
+            ),
             ("beta-id", None) => (
                 vec![wave_issue("org/beta", "beta-id", 7)],
                 None,
@@ -431,6 +445,20 @@ fn a_listing_that_cannot_prove_absence_does_not() -> Result<()> {
         Freshness::Default,
     )?;
     assert_eq!(kinds(&lookup), [Error]);
+
+    // So does a listing without Wave's count.
+    let mut store = Store::memory()?;
+    let source = Source {
+        big: true,
+        uncounted: true,
+        ..Source::default()
+    };
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/alpha", 99)]),
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [Error]);
     Ok(())
 }
 
@@ -503,7 +531,7 @@ fn fresh_relists_and_forgets_an_issue_removed_from_wave() -> Result<()> {
     assert_eq!(kinds(&cached), [WaveLookup::Cached]);
     assert_eq!(removed.count(), 0);
     // --fresh lists the repository again (the program too), and the issue
-    // is gone: it is no longer served from the cache.
+    // is gone: the newer absence, not the cached record, answers.
     let fresh = Engine::new(&mut store, &removed, config(50)).issues_by_github(
         "stellar",
         &wanted,
@@ -518,7 +546,13 @@ fn fresh_relists_and_forgets_an_issue_removed_from_wave() -> Result<()> {
             "issues alpha-id Some(\"2\")"
         ]
     );
-    assert!(store.cached_issue_by_github("org/alpha", 2)?.is_none());
+    let again = Engine::new(&mut store, &removed, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&again), [WaveLookup::NotInWave]);
+    assert_eq!(removed.count(), 3);
 
     // --fresh that cannot refresh keeps showing what is cached.
     let wanted = references(&[("org/beta", 7)]);

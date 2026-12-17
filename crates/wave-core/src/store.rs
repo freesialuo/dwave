@@ -611,6 +611,8 @@ impl Store {
         row.map(|(raw, value)| read_cached(&raw, value)).transpose()
     }
 
+    /// The Wave UUID cached for `repo#number` in the program: the newest
+    /// record Wave still has, or else the newest one it no longer has.
     pub(crate) fn cached_issue_reference(
         &self,
         program_id: &str,
@@ -623,7 +625,7 @@ impl Store {
             .query_row(
                 "SELECT id FROM issues
              WHERE program_id = ?1 AND repo_name = ?2 AND issue_number = ?3
-             ORDER BY fetched_at DESC, id ASC LIMIT 1",
+             ORDER BY raw_json IS NULL, fetched_at DESC, id ASC LIMIT 1",
                 params![program_id, repo, number],
                 |row| row.get(0),
             )
