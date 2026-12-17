@@ -662,6 +662,56 @@ impl Store {
             .optional()?)
     }
 
+    /// When the cached UUID of a repository was last learned or confirmed.
+    pub(crate) fn repo_id_fetched_at(
+        &self,
+        program_id: &str,
+        name: &str,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let millis: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT fetched_at FROM repos WHERE program_id = ?1 AND name = ?2",
+                params![program_id, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        millis.map(timestamp).transpose()
+    }
+
+    /// The repository UUID recorded on the most recently cached Wave issue
+    /// of `name` in the program, for issues cached without being listed.
+    pub(crate) fn cached_issue_repo_id(
+        &self,
+        program_id: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId'))
+                 FROM issues
+                 WHERE repo_name = ?2 AND raw_json IS NOT NULL
+                   AND (program_id = ?1 OR json_extract(raw_json, '$.waveProgramId') = ?1)
+                   AND coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId'), '') <> ''
+                 ORDER BY fetched_at DESC, id ASC LIMIT 1",
+                params![program_id, name],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Record the UUID of one repository.
+    pub(crate) fn save_repo_id(
+        &mut self,
+        program_id: &str,
+        name: &str,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        write_repo_id(&self.conn, program_id, name, id, now)
+    }
+
     pub(crate) fn scope_state(&self, scope: &str) -> Result<Option<ScopeState>> {
         let raw: Option<String> = self
             .conn

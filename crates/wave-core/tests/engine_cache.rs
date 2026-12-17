@@ -1822,8 +1822,60 @@ fn repo_lookup_stops_paging_before_it_spends_the_listing_budget() -> Result<()> 
     Ok(())
 }
 
+/// A page of Wave's issue search for `search`.
+fn search_page(search: &'static str, total: u64, data: Vec<Value>) -> Reply {
+    Reply::Listing {
+        limit: 100,
+        cursor: None,
+        search: Some(search),
+        page: Page {
+            data,
+            total: Some(total),
+            next_cursor: None,
+        },
+    }
+}
+
+fn other_repo_issue(id: &str) -> Value {
+    let mut value = issue(id, 1, false, RECENT);
+    value["repo"] = json!({"id": "other-id", "gitHubRepoFullName": "owner/other"});
+    value
+}
+
 #[test]
-fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
+fn repo_outside_a_complete_cached_catalogue_is_a_clear_error() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(
+            None,
+            1,
+            1,
+            false,
+            vec![repo_record("owner/missing-fork", "similar-id", 2, 0)],
+        ),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.ranked_repos("stellar", &RepoOptions::default())?;
+    let filter = Filter {
+        repos: vec!["owner/missing".into()],
+        ..Filter::default()
+    };
+    // The complete catalogue settles it without another request.
+    let error = engine
+        .list("stellar", &filter, ListingOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "repository owner/missing is not in the Wave program stellar; find repositories with: dwave repos --search missing"
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_repo_search_miss_is_not_proof_the_repo_is_outside_the_program() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Fixture::new([
         Reply::Program,
@@ -1834,19 +1886,211 @@ fn repo_outside_the_program_is_a_clear_error() -> Result<()> {
             false,
             vec![repo_record("owner/missing-fork", "similar-id", 2, 0)],
         ),
+        search_page("missing", 1, vec![other_repo_issue("x")]),
+        page(100, None, Some("next"), 2, vec![other_repo_issue("y")]),
     ]);
     let filter = Filter {
         repos: vec!["owner/missing".into()],
         ..Filter::default()
     };
-    let error = Engine::new(&mut store, &source, EngineConfig::default())
-        .list("stellar", &filter, ListingOptions::default())
-        .unwrap_err()
-        .to_string();
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert!(listing.data.is_empty());
+    assert!(listing.partial);
+    assert!(!listing.total_exact);
+    assert_eq!(listing.plan.remote.repo_id, None);
     assert_eq!(
-        error,
-        "repository owner/missing is not in the Wave program stellar; find repositories with: dwave repos --search missing"
+        listing.warnings,
+        ["could not resolve repository owner/missing in the Wave program stellar: Wave's repository search did not list it, and a Wave issue search for missing did not list any of its issues, and the first page of the program's Wave issues did not list any of its issues; it was not listed, since only its UUID narrows the listing to it. Record its UUID with `dwave issue show owner/missing#N` (N: one of its issue numbers) or `dwave repos --program stellar` (reads the whole repository catalogue), then rerun"]
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_repo_the_search_misses_resolves_through_its_wave_issues() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(Some(REPO), 1, 100, false, vec![]),
+        // Wave matches the name in issue text; only an exact repository counts.
+        search_page("repo", 2, vec![other_repo_issue("x"), repo_issue("a", 5)]),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let listing = engine.list("stellar", &filter, ListingOptions::default())?;
+    assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(!listing.partial);
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+    assert_eq!(source.repo_ids(), [None, Some(REPO_UUID.to_owned())]);
+    // The UUID is cached: the next run needs no lookup.
+    let again = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Offline,
+            ..ListingOptions::default()
+        },
+    )?;
+    assert_eq!(ids(&again), ["a"]);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_repo_found_on_the_programs_first_issue_page_resolves() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(Some(REPO), 1, 100, false, vec![]),
+        search_page("repo", 0, vec![]),
+        page(100, None, Some("next"), 300, vec![repo_issue("a", 5)]),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(ids(&listing), ["a"]);
+    source.complete();
+    Ok(())
+}
+
+/// Runs whose cached repository UUIDs are always due for a recheck.
+fn recheck_config() -> EngineConfig {
+    EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    }
+}
+
+#[test]
+fn an_empty_listing_under_a_stale_repo_uuid_relists_under_the_current_one() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, "stale-id", 1, 0)],
+        ),
+        page(20, None, None, 0, vec![]),
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 1, 0)],
+        ),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, recheck_config()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(listing.plan.remote.repo_id.as_deref(), Some(REPO_UUID));
+    assert_eq!(ids(&listing), ["a"]);
+    assert!(listing.warnings.iter().any(|warning| warning
+        == "the cached Wave UUID of repository owner/repo was stale; listed it under its current UUID"));
+    assert_eq!(
+        source.repo_ids(),
+        [Some("stale-id".to_owned()), Some(REPO_UUID.to_owned())]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn an_empty_listing_under_a_confirmed_repo_uuid_stays_exact() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 0, 0)],
+        ),
+        page(20, None, None, 0, vec![]),
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 0, 0)],
+        ),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, recheck_config()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert!(listing.data.is_empty());
+    assert!(listing.total_exact);
+    assert!(!listing.partial);
+    assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn an_empty_listing_under_an_unconfirmed_repo_uuid_is_partial() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, "stale-id", 1, 0)],
+        ),
+        page(20, None, None, 0, vec![]),
+        repos_reply(Some(REPO), 1, 100, false, vec![]),
+        search_page("repo", 0, vec![]),
+        page(100, None, None, 1, vec![other_repo_issue("x")]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let listing = Engine::new(&mut store, &source, recheck_config()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert!(listing.data.is_empty());
+    assert!(listing.partial);
+    assert!(!listing.total_exact);
+    assert!(listing.warnings.iter().any(|warning| warning.starts_with(
+        "the listing under repository owner/repo's cached Wave UUID held none of its issues, and the UUID could not be rechecked: Wave's repository search did not list it"
+    )));
     source.complete();
     Ok(())
 }
@@ -1964,9 +2208,14 @@ fn a_complete_empty_repo_catalogue_needs_no_issue_sync() -> Result<()> {
     for listing in [online, offline] {
         assert!(listing.data.is_empty());
         assert_eq!(listing.total, 0);
-        assert!(listing.total_exact);
+        // Wave's fuzzy search misses repositories: an empty answer is no
+        // exact zero.
+        assert!(!listing.total_exact);
         assert!(!listing.partial);
-        assert!(listing.warnings.is_empty(), "{:?}", listing.warnings);
+        assert_eq!(
+            listing.warnings,
+            ["Wave's repository search listed nothing for \"no-match\", but it misses some repositories in the program; check one by name with: dwave issues --program stellar --repo OWNER/REPO"]
+        );
     }
     assert!(source.queries().is_empty());
     source.complete();
