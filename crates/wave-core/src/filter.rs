@@ -216,6 +216,10 @@ pub struct Plan {
     /// sync, when the current budget does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested_max_requests: Option<u64>,
+    /// Explain only: the budget the next run raises itself to for a first
+    /// full sync that does not fit the default one (no `--max-requests`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_max_requests: Option<u64>,
 }
 
 /// The filter fields that are matched only against the local cache.
@@ -300,6 +304,7 @@ impl Filter {
             measured: None,
             next_run: None,
             suggested_max_requests: None,
+            auto_max_requests: None,
         }
     }
 
