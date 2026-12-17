@@ -101,6 +101,12 @@ impl Exclusion {
         (std::mem::take(&mut self.list.warnings), self.list.partial)
     }
 
+    /// Listed rows whose comments could not be read, so they may be
+    /// applications.
+    pub(crate) fn unconfirmed(&self) -> u64 {
+        self.unconfirmed
+    }
+
     /// `meta.applied_check`.
     pub(crate) fn meta(&self) -> Value {
         json!({
@@ -143,7 +149,13 @@ impl App<'_> {
             (None, None) => None,
         };
         let client = self.applied_client()?;
-        let login = client.login(&self.store, args.user.as_deref(), self.freshness, self.now)?;
+        let login = client.login(
+            &self.store,
+            args.user.as_deref(),
+            true,
+            self.freshness,
+            self.now,
+        )?;
         let list = client.applications(&self.store, &login, self.freshness, self.now)?;
         warnings.extend(list.warnings.iter().cloned());
         partial |= list.partial;
@@ -269,7 +281,7 @@ impl App<'_> {
     pub(crate) fn exclusion(&self, freshness: Freshness) -> Result<Exclusion> {
         let client = self.applied_client()?;
         let login = client
-            .login(&self.store, None, freshness, self.now)
+            .login(&self.store, None, false, freshness, self.now)
             .map_err(|error| {
                 anyhow!("--exclude-applied needs the GitHub login of your token: {error:#}")
             })?;
@@ -409,6 +421,7 @@ impl App<'_> {
             "comments": comments,
             "cached": search.cached,
             "authenticated": search.authenticated,
+            "login_known": search.login_known,
         });
         match report
             .data
@@ -433,7 +446,7 @@ impl App<'_> {
             return Ok(());
         };
         let client = self.applied_client()?;
-        let login = client.login(&self.store, None, self.freshness, self.now)?;
+        let login = client.login(&self.store, None, false, self.freshness, self.now)?;
         let list = client.applications(&self.store, &login, self.freshness, self.now)?;
         warnings.extend(list.warnings.iter().cloned());
         *partial |= list.partial;

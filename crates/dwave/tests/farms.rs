@@ -221,6 +221,19 @@ fn repos_mark_templated_issue_farms_for_humans_and_machines() {
     assert!(lines[3].starts_with("org/diverse"), "{stdout}");
     assert_eq!(stdout.matches("FARM").count(), 1, "{stdout}");
 
+    // The health table marks the farm the same way.
+    let health = fixture.run(&["repos", "--offline", "--health"]);
+    assert_eq!(health.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&health.stdout);
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(lines[1].starts_with("farm/tests"), "{stdout}");
+    assert!(
+        lines[2].starts_with("  ^ FARM  12/12 by template-author"),
+        "{stdout}"
+    );
+    assert!(lines[3].starts_with("org/diverse"), "{stdout}");
+    assert_eq!(stdout.matches("FARM").count(), 1, "{stdout}");
+
     let hidden = json_ok(&fixture.run(&["repos", "--offline", "--hide-farms", "--json"]));
     let names: Vec<_> = hidden["data"]
         .as_array()

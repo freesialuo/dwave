@@ -20,6 +20,8 @@ const PROGRAM_ID: &str = "program-id";
 struct FakeWave {
     pages: u64,
     requests: Arc<Mutex<u64>>,
+    /// Answer this page (by cursor) with HTTP 400, interrupting the sync.
+    fail_at: Arc<Mutex<Option<u64>>>,
 }
 
 impl FakeWave {
@@ -27,7 +29,12 @@ impl FakeWave {
         Self {
             pages,
             requests: Arc::default(),
+            fail_at: Arc::default(),
         }
+    }
+
+    fn fail_at(&self, page: Option<u64>) {
+        *self.fail_at.lock().unwrap() = page;
     }
 
     fn requests(&self) -> u64 {
@@ -84,6 +91,17 @@ impl HttpTransport for FakeWave {
             json!({ "id": PROGRAM_ID })
         } else {
             assert!(url.path().ends_with("/issues"), "unexpected {url}");
+            let cursor = url
+                .query_pairs()
+                .find(|(name, _)| name == "cursor")
+                .map(|(_, value)| value.parse::<u64>().unwrap());
+            if cursor.is_some() && cursor == *self.fail_at.lock().unwrap() {
+                return Ok(HttpResponse {
+                    status: 400,
+                    headers: HeaderMap::new(),
+                    body: Vec::new(),
+                });
+            }
             self.page(url)
         };
         Ok(HttpResponse {
@@ -214,5 +232,69 @@ fn explain_says_the_run_raises_its_own_budget() -> Result<()> {
     )?;
     assert_eq!(plan.auto_max_requests, None);
     assert_eq!(plan.suggested_max_requests, Some(130));
+    Ok(())
+}
+
+#[test]
+fn a_resumed_full_sync_raises_the_budget_too() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let mut store = Store::memory()?;
+    // The first run raises its budget and stops at page 30.
+    transport.fail_at(Some(30));
+    let gateway_one = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway_one), "https://wave.example/")?;
+    assert!(
+        Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS)))
+            .list("stellar", &available_filter(), sync_options())
+            .is_err()
+    );
+    transport.fail_at(None);
+    let before = transport.requests();
+
+    // A later run, at the default budget again, resumes the rest.
+    let gateway_two = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway_two), "https://wave.example/")?;
+    let listing = Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+    assert!(!listing.partial, "{:?}", listing.warnings);
+    assert_eq!(listing.total, 12_000);
+    // Pages 30 to 119, and no probe.
+    assert_eq!(transport.requests() - before, 90);
+    assert_eq!(
+        listing.warnings,
+        ["the rest of this scope's full sync needs about 90 page requests, more than the 50 left in the request budget of 50; raised it to 100 for this run (pass --max-requests to cap it)"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_ceiling_bounds_the_shared_gateway_across_engines() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway), "https://wave.example/")?;
+    let ceiling = Some(200);
+    // The first engine raises the shared cap to 130.
+    let mut store = Store::memory()?;
+    Engine::new(&mut store, &source, config(ceiling)).list(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+    // A second engine on the same gateway would need it past 200.
+    let mut other = Store::memory()?;
+    let error = Engine::new(&mut other, &source, config(ceiling))
+        .list("stellar", &available_filter(), sync_options())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("scope needs about 120 page requests"),
+        "{error}"
+    );
+    assert_eq!(gateway.remaining(), 6);
+    assert_eq!(transport.requests(), 124);
     Ok(())
 }

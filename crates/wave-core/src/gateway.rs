@@ -332,13 +332,21 @@ impl Gateway {
         self.cap.load(Ordering::SeqCst).saturating_sub(requests)
     }
 
-    /// Allow `extra` more requests in this gateway's budget.
-    pub fn extend_cap(&self, extra: u32) {
+    /// Allow `extra` more requests in this gateway's budget, unless the cap
+    /// would then exceed `ceiling`; `false` when it is left as it was. The
+    /// ceiling bounds the cap however many callers raise it.
+    pub fn extend_cap(&self, extra: u32, ceiling: u32) -> bool {
         // Writers take the state lock, which also orders this against
         // `start_attempt`'s check.
         let _state = self.state.lock().expect("gateway state poisoned");
         let cap = self.cap.load(Ordering::SeqCst);
-        self.cap.store(cap.saturating_add(extra), Ordering::SeqCst);
+        match cap.checked_add(extra).filter(|raised| *raised <= ceiling) {
+            Some(raised) => {
+                self.cap.store(raised, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn metrics(&self) -> Metrics {

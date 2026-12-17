@@ -1640,7 +1640,9 @@ fn applied_cost(plan: &Value) -> Option<String> {
         )),
         None => notes.push("comment reads for every listed issue".into()),
     }
-    if cost["authenticated"].as_bool() != Some(true) {
+    // Without a token a cached login still serves; only a missing one fails.
+    if cost["authenticated"].as_bool() != Some(true) && cost["login_known"].as_bool() != Some(true)
+    {
         notes.push("no GitHub token: needs one to know your login".into());
     }
     Some(format!("{amount} ({})", notes.join("; ")))
@@ -1737,8 +1739,21 @@ fn repos_health(
             cell(&health["open_prs"]),
             last,
         )?;
+        if let Some(note) = wave_core::farm::farm_note(&row[wave_core::farm::AUTHORSHIP_FIELD]) {
+            writeln!(out, "  ^ {}", clean(&note))?;
+        }
     }
     match &report.page {
+        Some(page) if rows.is_empty() && !page.total_exact => writeln!(
+            out,
+            "No repositories on page {} of the {} listed so far",
+            page.page, page.total
+        )?,
+        Some(page) if rows.is_empty() && page.total > 0 => writeln!(
+            out,
+            "No repositories on page {} of {}",
+            page.page, page.pages
+        )?,
         _ if rows.is_empty() => writeln!(out, "No matching repositories")?,
         Some(page) => {
             let qualifier = if page.total_exact {

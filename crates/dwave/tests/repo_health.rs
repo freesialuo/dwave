@@ -274,6 +274,25 @@ fn merge_speed_ranks_a_bounded_candidate_set_then_pages_it() {
     assert_eq!(names(&output), ["org/alpha", "org/delta"]);
     assert_eq!(output["page"]["next_page"], Value::Null);
 
+    // A page past the end says so, as the plain table does.
+    let human = fixture.run(&[
+        "repos",
+        "--sort",
+        "merge-speed",
+        "--offline",
+        "--limit",
+        "2",
+        "--page",
+        "5",
+    ]);
+    assert_eq!(human.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("No repositories on page 5 of 2"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("No matching repositories"), "{stdout}");
+
     // Three candidates by open issues leave out the fourth, and say so.
     let output = json_output(
         &fixture.run(&[
@@ -381,6 +400,19 @@ fn candidate_flags_need_merge_speed_and_health_ttl_is_configurable() {
         args.push("--offline");
         assert_eq!(fixture.run(&args).status.code(), Some(2), "{args:?}");
     }
+    // Help offers --candidates-by only the sorts it accepts.
+    let help = fixture.run(&["repos", "--help"]);
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    let candidates_by = stdout
+        .split("--candidates-by <SORT>")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n      --").next())
+        .unwrap_or_default();
+    assert!(
+        candidates_by.contains("[possible values: issues, stars, forks, available, weighted]"),
+        "{stdout}"
+    );
+    assert!(!candidates_by.contains("- merge-speed"), "{stdout}");
 
     let get = |key: &str| {
         let output = json_output(&fixture.run(&["config", "get", key, "--json"]), 0);

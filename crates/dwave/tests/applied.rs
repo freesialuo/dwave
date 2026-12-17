@@ -382,6 +382,10 @@ fn exclude_applied_leaves_out_applications_and_fills_the_page() {
     assert_eq!(check["login"], LOGIN);
     assert_eq!(check["applications"], 3);
     assert_eq!(check["excluded"], 2);
+    // #3 has no cached comment check offline: it may be an application.
+    assert_eq!(check["unconfirmed"], 1);
+    assert_eq!(out["meta"]["partial"], true);
+    assert_eq!(all["meta"]["partial"], false);
     let page_two = list(&["--exclude-applied", "--limit", "2", "--page", "2"]);
     let numbers: Vec<_> = page_two["data"]
         .as_array()
@@ -452,7 +456,7 @@ fn exclude_applied_explain_states_the_github_requests_without_making_any() {
         cost,
         &json!({
             "requests": 1, "bound": "at_most", "identity": 0, "search": 0,
-            "comments": 1, "cached": true, "authenticated": true,
+            "comments": 1, "cached": true, "authenticated": true, "login_known": true,
         })
     );
     let offline = explain(&["--offline"]);
@@ -474,6 +478,18 @@ fn exclude_applied_explain_states_the_github_requests_without_making_any() {
         stdout.contains("Applied check: at most 1 request"),
         "{stdout}"
     );
+    // Without a token the cached login still serves: no note that one is needed.
+    let human = fixture.run(&[
+        "--offline",
+        "issues",
+        "--preset",
+        "unassigned",
+        "--exclude-applied",
+        "--explain",
+    ]);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("Applied check:"), "{stdout}");
+    assert!(!stdout.contains("needs one to know your login"), "{stdout}");
 }
 
 #[test]

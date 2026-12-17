@@ -1434,13 +1434,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     }
                     NextSync::Resume => match &state.run {
                         Some(run) if run.kind != ScanKind::Incremental => {
-                            let fetched = run.position.max(0) as u64;
-                            let pages = state.total.map(|total| {
-                                total
-                                    .saturating_sub(fetched)
-                                    .div_ceil(u64::from(PAGE_LIMIT))
-                            });
-                            (pages, Bound::About)
+                            (resume_pages(&state), Bound::About)
                         }
                         _ => recent_pages,
                     },
@@ -1453,13 +1447,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 if let Some(pages) =
                     pages.filter(|pages| bound != Bound::AtLeast && *pages > remaining)
                 {
-                    // `sync_scope` raises the budget of a first full sync by
-                    // itself when the caller set no explicit cap.
+                    // `sync_scope` raises the budget of a first full sync, or
+                    // of a resumed one, by itself when the caller set no
+                    // explicit cap.
                     let mandatory = state.full_at.is_none() || options.full;
                     let used = self.config.max_requests.saturating_sub(remaining);
+                    let resumed_full = next == NextSync::Resume
+                        && state
+                            .run
+                            .as_ref()
+                            .is_some_and(|run| run.kind != ScanKind::Incremental);
                     plan.auto_max_requests = self
                         .auto_budget(used, pages)
-                        .filter(|_| next == NextSync::Full && mandatory);
+                        .filter(|_| (next == NextSync::Full && mandatory) || resumed_full);
                     // Like the hint in `sync_scope`'s budget error: what
                     // precedes the pages, with a probe, and 5% spare.
                     let before =
@@ -2293,23 +2293,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 } else {
                     None
                 };
-                let mut remaining = self.remaining();
-                if let Some(estimate) = state
-                    .estimated_requests
-                    .filter(|estimate| mandatory_full && *estimate > remaining)
-                {
-                    let used = self.config.max_requests.saturating_sub(remaining);
-                    if let Some(raised) = self.auto_budget(used, estimate) {
-                        let default = self.config.max_requests;
-                        let extra = raised - default;
-                        self.config.max_requests = raised;
-                        self.source.extend_budget(extra);
-                        warnings.push(format!(
-                            "this scope's full sync needs about {estimate} page requests, more than the {remaining} left in the request budget of {default}; raised it to {raised} for this run (pass --max-requests to cap it)"
-                        ));
-                        remaining = self.remaining();
-                    }
+                if let Some(estimate) = state.estimated_requests.filter(|_| mandatory_full) {
+                    self.raise_budget(estimate, "this scope's full sync", warnings);
                 }
+                let remaining = self.remaining();
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
@@ -2346,6 +2333,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             state.run = Some(Scan::new(kind, state));
             self.store.save_scope_state(key, state, now)?;
+        } else if let Some(pages) = resume_pages(state) {
+            // An interrupted full sync resumes within the same bounds.
+            self.raise_budget(pages, "the rest of this scope's full sync", warnings);
         }
 
         let cutoff = state.high_water.and_then(|watermark| {
@@ -2487,6 +2477,30 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         (needed > self.config.max_requests && needed <= ceiling).then_some(needed)
     }
 
+    /// Raise the budget by itself, up to the automatic ceiling, so that
+    /// `pages` page requests fit, and say so in `warnings`. The ceiling bounds
+    /// the source's own cap too, which outlives this engine; nothing changes
+    /// when the pages fit already, or when they would not fit below it.
+    fn raise_budget(&mut self, pages: u64, what: &str, warnings: &mut Vec<String>) {
+        let remaining = self.remaining();
+        if pages <= remaining {
+            return;
+        }
+        let used = self.config.max_requests.saturating_sub(remaining);
+        let (Some(raised), Some(ceiling)) =
+            (self.auto_budget(used, pages), self.config.auto_max_requests)
+        else {
+            return;
+        };
+        let default = self.config.max_requests;
+        if self.source.extend_budget(raised - default, ceiling) {
+            self.config.max_requests = raised;
+            warnings.push(format!(
+                "{what} needs about {pages} page requests, more than the {remaining} left in the request budget of {default}; raised it to {raised} for this run (pass --max-requests to cap it)"
+            ));
+        }
+    }
+
     fn remaining(&self) -> u64 {
         self.config
             .max_requests
@@ -2521,6 +2535,21 @@ fn lookup_refresh(data: Option<Value>, program: Refresh<Value>) -> Refresh<Optio
         partial: program.partial,
         warnings: program.warnings,
     }
+}
+
+/// The page requests left in an interrupted full or other non-incremental
+/// sync of the scope, when its size is known.
+fn resume_pages(state: &ScopeState) -> Option<u64> {
+    let run = state
+        .run
+        .as_ref()
+        .filter(|run| run.kind != ScanKind::Incremental)?;
+    let fetched = run.position.max(0) as u64;
+    state.total.map(|total| {
+        total
+            .saturating_sub(fetched)
+            .div_ceil(u64::from(PAGE_LIMIT))
+    })
 }
 
 /// A probe that found nothing is already the complete scan of its scope.

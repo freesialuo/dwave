@@ -54,7 +54,7 @@ const VIEWER_KEY: &str = "applied:viewer";
 const UNAUTHENTICATED: &str =
     "GitHub is unauthenticated (60 requests/hour, 10 searches/minute); set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to read the comments of 100 issues per request";
 const BUDGET: &str =
-    "request budget reached before every application was read; rerun to continue (what was read stays cached), or raise --max-requests";
+    "request budget reached before every application was read; rerun to continue (comment checks already read stay cached), or raise --max-requests";
 
 /// One issue the user applied to, as GitHub search reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +343,8 @@ pub struct SearchCost {
     /// The cached search is fresh.
     pub cached: bool,
     pub authenticated: bool,
+    /// The login to look for is known without a token: given, or cached.
+    pub login_known: bool,
 }
 
 /// Reads applications from GitHub, within the gateway's request budget.
@@ -359,6 +361,10 @@ struct CachedSearch {
     login: String,
     applications: Vec<Application>,
     complete: bool,
+    /// GitHub returned incomplete results, or more than search shows, so
+    /// some applications may be missing even though no page is left.
+    #[serde(default)]
+    truncated: bool,
 }
 
 struct CachedRow {
@@ -406,11 +412,14 @@ impl AppliedClient {
 
     /// The GitHub login to look for: `user` when given, else the token's
     /// login (`GET /user`, cached for the TTL; offline, any cached one).
-    /// Without either there is nobody to look for, which is an error.
+    /// Without either there is nobody to look for, which is an error; it
+    /// suggests `--user LOGIN` only when `user_option` says the command has
+    /// that option.
     pub fn login(
         &self,
         store: &Store,
         user: Option<&str>,
+        user_option: bool,
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<String> {
@@ -425,14 +434,22 @@ impl AppliedClient {
         let as_of = cached.as_ref().map(|row| row.fetched_at);
         let refresh = cached_login.is_none() || freshness.allows_fetch(as_of, self.ttl, now);
         if !refresh || freshness == Freshness::Offline {
-            return cached_login.context(
-                "no GitHub login is cached for offline use; pass --user LOGIN, or run once online with a GitHub token",
-            );
+            return cached_login.with_context(|| {
+                if user_option {
+                    "no GitHub login is cached for offline use; pass --user LOGIN, or run once online with a GitHub token"
+                } else {
+                    "no GitHub login is cached for offline use; run once online with a GitHub token"
+                }
+            });
         }
         let Some(token) = self.token() else {
-            return cached_login.context(
-                "finding your applications needs your GitHub login: set GITHUB_TOKEN or GH_TOKEN, run `gh auth login`, or pass --user LOGIN",
-            );
+            return cached_login.with_context(|| {
+                if user_option {
+                    "finding your applications needs your GitHub login: set GITHUB_TOKEN or GH_TOKEN, run `gh auth login`, or pass --user LOGIN"
+                } else {
+                    "finding your applications needs your GitHub login: set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`"
+                }
+            });
         };
         let mut request = GetRequest::new(format!("https://{HOST}/user"));
         request.bearer_token = Some(token.to_owned());
@@ -473,12 +490,17 @@ impl AppliedClient {
         };
         if let Some((search, at)) = &cached {
             list.applications.clone_from(&search.applications);
-            list.complete = search.complete;
+            list.complete = search.complete && !search.truncated;
             list.as_of = Some(*at);
             if !search.complete {
                 list.partial = true;
                 list.warnings
                     .push("the cached search for applications was not finished; rerun online to complete it".into());
+            } else if search.truncated {
+                list.partial = true;
+                list.warnings.push(
+                    "the cached search for applications returned incomplete results; some applications may be missing until a later search".into(),
+                );
             }
         }
         if !freshness.allows_fetch(as_of, self.ttl, now) {
@@ -506,6 +528,7 @@ impl AppliedClient {
         let mut next = Some(search_url(login)?);
         let mut pages = 0;
         let mut complete = false;
+        let mut truncated = false;
         let mut failure = None;
         while let Some(url) = next.take() {
             if pages == SEARCH_PAGES {
@@ -514,6 +537,7 @@ impl AppliedClient {
                     SEARCH_PAGES * 100
                 ));
                 complete = true;
+                truncated = true;
                 break;
             }
             pages += 1;
@@ -546,6 +570,7 @@ impl AppliedClient {
             };
             if body["incomplete_results"] == true {
                 list.partial = true;
+                truncated = true;
                 list.warnings.push(
                     "GitHub search timed out and returned incomplete results; rerun later".into(),
                 );
@@ -581,15 +606,13 @@ impl AppliedClient {
             login: login.to_owned(),
             applications: found,
             complete,
+            truncated,
         };
         write_row(store, &key, &serde_json::to_value(&search)?, now)?;
         list.applications = search.applications;
-        list.complete = complete;
+        list.complete = complete && !truncated;
         list.as_of = Some(now);
-        list.partial = list
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("incomplete results"));
+        list.partial = truncated;
         list.warnings
             .retain(|warning| !warning.starts_with("the cached search"));
         Ok(list)
@@ -635,6 +658,7 @@ impl AppliedClient {
             search,
             cached: fresh,
             authenticated,
+            login_known: login.is_some(),
         })
     }
 
@@ -1066,8 +1090,16 @@ fn comment_key(login: &str, repo: &str, number: u64) -> Result<String> {
     let (owner, name) = repo
         .split_once('/')
         .context("repository must be owner/name")?;
+    // Wave's names reach a REST path: only plain GitHub names are used.
+    let segment = |part: &str| {
+        !part.is_empty()
+            && !matches!(part, "." | "..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
     ensure!(
-        !owner.is_empty() && !name.is_empty() && number > 0 && number <= i32::MAX as u64,
+        segment(owner) && segment(name) && number > 0 && number <= i32::MAX as u64,
         "invalid GitHub issue {repo}#{number}"
     );
     Ok(format!(
@@ -1146,6 +1178,7 @@ pub fn cache_applications(
         login: login.to_owned(),
         applications: applications.to_vec(),
         complete: true,
+        truncated: false,
     };
     write_row(
         store,
@@ -1674,7 +1707,7 @@ mod tests {
             ],
         );
         let login = client
-            .login(&store, None, Freshness::Default, now())
+            .login(&store, None, true, Freshness::Default, now())
             .unwrap();
         assert_eq!(login, LOGIN);
         let list = client
@@ -1690,7 +1723,7 @@ mod tests {
         let later = now() + chrono::TimeDelta::hours(2);
         assert_eq!(
             offline
-                .login(&store, None, Freshness::Offline, later)
+                .login(&store, None, true, Freshness::Offline, later)
                 .unwrap(),
             LOGIN
         );
@@ -1718,22 +1751,89 @@ mod tests {
         let store = Store::memory().unwrap();
         let (client, _) = scripted(1, None, vec![]);
         let error = client
-            .login(&store, None, Freshness::Default, now())
+            .login(&store, None, true, Freshness::Default, now())
             .unwrap_err();
         assert!(format!("{error}").contains("--user LOGIN"), "{error}");
         assert_eq!(
             client
-                .login(&store, Some(LOGIN), Freshness::Default, now())
+                .login(&store, Some(LOGIN), true, Freshness::Default, now())
                 .unwrap(),
             LOGIN
         );
         assert!(client
-            .login(&store, Some("bad login"), Freshness::Default, now())
+            .login(&store, Some("bad login"), true, Freshness::Default, now())
             .is_err());
         let error = client
-            .login(&store, None, Freshness::Offline, now())
+            .login(&store, None, true, Freshness::Offline, now())
             .unwrap_err();
         assert!(format!("{error}").contains("offline"), "{error}");
+        // Commands without --user do not suggest it.
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let error = client
+                .login(&store, None, false, freshness, now())
+                .unwrap_err();
+            assert!(!format!("{error}").contains("--user"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_search_stays_partial_when_read_back_from_the_cache() {
+        let store = Store::memory().unwrap();
+        let (client, _) = scripted(
+            1,
+            Some("fixture-token"),
+            vec![(
+                "https://api.github.com/search/issues?q=commenter",
+                200,
+                None,
+                json!({"incomplete_results": true, "items": [item("org/one", 1, "open", &[])]}),
+            )],
+        );
+        let list = client
+            .applications(&store, LOGIN, Freshness::Default, now())
+            .unwrap();
+        assert!(list.partial && !list.complete, "{:?}", list.warnings);
+
+        // Within the TTL, and offline, the cached search is still partial.
+        let (offline, _) = scripted(1, None, vec![]);
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let cached = offline
+                .applications(&store, LOGIN, freshness, now())
+                .unwrap();
+            assert_eq!(cached.applications.len(), 1);
+            assert!(cached.partial && !cached.complete);
+            assert!(
+                cached
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("incomplete results")),
+                "{:?}",
+                cached.warnings
+            );
+        }
+        assert_eq!(offline.gateway.metrics().requests, 0);
+    }
+
+    #[test]
+    fn repository_names_outside_github_s_alphabet_are_never_requested() {
+        let store = Store::memory().unwrap();
+        // No response is scripted: any request would panic.
+        let (client, _) = scripted(5, None, vec![]);
+        let issues: Vec<(String, u64)> = vec![
+            ("../x".into(), 1),
+            ("o/..".into(), 2),
+            ("o/r?x=1".into(), 3),
+            ("o/r/../s".into(), 4),
+            ("o/".into(), 5),
+        ];
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert!(batch
+            .results
+            .iter()
+            .all(|check| *check == CommentCheck::NotApplied));
+        assert_eq!(client.gateway.metrics().requests, 0);
     }
 
     #[test]

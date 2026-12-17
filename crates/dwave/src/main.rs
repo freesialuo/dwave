@@ -506,6 +506,11 @@ impl<'a> App<'a> {
                 let listed = issues.len();
                 issues = self.confirm_listed(exclusion, issues, &mut listing.warnings)?;
                 total = total.saturating_sub((listed - issues.len()) as u64);
+                // A listed issue whose comments could not be read may be an
+                // application. The rows stay listed, so with
+                // --new-since-last the run still reports them (exit 10);
+                // partial alone never turns new rows into exit 1.
+                listing.partial |= exclusion.unconfirmed() > 0;
             }
         }
         let changed = args.new_since_last && !issues.is_empty();

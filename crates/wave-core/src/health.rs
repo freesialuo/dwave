@@ -516,7 +516,12 @@ impl HealthClient {
         if let Some(reason) = stopped {
             batch.warnings.push(reason);
         }
-        batch.warnings.extend(failures);
+        // A query that failed as a whole fails every repository in it alike.
+        for failure in failures {
+            if !batch.warnings.contains(&failure) {
+                batch.warnings.push(failure);
+            }
+        }
         if !missing.is_empty() {
             batch.warnings.push(format!(
                 "GitHub has no repository {} (renamed, deleted, or private), so its health is unknown",
@@ -1211,9 +1216,17 @@ mod tests {
         assert!(batch.partial);
         assert_eq!(batch.check.requests, 1);
         assert_eq!(batch.check.stale, 1);
-        assert!(batch
-            .warnings
-            .contains(&"GitHub health query failed: Something went wrong".to_owned()));
+        // Once for the query, not once per repository in it.
+        assert_eq!(
+            batch
+                .warnings
+                .iter()
+                .filter(|warning| *warning == "GitHub health query failed: Something went wrong")
+                .count(),
+            1,
+            "{:?}",
+            batch.warnings
+        );
         Ok(())
     }
 }

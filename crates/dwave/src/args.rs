@@ -363,7 +363,7 @@ pub struct ReposArgs {
 
     /// With --sort merge-speed: the order the candidates are taken in
     /// [default: issues, or name match with --search].
-    #[arg(long, value_enum, value_name = "SORT")]
+    #[arg(long, value_name = "SORT", value_parser = candidates_by_parser())]
     pub candidates_by: Option<RepoSortArg>,
 }
 
@@ -374,6 +374,19 @@ impl ReposArgs {
     pub fn wants_health(&self) -> bool {
         self.health || matches!(self.sort, Some(RepoSortArg::MergeSpeed))
     }
+}
+
+/// `--candidates-by`: every repository sort except merge-speed, which
+/// candidates are ranked by and cannot be taken in.
+fn candidates_by_parser() -> impl clap::builder::TypedValueParser<Value = RepoSortArg> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser};
+    PossibleValuesParser::new(
+        RepoSortArg::value_variants()
+            .iter()
+            .filter(|sort| !matches!(sort, RepoSortArg::MergeSpeed))
+            .filter_map(ValueEnum::to_possible_value),
+    )
+    .map(|name| RepoSortArg::from_str(&name, false).expect("a listed repository sort"))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
