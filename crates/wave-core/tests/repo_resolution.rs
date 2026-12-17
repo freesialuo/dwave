@@ -562,3 +562,152 @@ fn offline_without_a_cache_makes_no_request_and_claims_nothing() -> Result<()> {
     assert_eq!(requests_to(&transport, "/repos"), 0);
     Ok(())
 }
+
+/// A program in which `org/hidden` has no Wave issue at all: nothing but a
+/// cached UUID can resolve it, and its scope is legitimately empty.
+fn issueless_world() -> World {
+    let mut world = hidden_world();
+    world
+        .issues
+        .retain(|issue| issue["repo"]["id"] != TARGET_ID);
+    world
+}
+
+/// The `--state open --unassigned --no-pr` scope of `org/hidden`.
+fn unassigned_target() -> Filter {
+    Filter {
+        assigned: Some(false),
+        has_pr: Some(false),
+        ..target_filter()
+    }
+}
+
+/// A file-backed cache in the test target directory, so a test can age
+/// rows with SQL.
+fn file_store(name: &str) -> Result<(Store, std::path::PathBuf)> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}-{}-{unique}", std::process::id()))
+        .join("cache.db");
+    Ok((Store::open(&path)?, path))
+}
+
+/// (g) A cached UUID that was last confirmed long ago selects an empty
+/// scope, and nothing Wave serves can confirm it. The first run rechecks it
+/// and reports the empty result as partial; a run within `listing_ttl`
+/// neither repeats the recheck nor reports partial, so the cached empty
+/// listing is served without a request and discovery is not deferred.
+#[test]
+fn an_unconfirmed_uuid_is_rechecked_at_most_once_per_listing_ttl() -> Result<()> {
+    let transport = FakeWave::new(issueless_world());
+    let (mut store, path) = file_store("recheck-once")?;
+    let two_days_ago = (Utc::now() - chrono::TimeDelta::days(2)).timestamp_millis();
+    rusqlite::Connection::open(&path)?.execute(
+        "INSERT INTO repos VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![PROGRAM_ID, TARGET, TARGET_ID, two_days_ago],
+    )?;
+    let discover = ListingOptions {
+        new_since_last: true,
+        ..options(Freshness::Default)
+    };
+    let run = |store: &mut Store| -> Result<Listing> {
+        let source = source(&transport)?;
+        Engine::new(store, &source, config()).list("stellar", &unassigned_target(), discover)
+    };
+
+    let first = run(&mut store)?;
+    assert!(first.data.is_empty());
+    assert!(first.partial && !first.total_exact, "{:?}", first.warnings);
+    assert!(
+        first.warnings.iter().any(|warning| warning.starts_with(
+            "the listing under repository org/hidden's cached Wave UUID held none of its issues, and the UUID could not be rechecked"
+        ) && warning.contains("`dwave issue show org/hidden#N`")
+            && !warning.contains("--fresh")),
+        "{:?}",
+        first.warnings
+    );
+    assert!(requests_to(&transport, "/repos") > 0);
+
+    let before = transport.count();
+    let second = run(&mut store)?;
+    assert_eq!(
+        transport.count(),
+        before,
+        "{:?}",
+        &transport.requests()[before..]
+    );
+    assert!(second.data.is_empty());
+    assert!(
+        !second.partial && second.total_exact,
+        "{:?}",
+        second.warnings
+    );
+    assert!(
+        second
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("deferred")),
+        "{:?}",
+        second.warnings
+    );
+    assert!(
+        second.warnings.iter().any(|warning| warning
+            .contains("a recheck within listing_ttl could not confirm the UUID")
+            && warning.contains("`dwave issue show org/hidden#N`")),
+        "{:?}",
+        second.warnings
+    );
+    Ok(())
+}
+
+/// (h) `--explain` of a scope whose repository can be neither resolved nor
+/// proven absent: the run would list nothing, so explain neither probes nor
+/// reports the program-wide sync's size, and it carries the run's warning.
+#[test]
+fn explain_of_an_unresolved_repository_probes_nothing() -> Result<()> {
+    let transport = FakeWave::new(issueless_world());
+    let mut store = Store::memory()?;
+    let source = source(&transport)?;
+    let whole_set = ListingOptions {
+        all: true,
+        ..options(Freshness::Default)
+    };
+    let (plan, warnings) = Engine::new(&mut store, &source, config()).explain_measured(
+        "stellar",
+        &unassigned_target(),
+        whole_set,
+    )?;
+    let probes = transport
+        .requests()
+        .iter()
+        .filter(|url| {
+            url.path() == "/api/issues"
+                && url
+                    .query_pairs()
+                    .any(|(key, value)| key == "limit" && value == "1")
+        })
+        .count();
+    assert_eq!(probes, 0, "{:?}", transport.requests());
+    assert!(plan.measured.is_some_and(|spent| !spent.probe));
+    assert_eq!(plan.estimated_issues, None);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("could not resolve repository org/hidden")),
+        "{warnings:?}"
+    );
+
+    // The run says the same and lists nothing.
+    let listing = Engine::new(&mut store, &source, config()).list(
+        "stellar",
+        &unassigned_target(),
+        whole_set,
+    )?;
+    assert!(listing.data.is_empty() && listing.partial);
+    assert!(listing
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("could not resolve repository org/hidden")));
+    Ok(())
+}

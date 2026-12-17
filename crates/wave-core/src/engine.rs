@@ -398,6 +398,21 @@ enum RepoEvidence {
     Unknown(String),
 }
 
+/// What [`Engine::recheck_repo_id`] settled about a cached repository UUID.
+#[derive(Default)]
+struct Recheck {
+    /// Wave names another UUID now, which is cached.
+    changed: bool,
+    /// The cached UUID is current: found again just now, or learned or
+    /// confirmed within the listing TTL.
+    confirmed: bool,
+    /// Why it could not be confirmed; the result may be incomplete.
+    warning: Option<String>,
+    /// A recheck within the listing TTL could not confirm it either and is
+    /// not repeated: the empty result stands as the best evidence.
+    note: Option<String>,
+}
+
 /// How [`Engine::resolve_repo`] settled a single `--repo`.
 #[derive(Default)]
 struct RepoResolution {
@@ -447,8 +462,9 @@ enum PageLookup {
     /// The listing ended with as many issues as Wave counted, without it.
     Absent,
     /// A repository-scoped listing ended without any issue of the
-    /// repository, as one under a stale repository UUID does.
-    NoRepoIssues,
+    /// repository, as one under a stale repository UUID does; `complete`
+    /// when it listed as many issues as Wave counted.
+    NoRepoIssues { complete: bool },
     /// The pages, the budget, or Wave's count left it unsettled.
     Unsettled,
 }
@@ -1254,54 +1270,98 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     /// Wave no longer uses selects nothing, which would read as a complete,
     /// empty listing. Runs at most once per repository and run, and only
     /// when the UUID was not learned or confirmed within the listing TTL.
-    /// Returns whether the UUID changed, and a warning when it could not be
-    /// confirmed.
+    /// A recheck that could not confirm it is recorded; with
+    /// `honor_attempt`, one recorded within the listing TTL is not repeated.
     fn recheck_repo_id(
         &mut self,
         program_id: &str,
         repo: &str,
         cached_id: &str,
-    ) -> Result<(bool, Option<String>)> {
-        let key = format!("{program_id}\n{}", repo.to_ascii_lowercase());
-        let confirmed_at = self.store.repo_id_fetched_at(program_id, repo)?;
-        if !is_stale(confirmed_at, self.config.listing_ttl, Utc::now())
-            || !self.rechecked_repos.insert(key)
-        {
-            return Ok((false, None));
+        honor_attempt: bool,
+    ) -> Result<Recheck> {
+        let now = Utc::now();
+        let ttl = self.config.listing_ttl;
+        if !is_stale(self.store.repo_id_fetched_at(program_id, repo)?, ttl, now) {
+            return Ok(Recheck {
+                confirmed: true,
+                ..Recheck::default()
+            });
         }
+        let key = format!("{program_id}\n{}", repo.to_ascii_lowercase());
+        if !self.rechecked_repos.insert(key) {
+            return Ok(Recheck::default());
+        }
+        let attempt_key = recheck_key(program_id, repo);
+        if honor_attempt {
+            let attempt = self.store.cached_repo_listing::<Value>(&attempt_key)?;
+            if attempt.is_some_and(|attempt| {
+                attempt.data["id"] == cached_id && !is_stale(Some(attempt.fetched_at), ttl, now)
+            }) {
+                return Ok(Recheck {
+                    note: Some(format!(
+                        "the listing under repository {repo}'s cached Wave UUID held none of its issues, and a recheck within listing_ttl could not confirm the UUID; it is not repeated until listing_ttl passes, so this empty result stands as the best evidence. Confirm the UUID with `dwave issue show {repo}#N` (N: one of its issue numbers)"
+                    )),
+                    ..Recheck::default()
+                });
+            }
+        }
+        let budget = || {
+            Some((
+                "the request budget ran out before it was rechecked".to_owned(),
+                false,
+            ))
+        };
+        // The reason it is unconfirmed, and whether the attempt settles it
+        // until the listing TTL passes (a spent budget or a failed request
+        // does not).
         let why = match self.search_repo_id(program_id, repo, 1)? {
             RepoSearch::Found => None,
-            RepoSearch::TooSmall | RepoSearch::Budget => {
-                Some("the request budget ran out before it was rechecked".to_owned())
-            }
-            RepoSearch::Failed(error) => {
-                Some(format!("Wave's repository search failed ({error:#})"))
-            }
-            RepoSearch::NoUuid => Some("Wave listed the repository without its UUID".to_owned()),
+            RepoSearch::TooSmall | RepoSearch::Budget => budget(),
+            RepoSearch::Failed(error) => Some((
+                format!("Wave's repository search failed ({error:#})"),
+                false,
+            )),
+            RepoSearch::NoUuid => Some((
+                "Wave listed the repository without its UUID".to_owned(),
+                true,
+            )),
             RepoSearch::Absent | RepoSearch::Unfinished => {
                 match self.repo_from_issues(program_id, repo, 1)? {
                     RepoEvidence::Found => None,
-                    RepoEvidence::Budget => {
-                        Some("the request budget ran out before it was rechecked".to_owned())
-                    }
-                    RepoEvidence::Unknown(tried) => Some(format!(
-                        "Wave's repository search did not list it, and {tried}"
+                    RepoEvidence::Budget => budget(),
+                    RepoEvidence::Unknown(tried) => Some((
+                        format!("Wave's repository search did not list it, and {tried}"),
+                        true,
                     )),
                 }
             }
         };
         let current = self.store.repo_id(program_id, repo)?;
         if current.as_deref().is_some_and(|id| id != cached_id) {
-            return Ok((true, None));
+            return Ok(Recheck {
+                changed: true,
+                ..Recheck::default()
+            });
         }
-        Ok((
-            false,
-            why.map(|why| {
-                format!(
-                    "the listing under repository {repo}'s cached Wave UUID held none of its issues, and the UUID could not be rechecked: {why}; the result may be incomplete, so rerun later or with --fresh"
-                )
-            }),
-        ))
+        let Some((why, settled)) = why else {
+            return Ok(Recheck {
+                confirmed: true,
+                ..Recheck::default()
+            });
+        };
+        if settled {
+            self.store.save_repo_listing(
+                &attempt_key,
+                &serde_json::json!({ "repo": repo, "id": cached_id }),
+                now,
+            )?;
+        }
+        Ok(Recheck {
+            warning: Some(format!(
+                "the listing under repository {repo}'s cached Wave UUID held none of its issues, and the UUID could not be rechecked: {why}; the result may be incomplete. Confirm the UUID with `dwave issue show {repo}#N` (N: one of its issue numbers)"
+            )),
+            ..Recheck::default()
+        })
     }
 
     /// Searches the program's repositories for `repo` and caches the UUIDs
@@ -1912,25 +1972,31 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         };
         let mut found = self.lookup_pages(&query, repo, number, max_pages(self, &query))?;
-        if let (PageLookup::NoRepoIssues, Some(cached_id)) = (&found, &query.repo_id) {
+        if let (PageLookup::NoRepoIssues { complete }, Some(cached_id)) = (&found, &query.repo_id) {
             // The cached repository UUID may be stale: recheck it, then
-            // list under the current one, or else program-wide.
-            let (changed, warning) = self.recheck_repo_id(program_id, repo, cached_id)?;
-            program.warnings.extend(warning);
-            let retry = RemoteQuery {
-                repo_id: if changed {
-                    self.store.repo_id(program_id, repo)?
-                } else {
-                    None
-                },
-                ..query.clone()
+            // list under the current one, or else program-wide. A complete
+            // listing under a confirmed UUID already proves the absence.
+            let complete = *complete;
+            let recheck = self.recheck_repo_id(program_id, repo, cached_id, false)?;
+            program.warnings.extend(recheck.warning);
+            found = if recheck.confirmed && complete {
+                PageLookup::Absent
+            } else {
+                let retry = RemoteQuery {
+                    repo_id: if recheck.changed {
+                        self.store.repo_id(program_id, repo)?
+                    } else {
+                        None
+                    },
+                    ..query.clone()
+                };
+                self.lookup_pages(&retry, repo, number, max_pages(self, &retry))?
             };
-            found = self.lookup_pages(&retry, repo, number, max_pages(self, &retry))?;
         }
         match found {
             PageLookup::Found(issue) => return Ok(lookup_refresh(Some(issue), program)),
             PageLookup::Absent => return Ok(lookup_refresh(None, program)),
-            PageLookup::NoRepoIssues | PageLookup::Unsettled => {}
+            PageLookup::NoRepoIssues { .. } | PageLookup::Unsettled => {}
         }
         program.warnings.push(format!(
             "could not complete lookup for {repo}#{number}; use the Wave issue UUID or narrow to its Wave program"
@@ -1977,11 +2043,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     && issue["repo"]["id"].as_str() == query.repo_id.as_deref();
                 own_issues |= (same_repo || under_uuid) && same_program;
                 if same_repo && same_program && github_issue_number(&issue) == Some(number) {
-                    self.store.upsert_issue_for_program(
-                        &issue,
-                        Some(&query.program_id),
-                        Utc::now(),
-                    )?;
+                    let now = Utc::now();
+                    self.store
+                        .upsert_issue_for_program(&issue, Some(&query.program_id), now)?;
+                    // The issue carries its repository's current UUID.
+                    if let Some(id) = issue["repo"]["id"]
+                        .as_str()
+                        .or_else(|| issue["repoId"].as_str())
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.store.save_repo_id(&query.program_id, repo, id, now)?;
+                    }
                     return Ok(PageLookup::Found(issue));
                 }
             }
@@ -1992,10 +2064,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     // A repository listing without its issues may come from
                     // a stale UUID. One shorter than Wave's count, or
                     // without it, may have dropped the issue.
-                    if query.repo_id.is_some() && !own_issues {
-                        return Ok(PageLookup::NoRepoIssues);
-                    }
                     let complete = total.is_some_and(|total| listed.len() as u64 >= total);
+                    if query.repo_id.is_some() && !own_issues {
+                        return Ok(PageLookup::NoRepoIssues { complete });
+                    }
                     return Ok(if complete {
                         PageLookup::Absent
                     } else {
@@ -2073,7 +2145,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     /// Fetch what selects a never-synced scope, as a listing run does first:
     /// the program record when none is cached, then the `--repo` UUID. A
     /// failed program fetch becomes a warning; `false` then says the scope is
-    /// still unknown and cannot be probed.
+    /// still unknown and cannot be probed, as does a `--repo` that could be
+    /// neither resolved nor proven absent (its warning says so).
     fn resolve_scope(
         &mut self,
         slug: &str,
@@ -2099,8 +2172,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let calls = self.calls;
         let resolution = self.resolve_repo(&program_id, slug, filter, options.freshness);
         measured.repo_lookup = self.calls - calls;
-        warnings.extend(resolution?.warnings);
-        Ok(true)
+        let resolution = resolution?;
+        warnings.extend(resolution.warnings);
+        // A run lists nothing for an unresolved repository, so there is no
+        // scope to measure.
+        Ok(!resolution.unresolved)
     }
 
     /// Send the size probe of the explained scope and store its result, under
@@ -2594,7 +2670,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             partial = true;
             total_exact = false;
             warnings.push(format!(
-                "Wave counts {total} issues in this scope but its last full sync listed {listed}; its pages may have shifted during the sync, so results may miss issues; the next run retries the full sync when the request budget allows, or rerun with --full"
+                "Wave counts {total} issues in this scope but its last full sync listed {listed}; its pages may have shifted during the sync, so results may miss issues; a full sync after listing_ttl retries it when the request budget allows, or rerun with --full"
+            ));
+        }
+        if let Some((listed, total)) = state.short_accepted {
+            warnings.push(format!(
+                "Wave counts {total} issues in this scope but its last two full syncs both listed only {listed}; Wave's count appears to exceed the issues it serves, so the listing is taken as complete"
             ));
         }
 
@@ -2609,8 +2690,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             options.freshness == Freshness::Offline,
         ) {
             let repo = filter.repos[0].clone();
-            let (changed, warning) = self.recheck_repo_id(program_id, &repo, &cached_id)?;
-            if changed {
+            let recheck = self.recheck_repo_id(program_id, &repo, &cached_id, true)?;
+            if recheck.changed {
                 let mut listing =
                     self.list_with_program(program_slug, resolved_program, filter, options, None)?;
                 listing.warnings.splice(0..0, warnings);
@@ -2619,11 +2700,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 ));
                 return Ok(listing);
             }
-            if let Some(warning) = warning {
+            if let Some(warning) = recheck.warning {
                 partial = true;
                 total_exact = false;
                 warnings.push(warning);
             }
+            warnings.extend(recheck.note);
         }
 
         if partial
@@ -3328,11 +3410,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if end_of_overlap {
             page.data.clear();
         }
+        let served = page.data.len();
         page.data.retain(|issue| {
             issue["waveProgramId"]
                 .as_str()
                 .is_none_or(|program| program == remote.program_id)
         });
+        run.dropped += (served - page.data.len()) as u64;
         let newest = page
             .data
             .iter()
@@ -3359,18 +3443,33 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if next.is_none() {
             if run.kind != ScanKind::Incremental {
                 // A scan that ends short of Wave's count missed issues,
-                // perhaps because its pages shifted during the scan.
-                state.short = match state.total {
+                // perhaps because its pages shifted during the scan. Rows
+                // of other programs count, as Wave's count includes them.
+                let short = match state.total {
                     Some(total) => {
                         let ids = page
                             .data
                             .iter()
                             .map(record_id)
                             .collect::<Result<Vec<_>>>()?;
-                        let listed = self.store.scope_member_count(key, generation, &ids)?;
+                        let listed =
+                            self.store.scope_member_count(key, generation, &ids)? + run.dropped;
                         (listed < total).then_some((listed, total))
                     }
                     None => None,
+                };
+                // Short by as many issues as the short scan before it, the
+                // scan is taken as all Wave serves, so that a count Wave
+                // never meets neither defers discovery nor forces a full
+                // sync after every TTL.
+                let shortfall = |(listed, total): (u64, u64)| total - listed;
+                let repeated = short
+                    .zip(state.short.or(state.short_accepted))
+                    .is_some_and(|(now, before)| shortfall(now) == shortfall(before));
+                (state.short, state.short_accepted) = if repeated {
+                    (None, short)
+                } else {
+                    (short, None)
                 };
             }
             state.generation = generation;
@@ -3456,6 +3555,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 /// Version 1 (`wave-absent:`) records were also saved when Wave's fuzzy
 /// repository search missed a repository that is in the program, so they
 /// are never read.
+/// The record of a recheck of `repo`'s cached UUID that could not confirm it.
+fn recheck_key(program_id: &str, repo: &str) -> String {
+    format!("repo-recheck-v1:{program_id}:{}", repo.to_ascii_lowercase())
+}
+
 fn absence_key(program_id: &str, repo: &str, number: u64) -> String {
     format!(
         "wave-absent-v2:{program_id}:{}#{number}",

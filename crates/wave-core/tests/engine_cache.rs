@@ -5461,15 +5461,79 @@ fn issue_show_under_a_stale_repo_uuid_relists_under_the_current_one() -> Result<
 }
 
 #[test]
-fn issue_show_under_an_unconfirmed_repo_uuid_is_partial_not_absent() -> Result<()> {
+fn issue_show_under_a_reconfirmed_repo_uuid_settles_an_absence() -> Result<()> {
     let mut store = Store::memory()?;
     cache_repo_uuid(&mut store, "stale-id")?;
     let source = Fixture::new([
         Reply::Title("Issue title".into()),
         last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        // A complete listing under the UUID, without the issue.
         last_page(100, None, Some(0), Vec::new()),
-        // The repository search still names the same UUID, and the first
-        // page of the whole program is not all of it.
+        // The repository search still names the same UUID: the listing
+        // above is all of the repository's Wave issues, so no program-wide
+        // page is read.
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, "stale-id", 1, 0)],
+        ),
+    ]);
+    let lookup = Engine::new(&mut store, &source, recheck_config()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert!(lookup.data.is_none());
+    assert!(!lookup.partial, "{:?}", lookup.warnings);
+    assert!(
+        lookup
+            .warnings
+            .iter()
+            .all(|warning| !warning.starts_with("could not complete lookup")),
+        "{:?}",
+        lookup.warnings
+    );
+    assert_eq!(
+        source.repo_ids(),
+        [Some("stale-id".to_owned()), Some("stale-id".to_owned())]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_under_a_uuid_confirmed_within_the_listing_ttl_settles_an_absence() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, REPO_UUID)?;
+    let source = Fixture::new([
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        // Complete, and the UUID was learned just now: no recheck, and no
+        // program-wide page.
+        last_page(100, None, Some(0), Vec::new()),
+    ]);
+    let lookup = Engine::new(&mut store, &source, EngineConfig::default()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert!(lookup.data.is_none());
+    assert!(!lookup.partial, "{:?}", lookup.warnings);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_under_an_incomplete_listing_of_a_reconfirmed_uuid_is_not_absent() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, "stale-id")?;
+    let source = Fixture::new([
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        // Wave counts an issue under the UUID that its pages never show.
+        last_page(100, None, Some(1), Vec::new()),
         repos_reply(
             Some(REPO),
             1,
@@ -5494,11 +5558,47 @@ fn issue_show_under_an_unconfirmed_repo_uuid_is_partial_not_absent() -> Result<(
         "{:?}",
         lookup.warnings
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_under_an_unconfirmed_repo_uuid_is_partial_not_absent() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_repo_uuid(&mut store, "stale-id")?;
+    let source = Fixture::new([
+        Reply::Title("Issue title".into()),
+        last_page(20, Some("Issue title"), Some(0), Vec::new()),
+        last_page(100, None, Some(0), Vec::new()),
+        // Neither the repository search nor Wave's issues confirm the
+        // UUID, and the first page of the whole program is not all of it.
+        repos_reply(Some(REPO), 1, 100, false, vec![]),
+        search_page("repo", 0, vec![]),
+        page(100, None, Some("more"), 500, vec![other_repo_issue("x")]),
+        page(100, None, Some("more"), 500, vec![other_repo_issue("x")]),
+    ]);
+    let lookup = Engine::new(&mut store, &source, recheck_config()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert!(lookup.data.is_none());
+    assert!(lookup.partial);
+    assert!(
+        lookup
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("could not complete lookup for owner/repo#7")),
+        "{:?}",
+        lookup.warnings
+    );
     assert_eq!(
         source.repo_ids(),
         [
             Some("stale-id".to_owned()),
             Some("stale-id".to_owned()),
+            None,
+            None,
             None
         ]
     );

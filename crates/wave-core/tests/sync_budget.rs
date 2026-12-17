@@ -24,6 +24,9 @@ struct FakeWave {
     fail_at: Arc<Mutex<Option<u64>>>,
     /// End the listing after this many pages while still counting `pages`.
     served: Arc<Mutex<Option<u64>>>,
+    /// The first this many rows of the first page belong to another
+    /// program; Wave's count includes them.
+    foreign: Arc<Mutex<u64>>,
 }
 
 impl FakeWave {
@@ -33,7 +36,12 @@ impl FakeWave {
             requests: Arc::default(),
             fail_at: Arc::default(),
             served: Arc::default(),
+            foreign: Arc::default(),
         }
+    }
+
+    fn foreign(&self, rows: u64) {
+        *self.foreign.lock().unwrap() = rows;
     }
 
     fn serve(&self, pages: Option<u64>) {
@@ -56,12 +64,13 @@ impl FakeWave {
         };
         let limit: u64 = query("limit").unwrap().parse().unwrap();
         let page: u64 = query("cursor").map_or(0, |cursor| cursor.parse().unwrap());
+        let foreign = *self.foreign.lock().unwrap();
         let data: Vec<Value> = (0..limit)
             .map(|row| {
                 let number = page * 100 + row + 1;
                 json!({
                     "id": format!("issue-{number}"),
-                    "waveProgramId": PROGRAM_ID,
+                    "waveProgramId": if number <= foreign { "other-program" } else { PROGRAM_ID },
                     "title": format!("Issue {number}"),
                     "state": "open",
                     "points": 100,
@@ -347,5 +356,103 @@ fn a_full_sync_short_of_waves_count_is_never_published_as_complete() -> Result<(
     let again = list(&mut store, full)?;
     assert!(!again.partial && again.total_exact, "{:?}", again.warnings);
     assert_eq!(again.total, 300);
+    Ok(())
+}
+
+#[test]
+fn a_count_wave_never_meets_is_accepted_after_two_equal_shortfalls() -> Result<()> {
+    let transport = FakeWave::new(3);
+    let mut store = Store::memory()?;
+    let full = ListingOptions {
+        full: true,
+        ..sync_options()
+    };
+    let list = |store: &mut Store, options| {
+        let gateway = gateway(&transport, 50);
+        let source = HttpWaveSource::with_base_url(gateway, "https://wave.example/")?;
+        Engine::new(store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+            "stellar",
+            &available_filter(),
+            options,
+        )
+    };
+    // Wave counts 300 issues but its pages always end after 200.
+    transport.serve(Some(2));
+    let first = list(&mut store, sync_options())?;
+    assert!(first.partial && !first.total_exact, "{:?}", first.warnings);
+    assert!(
+        first.warnings.iter().any(|warning| warning.contains(
+            "a full sync after listing_ttl retries it when the request budget allows, or rerun with --full"
+        )),
+        "{:?}",
+        first.warnings
+    );
+
+    // The same shortfall again: the listing is all Wave serves.
+    let second = list(&mut store, full)?;
+    assert!(
+        !second.partial && second.total_exact,
+        "{:?}",
+        second.warnings
+    );
+    assert_eq!(second.total, 200);
+    assert!(
+        second.warnings.iter().any(|warning| warning.starts_with(
+            "Wave counts 300 issues in this scope but its last two full syncs both listed only 200"
+        )),
+        "{:?}",
+        second.warnings
+    );
+    let discovery = list(
+        &mut store,
+        ListingOptions {
+            new_since_last: true,
+            ..sync_options()
+        },
+    )?;
+    assert!(
+        discovery
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("deferred")),
+        "{:?}",
+        discovery.warnings
+    );
+
+    // A different shortfall is short again.
+    transport.serve(Some(1));
+    let third = list(&mut store, full)?;
+    assert!(third.partial && !third.total_exact, "{:?}", third.warnings);
+
+    // And a complete full sync clears it all.
+    transport.serve(None);
+    let complete = list(&mut store, full)?;
+    assert!(
+        !complete.partial && complete.total_exact,
+        "{:?}",
+        complete.warnings
+    );
+    assert!(complete.warnings.is_empty(), "{:?}", complete.warnings);
+    Ok(())
+}
+
+#[test]
+fn rows_of_other_programs_count_toward_waves_total() -> Result<()> {
+    let transport = FakeWave::new(3);
+    transport.foreign(5);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(gateway, "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let listing = Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+    assert!(
+        !listing.partial && listing.total_exact,
+        "{:?}",
+        listing.warnings
+    );
+    assert_eq!(listing.total, 295);
     Ok(())
 }
