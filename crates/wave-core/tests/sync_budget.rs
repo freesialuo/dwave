@@ -25,8 +25,11 @@ struct FakeWave {
     /// End the listing after this many pages while still counting `pages`.
     served: Arc<Mutex<Option<u64>>>,
     /// The first this many rows of the first page belong to another
-    /// program; Wave's count includes them.
+    /// program; Wave's count includes them once.
     foreign: Arc<Mutex<u64>>,
+    /// The first row of every page is one and the same row of another
+    /// program.
+    repeat_foreign: Arc<Mutex<bool>>,
 }
 
 impl FakeWave {
@@ -37,7 +40,12 @@ impl FakeWave {
             fail_at: Arc::default(),
             served: Arc::default(),
             foreign: Arc::default(),
+            repeat_foreign: Arc::default(),
         }
+    }
+
+    fn repeat_foreign(&self, on: bool) {
+        *self.repeat_foreign.lock().unwrap() = on;
     }
 
     fn foreign(&self, rows: u64) {
@@ -65,9 +73,21 @@ impl FakeWave {
         let limit: u64 = query("limit").unwrap().parse().unwrap();
         let page: u64 = query("cursor").map_or(0, |cursor| cursor.parse().unwrap());
         let foreign = *self.foreign.lock().unwrap();
+        let repeat_foreign = *self.repeat_foreign.lock().unwrap();
         let data: Vec<Value> = (0..limit)
             .map(|row| {
                 let number = page * 100 + row + 1;
+                if repeat_foreign && row == 0 {
+                    return json!({
+                        "id": "foreign-issue",
+                        "waveProgramId": "other-program",
+                        "title": "Another program's issue",
+                        "state": "open",
+                        "gitHubIssueNumber": 1,
+                        "repo": { "gitHubRepoFullName": "other/repo" },
+                        "updatedAt": "2026-12-01T00:00:00Z",
+                    });
+                }
                 json!({
                     "id": format!("issue-{number}"),
                     "waveProgramId": if number <= foreign { "other-program" } else { PROGRAM_ID },
@@ -454,5 +474,34 @@ fn rows_of_other_programs_count_toward_waves_total() -> Result<()> {
         listing.warnings
     );
     assert_eq!(listing.total, 295);
+    Ok(())
+}
+
+#[test]
+fn a_row_of_another_program_served_twice_counts_once() -> Result<()> {
+    // Every page serves the same row of another program, which Wave counts
+    // once: the sync is short of Wave's count by the rows it never served.
+    let transport = FakeWave::new(3);
+    transport.repeat_foreign(true);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(gateway, "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let listing = Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+    // 3 pages of 99 own rows plus 1 repeated foreign row: 298 distinct.
+    assert!(
+        listing.partial && !listing.total_exact,
+        "{:?}",
+        listing.warnings
+    );
+    assert!(
+        listing.warnings.iter().any(|warning| warning
+            .starts_with("Wave counts 300 issues in this scope but its last full sync listed 298")),
+        "{:?}",
+        listing.warnings
+    );
     Ok(())
 }

@@ -394,8 +394,9 @@ enum RepoEvidence {
     Found,
     /// Fewer requests are left than the lookup needs.
     Budget,
-    /// Not found; says what was tried.
-    Unknown(String),
+    /// Not found; says what was tried, and whether every probe answered
+    /// (a failed request proves nothing).
+    Unknown(String, bool),
 }
 
 /// What [`Engine::recheck_repo_id`] settled about a cached repository UUID.
@@ -1105,8 +1106,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         {
             return Ok(RepoResolution::default());
         }
-        if let Some(id) = self.store.cached_issue_repo_id(program_id, repo)? {
-            self.store.save_repo_id(program_id, repo, &id, Utc::now())?;
+        if let Some((id, served_at)) = self.store.cached_issue_repo_id(program_id, repo)? {
+            // Wave vouched for this UUID when it served the issue, not now:
+            // only a recent confirmation by Wave may settle an absence.
+            self.store.save_repo_id(program_id, repo, &id, served_at)?;
             return Ok(RepoResolution::default());
         }
         let slug = program_slug.trim().to_ascii_lowercase();
@@ -1149,7 +1152,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             RepoEvidence::Budget => {
                 "the request budget ran out before its Wave issues were searched".to_owned()
             }
-            RepoEvidence::Unknown(tried) => tried,
+            RepoEvidence::Unknown(tried, _) => tried,
         };
         Ok(RepoResolution {
             warnings: vec![unresolved_repo(repo, &slug, &why, &tried)],
@@ -1207,6 +1210,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             ..program_wide.clone()
         };
         let mut tried = Vec::new();
+        let mut answered = true;
         for (query, pages, what) in [
             (
                 &search,
@@ -1235,6 +1239,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     Ok(page) => page,
                     Err(error) => {
                         outcome = format!("{what} failed ({error:#})");
+                        answered = false;
                         break;
                     }
                 };
@@ -1262,7 +1267,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             tried.push(outcome);
         }
-        Ok(RepoEvidence::Unknown(tried.join(", and ")))
+        Ok(RepoEvidence::Unknown(tried.join(", and "), answered))
     }
 
     /// Confirms the cached UUID of a single `--repo` whose repository-scoped
@@ -1329,9 +1334,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 match self.repo_from_issues(program_id, repo, 1)? {
                     RepoEvidence::Found => None,
                     RepoEvidence::Budget => budget(),
-                    RepoEvidence::Unknown(tried) => Some((
+                    RepoEvidence::Unknown(tried, answered) => Some((
                         format!("Wave's repository search did not list it, and {tried}"),
-                        true,
+                        answered,
                     )),
                 }
             }
@@ -3410,13 +3415,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if end_of_overlap {
             page.data.clear();
         }
-        let served = page.data.len();
-        page.data.retain(|issue| {
-            issue["waveProgramId"]
-                .as_str()
-                .is_none_or(|program| program == remote.program_id)
-        });
-        run.dropped += (served - page.data.len()) as u64;
+        let (kept, dropped): (Vec<Value>, Vec<Value>) = std::mem::take(&mut page.data)
+            .into_iter()
+            .partition(|issue| {
+                issue["waveProgramId"]
+                    .as_str()
+                    .is_none_or(|program| program == remote.program_id)
+            });
+        page.data = kept;
+        // Counted by distinct ID, as the scope's own rows are.
+        run.dropped_ids.extend(
+            dropped
+                .iter()
+                .filter_map(|issue| record_id(issue).ok().map(str::to_owned)),
+        );
         let newest = page
             .data
             .iter()
@@ -3452,8 +3464,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                             .iter()
                             .map(record_id)
                             .collect::<Result<Vec<_>>>()?;
-                        let listed =
-                            self.store.scope_member_count(key, generation, &ids)? + run.dropped;
+                        let listed = self.store.scope_member_count(key, generation, &ids)?
+                            + run.dropped_ids.len() as u64;
                         (listed < total).then_some((listed, total))
                     }
                     None => None,

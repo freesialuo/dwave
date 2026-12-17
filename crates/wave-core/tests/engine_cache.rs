@@ -5420,6 +5420,106 @@ fn cache_repo_uuid(store: &mut Store, uuid: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Caches an issue of [`REPO`] under `uuid` as Wave served it two days ago.
+fn cache_old_issue(store: &mut Store, uuid: &str) -> Result<()> {
+    let mut old = issue("old", 1, false, RECENT);
+    old["repo"]["id"] = json!(uuid);
+    store.upsert_issue(&old, Utc::now() - TimeDelta::days(2))
+}
+
+#[test]
+fn a_uuid_copied_from_an_old_cached_issue_is_not_taken_as_confirmed() -> Result<()> {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("copied-uuid-{}-{unique}", std::process::id()))
+        .join("cache.db");
+    let mut store = Store::open(&path)?;
+    // Wave has since re-registered the repository under REPO_UUID. Only
+    // the old issue remembers the old UUID (its repository row was pruned),
+    // so the `--repo` lookup copies it from there.
+    cache_old_issue(&mut store, "old-id")?;
+    rusqlite::Connection::open(&path)?.execute("DELETE FROM repos", [])?;
+    let source = Fixture::new([
+        Reply::Program,
+        page(20, None, None, 0, Vec::new()),
+        repos_reply(
+            Some(REPO),
+            1,
+            100,
+            false,
+            vec![repo_record(REPO, REPO_UUID, 1, 0)],
+        ),
+        page(20, None, None, 1, vec![repo_issue("a", 5)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    // Within the listing TTL of the copy, the old UUID is still rechecked.
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert_eq!(ids(&listing), ["a"], "{:?}", listing.warnings);
+    assert_eq!(
+        source.repo_ids(),
+        [Some("old-id".to_owned()), Some(REPO_UUID.to_owned())]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_recheck_that_a_failed_request_cut_short_is_repeated() -> Result<()> {
+    let mut store = Store::memory()?;
+    cache_old_issue(&mut store, "stale-id")?;
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let failed_recheck = || {
+        [
+            repos_reply(Some(REPO), 1, 100, false, vec![]),
+            // Wave's issue search for the repository's name fails.
+            Reply::BeforeListing(Box::new(|| anyhow::bail!("HTTP 500 from Wave API"))),
+            page(100, None, None, 1, vec![other_repo_issue("x")]),
+        ]
+    };
+    let mut first = vec![Reply::Program, page(20, None, None, 0, Vec::new())];
+    first.extend(failed_recheck());
+    let source = Fixture::new(first);
+    let listing = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert!(listing.partial, "{:?}", listing.warnings);
+    source.complete();
+
+    // The cached listing is served, but the recheck was never settled, so
+    // it runs again and the result stays partial.
+    let source = Fixture::new(failed_recheck());
+    let again = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        ListingOptions::default(),
+    )?;
+    assert!(again.partial && !again.total_exact, "{:?}", again.warnings);
+    assert!(
+        again
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("could not be rechecked")),
+        "{:?}",
+        again.warnings
+    );
+    source.complete();
+    Ok(())
+}
+
 #[test]
 fn issue_show_under_a_stale_repo_uuid_relists_under_the_current_one() -> Result<()> {
     let mut store = Store::memory()?;

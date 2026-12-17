@@ -191,10 +191,10 @@ pub(crate) struct Scan {
     pub seen_cursors: BTreeSet<String>,
     pub fetched_at: Option<DateTime<Utc>>,
     pub high_water: Option<DateTime<Utc>>,
-    /// Rows of other programs that Wave served in this scan and that were
-    /// dropped; Wave's count includes them.
+    /// The distinct rows of other programs that Wave served in this scan
+    /// and that were dropped; Wave's count includes them.
     #[serde(default)]
-    pub dropped: u64,
+    pub dropped_ids: BTreeSet<String>,
 }
 
 impl Scan {
@@ -213,7 +213,7 @@ impl Scan {
             seen_cursors: BTreeSet::new(),
             fetched_at: None,
             high_water: None,
-            dropped: 0,
+            dropped_ids: BTreeSet::new(),
         }
     }
 }
@@ -697,25 +697,28 @@ impl Store {
     }
 
     /// The repository UUID recorded on the most recently cached Wave issue
-    /// of `name` in the program, for issues cached without being listed.
+    /// of `name` in the program, for issues cached without being listed,
+    /// and when Wave served that issue.
     pub(crate) fn cached_issue_repo_id(
         &self,
         program_id: &str,
         name: &str,
-    ) -> Result<Option<String>> {
-        Ok(self
+    ) -> Result<Option<(String, DateTime<Utc>)>> {
+        let row: Option<(String, i64)> = self
             .conn
             .query_row(
-                "SELECT coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId'))
+                "SELECT coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId')), fetched_at
                  FROM issues
                  WHERE repo_name = ?2 AND raw_json IS NOT NULL
                    AND (program_id = ?1 OR json_extract(raw_json, '$.waveProgramId') = ?1)
                    AND coalesce(json_extract(raw_json, '$.repo.id'), json_extract(raw_json, '$.repoId'), '') <> ''
                  ORDER BY fetched_at DESC, id ASC LIMIT 1",
                 params![program_id, name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        row.map(|(id, millis)| Ok((id, timestamp(millis)?)))
+            .transpose()
     }
 
     /// Record the UUID of one repository.
