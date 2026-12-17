@@ -256,13 +256,7 @@ fn title_search_fresh_restarts_a_budget_paused_scan_for_another_keyword() -> Res
             12,
             vec![titled("new-a", "Y")],
         ),
-        page(
-            100,
-            Some("new cursor"),
-            None,
-            12,
-            vec![titled("new-b", "Y")],
-        ),
+        page(100, Some("new cursor"), None, 2, vec![titled("new-b", "Y")]),
     ]);
     let tight = EngineConfig {
         max_requests: 2,
@@ -445,7 +439,7 @@ fn title_search_sees_another_connection_refresh_a_previously_matched_issue() -> 
             8,
             vec![titled("b", "needle")],
         ),
-        page(100, Some("three"), None, 8, vec![titled("c", "needle")]),
+        page(100, Some("three"), None, 3, vec![titled("c", "needle")]),
     ]);
     let filter = Filter {
         search: Some("needle".into()),
@@ -638,7 +632,7 @@ fn interrupted_full_sync_resumes_before_marking_departures_stale() -> Result<()>
             100,
             Some("resume-here"),
             None,
-            101,
+            2,
             vec![issue("c", 20, false, RECENT)],
         ),
     ]);
@@ -792,13 +786,7 @@ fn rerun_after_the_budget_error_does_not_probe_again() -> Result<()> {
             250,
             vec![issue("b", 1, false, RECENT)],
         ),
-        page(
-            100,
-            Some("p3"),
-            None,
-            250,
-            vec![issue("c", 1, false, RECENT)],
-        ),
+        page(100, Some("p3"), None, 3, vec![issue("c", 1, false, RECENT)]),
     ]);
     let filter = unassigned();
     let tight = EngineConfig {
@@ -1318,7 +1306,7 @@ fn learning_repo_id_does_not_restart_an_unfinished_scope() -> Result<()> {
         Reply::RepoBudget,
         page(1, None, None, 100, vec![matching.clone()]),
         page(100, None, Some("continue-broad"), 101, vec![matching]),
-        page(100, Some("continue-broad"), None, 101, vec![other]),
+        page(100, Some("continue-broad"), None, 2, vec![other]),
     ]);
     let filter = Filter {
         repos: vec![REPO.into()],
@@ -3459,7 +3447,7 @@ fn unfinished_or_stale_available_issue_scopes_are_reported_not_trusted() -> Resu
             100,
             Some("next"),
             None,
-            100,
+            2,
             vec![available_issue("b", REPO, Some(REPO_UUID), 50)],
         ),
         catalogue_page(
@@ -3685,7 +3673,7 @@ fn whole_set_listing_returns_every_match_across_pages() -> Result<()> {
             100,
             Some("page2"),
             None,
-            150,
+            4,
             vec![issue("c", 3, false, RECENT), issue("d", 4, false, RECENT)],
         ),
     ]);
@@ -3849,7 +3837,7 @@ fn budget_limited_whole_set_is_partial_and_says_how_much_is_cached() -> Result<(
             100,
             Some("resume-here"),
             None,
-            100,
+            3,
             vec![issue("c", 1, false, RECENT)],
         ),
     ]);
@@ -4047,7 +4035,7 @@ fn explain_measures_an_unsynced_scope_and_the_run_reuses_the_probe() -> Result<(
         Reply::Program,
         page(1, None, None, 150, rows[..1].to_vec()),
         page(100, None, Some("p2"), 150, rows[..1].to_vec()),
-        page(100, Some("p2"), None, 150, rows[1..].to_vec()),
+        page(100, Some("p2"), None, 2, rows[1..].to_vec()),
     ]);
     let filter = unassigned();
     let tight = EngineConfig {
@@ -4834,13 +4822,7 @@ fn title_search_pages_use_confirmed_matches_and_reuse_the_nonkeyword_cursor() ->
             200,
             vec![titled("b", "CARD reader")],
         ),
-        page(
-            100,
-            Some("three"),
-            None,
-            200,
-            vec![titled("c", "Unrelated")],
-        ),
+        page(100, Some("three"), None, 3, vec![titled("c", "Unrelated")]),
     ]);
     let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     let filter = Filter {
@@ -4882,7 +4864,7 @@ fn title_search_limited_by_budget_returns_only_proven_matches_then_resumes() -> 
             30,
             vec![titled("a", "XDR"), titled("b", "Other")],
         ),
-        page(100, Some("two"), None, 30, vec![titled("c", "Other")]),
+        page(100, Some("two"), None, 3, vec![titled("c", "Other")]),
     ]);
     let filter = Filter {
         search: Some("xdr".into()),

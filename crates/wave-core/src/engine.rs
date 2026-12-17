@@ -2321,7 +2321,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if state.run.is_some() && !replace_incremental {
             return NextSync::Resume;
         }
-        let auto_full = is_stale(state.full_at, self.config.full_interval, now)
+        let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
+            || state.short.is_some())
             && state
                 .estimated_requests
                 .is_none_or(|estimate| estimate < remaining);
@@ -2528,6 +2529,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         partial |= unread;
         let mut deferred = false;
         let mut total_exact = true;
+        if let Some((listed, total)) = state.short {
+            partial = true;
+            total_exact = false;
+            warnings.push(format!(
+                "Wave counts {total} issues in this scope but its last full sync listed {listed}; its pages may have shifted during the sync, so results may miss issues; the next run retries the full sync when the request budget allows, or rerun with --full"
+            ));
+        }
 
         // A repository-scoped listing without any issue of the repository
         // may come from a UUID Wave no longer uses: recheck it before an
@@ -3120,7 +3128,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .is_some_and(|run| run.kind == ScanKind::Incremental);
         if state.run.is_none() || replace_incremental {
             let mandatory_full = state.full_at.is_none() || options.full;
-            let auto_full = is_stale(state.full_at, self.config.full_interval, now)
+            // A full sync that ended short is retried whenever it fits.
+            let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
+                || state.short.is_some())
                 && state
                     .estimated_requests
                     .is_none_or(|estimate| estimate < self.remaining());
@@ -3281,10 +3291,27 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 bail!("Wave returned a repeated cursor for this scope");
             }
         }
-        if run.kind == ScanKind::Pass {
+        // An incremental scan reads a broader query, whose count is not the scope's.
+        if run.kind != ScanKind::Incremental {
             state.total = page.total.or(state.total);
         }
         if next.is_none() {
+            if run.kind != ScanKind::Incremental {
+                // A scan that ends short of Wave's count missed issues,
+                // perhaps because its pages shifted during the scan.
+                state.short = match state.total {
+                    Some(total) => {
+                        let ids = page
+                            .data
+                            .iter()
+                            .map(record_id)
+                            .collect::<Result<Vec<_>>>()?;
+                        let listed = self.store.scope_member_count(key, generation, &ids)?;
+                        (listed < total).then_some((listed, total))
+                    }
+                    None => None,
+                };
+            }
             state.generation = generation;
             state.as_of = if run.kind == ScanKind::Pass {
                 run.fetched_at

@@ -160,6 +160,11 @@ pub(crate) struct ScopeState {
     /// while this one is within the listing TTL.
     pub probed_at: Option<DateTime<Utc>>,
     pub run: Option<Scan>,
+    /// The issues read and Wave's count when the last full or passthrough
+    /// scan ended with fewer issues than Wave counted. Its rows stay visible
+    /// but never as a complete listing, and the generation before it is not
+    /// marked stale; the next complete full scan clears it.
+    pub short: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,7 +782,7 @@ impl Store {
         }
         // "Generation" holds the last completed replacement. Leave its membership
         // intact during a partial scan, and mark departures only on completion.
-        if state.run.is_none() && generation == state.generation {
+        if state.run.is_none() && generation == state.generation && state.short.is_none() {
             tx.execute(
                 "DELETE FROM scope_membership AS previous
                  WHERE previous.scope = ?1 AND previous.generation <> ?2
@@ -806,6 +811,24 @@ impl Store {
         let rows =
             statement.query_map(params![scope, generation], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// How many distinct issues generation `generation` of `scope` holds
+    /// once the issues `ids` join it.
+    pub(crate) fn scope_member_count(
+        &self,
+        scope: &str,
+        generation: i64,
+        ids: &[&str],
+    ) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM (
+                 SELECT issue_id FROM scope_membership WHERE scope = ?1 AND generation = ?2
+                 UNION SELECT value FROM json_each(?3))",
+            params![scope, generation, serde_json::to_string(ids)?],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
     }
 
     pub(crate) fn data_version(&self) -> Result<i64> {

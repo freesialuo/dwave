@@ -22,6 +22,8 @@ struct FakeWave {
     requests: Arc<Mutex<u64>>,
     /// Answer this page (by cursor) with HTTP 400, interrupting the sync.
     fail_at: Arc<Mutex<Option<u64>>>,
+    /// End the listing after this many pages while still counting `pages`.
+    served: Arc<Mutex<Option<u64>>>,
 }
 
 impl FakeWave {
@@ -30,7 +32,12 @@ impl FakeWave {
             pages,
             requests: Arc::default(),
             fail_at: Arc::default(),
+            served: Arc::default(),
         }
+    }
+
+    fn serve(&self, pages: Option<u64>) {
+        *self.served.lock().unwrap() = pages;
     }
 
     fn fail_at(&self, page: Option<u64>) {
@@ -67,7 +74,8 @@ impl FakeWave {
             })
             .collect();
         let next = page + 1;
-        let has_next = limit == 1 || next < self.pages;
+        let served = self.served.lock().unwrap().unwrap_or(self.pages);
+        let has_next = limit == 1 || next < served;
         json!({
             "data": data,
             "pagination": {
@@ -296,5 +304,48 @@ fn the_ceiling_bounds_the_shared_gateway_across_engines() -> Result<()> {
     );
     assert_eq!(gateway.remaining(), 6);
     assert_eq!(transport.requests(), 124);
+    Ok(())
+}
+
+#[test]
+fn a_full_sync_short_of_waves_count_is_never_published_as_complete() -> Result<()> {
+    let transport = FakeWave::new(3);
+    let mut store = Store::memory()?;
+    let full = ListingOptions {
+        full: true,
+        ..sync_options()
+    };
+    let list = |store: &mut Store, options| {
+        let gateway = gateway(&transport, 50);
+        let source = HttpWaveSource::with_base_url(gateway, "https://wave.example/")?;
+        Engine::new(store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+            "stellar",
+            &available_filter(),
+            options,
+        )
+    };
+    let complete = list(&mut store, sync_options())?;
+    assert!(!complete.partial && complete.total_exact);
+    assert_eq!(complete.total, 300);
+
+    // Wave counts 300 issues but its pages end after 200.
+    transport.serve(Some(2));
+    let short = list(&mut store, full)?;
+    assert!(short.partial && !short.total_exact, "{:?}", short.warnings);
+    assert_eq!(short.total, 200);
+    assert!(
+        short.warnings.iter().any(|warning| warning
+            .starts_with("Wave counts 300 issues in this scope but its last full sync listed 200")),
+        "{:?}",
+        short.warnings
+    );
+    // The issues the short sync missed are not marked as gone.
+    assert_eq!(store.stats()?.stale_memberships, 0);
+
+    // A full sync that reads Wave's count again is complete.
+    transport.serve(None);
+    let again = list(&mut store, full)?;
+    assert!(!again.partial && again.total_exact, "{:?}", again.warnings);
+    assert_eq!(again.total, 300);
     Ok(())
 }
