@@ -26,6 +26,7 @@ use reqwest::{header, Url};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::applications::{applicant, Comment};
 use crate::config::parse_duration;
@@ -50,6 +51,8 @@ const REST_COMMENT_PAGES: usize = 3;
 /// GitHub search returns at most 1,000 results: 10 pages of 100.
 const SEARCH_PAGES: usize = 10;
 const HOST: &str = "api.github.com";
+/// The last login seen; each token's own is kept under
+/// `applied:viewer:FINGERPRINT` (see [`token_fingerprint`]).
 const VIEWER_KEY: &str = "applied:viewer";
 const UNAUTHENTICATED: &str =
     "GitHub is unauthenticated (60 requests/hour, 10 searches/minute); set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to read the comments of 100 issues per request";
@@ -372,6 +375,17 @@ struct CachedRow {
     fetched_at: DateTime<Utc>,
 }
 
+/// What the cache knows of the current credential's login.
+enum Viewer {
+    /// Cached for this token, or the last login when there is no token.
+    Match(CachedRow),
+    /// Cached without a fingerprint, so its credential is unknown.
+    Legacy(CachedRow),
+    /// Only another token's login is cached.
+    Other,
+    None,
+}
+
 impl AppliedClient {
     /// `ttl` is how long a search, the token's login, and a comment read
     /// that found no application stay fresh. A found application stays
@@ -404,17 +418,48 @@ impl AppliedClient {
         self.token().is_some()
     }
 
-    /// The login cached for the token, if any, however old.
+    /// The login cached for the current credential, if any, however old.
     pub fn cached_login(&self, store: &Store) -> Result<Option<String>> {
-        Ok(read_row(store, VIEWER_KEY)?
-            .and_then(|row| row.body["login"].as_str().map(str::to_owned)))
+        Ok(match self.viewer(store)? {
+            Viewer::Match(row) | Viewer::Legacy(row) => viewer_login(&row),
+            Viewer::Other | Viewer::None => None,
+        })
+    }
+
+    /// The cached login of the current credential. With a token, the entry
+    /// kept under its fingerprint; failing that, the last login cached,
+    /// which is either another credential's ([`Viewer::Other`]) or one
+    /// cached before fingerprints were recorded ([`Viewer::Legacy`]).
+    /// Without a token, the last login cached, whoever it belongs to.
+    fn viewer(&self, store: &Store) -> Result<Viewer> {
+        let last = read_row(store, VIEWER_KEY)?.filter(|row| viewer_login(row).is_some());
+        let Some(token) = self.token() else {
+            return Ok(last.map_or(Viewer::None, Viewer::Match));
+        };
+        let fingerprint = token_fingerprint(token);
+        if let Some(row) =
+            read_row(store, &viewer_key(&fingerprint))?.filter(|row| viewer_login(row).is_some())
+        {
+            return Ok(Viewer::Match(row));
+        }
+        Ok(match last {
+            None => Viewer::None,
+            Some(row) => match row.body["token"].as_str() {
+                Some(known) if known != fingerprint => Viewer::Other,
+                Some(_) => Viewer::Match(row),
+                None => Viewer::Legacy(row),
+            },
+        })
     }
 
     /// The GitHub login to look for: `user` when given, else the token's
-    /// login (`GET /user`, cached for the TTL; offline, any cached one).
-    /// Without either there is nobody to look for, which is an error; it
-    /// suggests `--user LOGIN` only when `user_option` says the command has
-    /// that option.
+    /// login (`GET /user`, cached for the TTL under a fingerprint of the
+    /// token, so a switch of account is noticed at once). Offline, the
+    /// login cached for this token; one cached for another token is an
+    /// error, and without any token the last login cached serves. Without
+    /// either there is nobody to look for, which is an error; it suggests
+    /// `--user LOGIN` only when `user_option` says the command has that
+    /// option.
     pub fn login(
         &self,
         store: &Store,
@@ -427,13 +472,27 @@ impl AppliedClient {
             validate_login(user)?;
             return Ok(user.to_owned());
         }
-        let cached = read_row(store, VIEWER_KEY)?;
-        let cached_login = cached
-            .as_ref()
-            .and_then(|row| row.body["login"].as_str().map(str::to_owned));
-        let as_of = cached.as_ref().map(|row| row.fetched_at);
-        let refresh = cached_login.is_none() || freshness.allows_fetch(as_of, self.ttl, now);
+        let viewer = self.viewer(store)?;
+        let (cached_login, as_of) = match &viewer {
+            Viewer::Match(row) | Viewer::Legacy(row) => (viewer_login(row), Some(row.fetched_at)),
+            Viewer::Other | Viewer::None => (None, None),
+        };
+        // A login cached before fingerprints were recorded cannot be tied
+        // to this token: it is checked again online, and used offline.
+        let unverified = matches!(viewer, Viewer::Legacy(_)) && self.token().is_some();
+        let refresh =
+            cached_login.is_none() || unverified || freshness.allows_fetch(as_of, self.ttl, now);
         if !refresh || freshness == Freshness::Offline {
+            if matches!(viewer, Viewer::Other) {
+                bail!(
+                    "the cached GitHub login belongs to another GitHub token than the current one; {}",
+                    if user_option {
+                        "run once online to learn this token's login, or pass --user LOGIN"
+                    } else {
+                        "run once online to learn this token's login"
+                    }
+                );
+            }
             return cached_login.with_context(|| {
                 if user_option {
                     "no GitHub login is cached for offline use; pass --user LOGIN, or run once online with a GitHub token"
@@ -467,7 +526,7 @@ impl AppliedClient {
             }
         };
         let login = login.context("GitHub did not return a login for the token")?;
-        write_row(store, VIEWER_KEY, &json!({ "login": login }), now)?;
+        write_viewer(store, &login, Some(token), now)?;
         Ok(login)
     }
 
@@ -627,16 +686,17 @@ impl AppliedClient {
         now: DateTime<Utc>,
     ) -> Result<SearchCost> {
         let authenticated = self.authenticated();
-        let viewer = read_row(store, VIEWER_KEY)?;
-        let login = user.map(str::to_owned).or_else(|| {
-            viewer
-                .as_ref()
-                .and_then(|row| row.body["login"].as_str().map(str::to_owned))
-        });
+        let viewer = self.viewer(store)?;
+        let (known, as_of) = match &viewer {
+            Viewer::Match(row) | Viewer::Legacy(row) => (viewer_login(row), Some(row.fetched_at)),
+            Viewer::Other | Viewer::None => (None, None),
+        };
+        let login = user.map(str::to_owned).or(known);
         let identity = u64::from(
             user.is_none()
                 && authenticated
-                && freshness.allows_fetch(viewer.as_ref().map(|row| row.fetched_at), self.ttl, now)
+                && (matches!(viewer, Viewer::Legacy(_))
+                    || freshness.allows_fetch(as_of, self.ttl, now))
                 && freshness != Freshness::Offline,
         );
         let cached = match &login {
@@ -1188,11 +1248,59 @@ pub fn cache_applications(
     )
 }
 
-/// Records `login` as the token's GitHub login, as [`AppliedClient::login`]
-/// does.
-pub fn cache_login(store: &Store, login: &str, as_of: DateTime<Utc>) -> Result<()> {
+/// Records `login` as the GitHub login of `token`, as
+/// [`AppliedClient::login`] does: under a fingerprint of the token, and as
+/// the last login seen. Without a token it is recorded as the last login
+/// only, as versions before fingerprints did.
+pub fn cache_login(
+    store: &Store,
+    login: &str,
+    token: Option<&str>,
+    as_of: DateTime<Utc>,
+) -> Result<()> {
     validate_login(login)?;
-    write_row(store, VIEWER_KEY, &json!({ "login": login }), as_of)
+    write_viewer(store, login, token, as_of)
+}
+
+/// A non-secret fingerprint of a GitHub token: the first 16 hex digits of
+/// its SHA-256. The token itself is never stored.
+pub fn token_fingerprint(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn viewer_key(fingerprint: &str) -> String {
+    format!("{VIEWER_KEY}:{fingerprint}")
+}
+
+fn viewer_login(row: &CachedRow) -> Option<String> {
+    row.body["login"].as_str().map(str::to_owned)
+}
+
+fn write_viewer(
+    store: &Store,
+    login: &str,
+    token: Option<&str>,
+    as_of: DateTime<Utc>,
+) -> Result<()> {
+    let fingerprint = token.map(token_fingerprint);
+    if let Some(fingerprint) = &fingerprint {
+        write_row(
+            store,
+            &viewer_key(fingerprint),
+            &json!({ "login": login }),
+            as_of,
+        )?;
+    }
+    write_row(
+        store,
+        VIEWER_KEY,
+        &json!({ "login": login, "token": fingerprint }),
+        as_of,
+    )
 }
 
 fn read_search(store: &Store, key: &str) -> Result<Option<(CachedSearch, DateTime<Utc>)>> {
@@ -1774,6 +1882,130 @@ mod tests {
                 .unwrap_err();
             assert!(!format!("{error}").contains("--user"), "{error}");
         }
+    }
+
+    fn user_response(login: &str) -> Exchange {
+        let body = json!({ "login": login });
+        ("https://api.github.com/user", 200, None, body)
+    }
+
+    #[test]
+    fn a_switched_token_learns_its_own_login_at_once() {
+        let store = Store::memory().unwrap();
+        let (first, _) = scripted(1, Some("token-a"), vec![user_response("account-a")]);
+        assert_eq!(
+            first
+                .login(&store, None, false, Freshness::Default, now())
+                .unwrap(),
+            "account-a"
+        );
+        // Within the TTL another token is asked about, not given the first
+        // one's login.
+        let (second, _) = scripted(1, Some("token-b"), vec![user_response("account-b")]);
+        assert_eq!(
+            second
+                .login(&store, None, false, Freshness::Default, now())
+                .unwrap(),
+            "account-b"
+        );
+        assert_eq!(second.gateway.metrics().requests, 1);
+        // Switching back costs nothing: each token keeps its own entry.
+        let (back, _) = scripted(1, Some("token-a"), vec![]);
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            assert_eq!(
+                back.login(&store, None, false, freshness, now()).unwrap(),
+                "account-a"
+            );
+        }
+        assert_eq!(
+            back.cached_login(&store).unwrap().as_deref(),
+            Some("account-a")
+        );
+        assert_eq!(back.gateway.metrics().requests, 0);
+        // The token is never stored, only its fingerprint.
+        let stored: Vec<String> = store
+            .conn
+            .prepare("SELECT url || body FROM github_cache")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(stored
+            .iter()
+            .all(|row| !row.contains("token-a") && !row.contains("token-b")));
+        assert!(stored
+            .iter()
+            .any(|row| row.contains(&token_fingerprint("token-b"))));
+        assert_eq!(token_fingerprint("token-a").len(), 16);
+    }
+
+    #[test]
+    fn offline_a_new_token_does_not_take_another_token_s_login() {
+        let store = Store::memory().unwrap();
+        cache_login(&store, "account-a", Some("token-a"), now()).unwrap();
+        let (other, _) = scripted(1, Some("token-b"), vec![]);
+        for user_option in [true, false] {
+            let error = other
+                .login(&store, None, user_option, Freshness::Offline, now())
+                .unwrap_err();
+            let message = format!("{error}");
+            assert!(message.contains("another GitHub token"), "{message}");
+            assert_eq!(message.contains("--user LOGIN"), user_option, "{message}");
+        }
+        assert_eq!(other.cached_login(&store).unwrap(), None);
+        let cost = other
+            .search_cost(&store, None, Freshness::Default, now())
+            .unwrap();
+        assert_eq!((cost.identity, cost.login_known), (1, false));
+        // Without any token the last login cached still serves offline and
+        // online, as before.
+        let (none, _) = scripted(1, None, vec![]);
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            assert_eq!(
+                none.login(&store, None, false, freshness, now()).unwrap(),
+                "account-a"
+            );
+        }
+        assert_eq!(other.gateway.metrics().requests, 0);
+        assert_eq!(none.gateway.metrics().requests, 0);
+    }
+
+    #[test]
+    fn a_login_cached_without_a_fingerprint_is_checked_once_online() {
+        let store = Store::memory().unwrap();
+        cache_login(&store, "account-a", None, now()).unwrap();
+        // Offline it cannot be tied to a token, so it serves as before.
+        let (offline, _) = scripted(1, Some("token-b"), vec![]);
+        assert_eq!(
+            offline
+                .login(&store, None, false, Freshness::Offline, now())
+                .unwrap(),
+            "account-a"
+        );
+        assert_eq!(
+            offline
+                .search_cost(&store, None, Freshness::Default, now())
+                .unwrap()
+                .identity,
+            1
+        );
+        // Online, even within the TTL, the token's login is read and kept.
+        let (online, _) = scripted(1, Some("token-b"), vec![user_response("account-b")]);
+        assert_eq!(
+            online
+                .login(&store, None, false, Freshness::Default, now())
+                .unwrap(),
+            "account-b"
+        );
+        let (again, _) = scripted(1, Some("token-b"), vec![]);
+        assert_eq!(
+            again
+                .login(&store, None, false, Freshness::Default, now())
+                .unwrap(),
+            "account-b"
+        );
+        assert_eq!(again.gateway.metrics().requests, 0);
     }
 
     #[test]

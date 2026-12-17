@@ -166,7 +166,7 @@ fn seeded(name: &str) -> Fixture {
         .unwrap();
     engine.waves("stellar-id", Freshness::Default).unwrap();
     let now = Utc::now();
-    cache_login(&store, LOGIN, now).unwrap();
+    cache_login(&store, LOGIN, Some("fixture-token"), now).unwrap();
     cache_applications(
         &store,
         LOGIN,
