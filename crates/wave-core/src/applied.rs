@@ -936,6 +936,7 @@ impl AppliedClient {
                         CommentCheck::NotApplied
                     }
                     Some(None) => {
+                        batch.partial = true;
                         batch.warnings.push(format!(
                             "{repo}#{number} has more than {COMMENTS_PER_PAGE} comments; only the first {COMMENTS_PER_PAGE} were read for an application"
                         ));
@@ -977,6 +978,7 @@ impl AppliedClient {
                 return CommentCheck::Unknown;
             }
             if pages == REST_COMMENT_PAGES || !safe_comments_url(&url) {
+                batch.partial = true;
                 batch.warnings.push(format!(
                     "{repo}#{number} has more than {} comments; only the first ones were read for an application",
                     REST_COMMENT_PAGES as u32 * COMMENTS_PER_PAGE
@@ -2150,7 +2152,9 @@ mod tests {
                 CommentCheck::NotApplied,
             ]
         );
-        assert!(!batch.partial, "{:?}", batch.warnings);
+        // #3 has more comments than one page holds, so it stays unknown and
+        // the batch is incomplete.
+        assert!(batch.partial, "{:?}", batch.warnings);
         assert_eq!(client.gateway.metrics().requests, 1);
         let body = &posted.lock().unwrap()[0];
         assert_eq!(
@@ -2244,5 +2248,93 @@ mod tests {
             "{:?}",
             batch.warnings
         );
+    }
+
+    #[test]
+    fn a_graphql_comment_page_without_an_application_but_with_more_pages_is_partial() {
+        let store = Store::memory().unwrap();
+        let data = json!({"data": {"r0": {
+            "i1": {"comments": {"pageInfo": {"hasNextPage": true}, "nodes": [
+                {"author": {"login": "someone-else"}, "body": "@someone-else has applied to work on this issue", "createdAt": "2026-12-03T00:00:00Z"}
+            ]}},
+        }}});
+        let (client, _) = scripted(
+            1,
+            Some("fixture-token"),
+            vec![("https://api.github.com/graphql", 200, None, data)],
+        );
+        let issues: Vec<(String, u64)> = vec![("o/r".into(), 1)];
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(batch.results, [CommentCheck::Unknown]);
+        assert!(batch.partial, "{:?}", batch.warnings);
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("has more than 100 comments")),
+            "{:?}",
+            batch.warnings
+        );
+        // An unknown answer is not cached.
+        assert_eq!(cached_comment_check(&store, LOGIN, "o/r", 1).unwrap(), None);
+    }
+
+    #[test]
+    fn rest_comments_past_the_page_limit_without_an_application_are_partial() {
+        let store = Store::memory().unwrap();
+        let other = json!([{"user": {"login": "someone-else"}, "body": "hello", "created_at": "2026-12-03T00:00:00Z"}]);
+        let page = [
+            Some(
+                r#"<https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=2>; rel="next""#,
+            ),
+            Some(
+                r#"<https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=3>; rel="next""#,
+            ),
+            Some(
+                r#"<https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=4>; rel="next""#,
+            ),
+        ];
+        let (client, _) = scripted(
+            10,
+            None,
+            vec![
+                (
+                    "https://api.github.com/repos/o/r/issues/1/comments?per_page=100",
+                    200,
+                    page[0],
+                    other.clone(),
+                ),
+                (
+                    "https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=2",
+                    200,
+                    page[1],
+                    other.clone(),
+                ),
+                (
+                    "https://api.github.com/repos/o/r/issues/1/comments?per_page=100&page=3",
+                    200,
+                    page[2],
+                    other,
+                ),
+            ],
+        );
+        let issues: Vec<(String, u64)> = vec![("o/r".into(), 1)];
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(batch.results, [CommentCheck::Unknown]);
+        assert!(batch.partial, "{:?}", batch.warnings);
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("has more than 300 comments")),
+            "{:?}",
+            batch.warnings
+        );
+        assert_eq!(client.gateway.metrics().requests, 3);
+        assert_eq!(cached_comment_check(&store, LOGIN, "o/r", 1).unwrap(), None);
     }
 }
