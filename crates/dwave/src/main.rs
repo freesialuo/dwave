@@ -1849,33 +1849,49 @@ mod tests {
         (report, app.gateway.metrics().requests)
     }
 
+    /// The Wave record of o/r#`number`.
+    fn wave_issue(number: u64) -> Value {
+        json!({
+            "id": format!("wave-{number}"), "state": "open", "points": 50 * number,
+            "title": format!("Issue {number}"),
+            "waveProgramId": "program-id", "gitHubIssueNumber": number,
+            "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"},
+        })
+    }
+
+    const WAVE_PROGRAM: &str = "https://wave-api.drips.network/api/wave-programs/stellar";
+    const WAVE_REPOS: &str = "https://wave-api.drips.network/api/wave-programs/program-id/repos";
+    const WAVE_ISSUES: &str = "https://wave-api.drips.network/api/issues?waveProgramId=program-id";
+
+    fn wave_page(data: Vec<Value>) -> Value {
+        let total = data.len();
+        json!({"data": data, "pagination": {"hasNextPage": false, "nextCursor": null, "total": total}})
+    }
+
+    fn no_repos() -> Value {
+        json!({"data": [], "pagination": {"hasNextPage": false, "total": 0}})
+    }
+
+    /// Wave's answers when the repository search finds o/r but not
+    /// gone/repo, whose issue #3 is then looked up by its GitHub title and
+    /// in the program's only page of issues.
     fn wave_answers() -> Vec<(&'static str, Value)> {
-        let issue = |number: u64| {
-            json!({
-                "id": format!("wave-{number}"), "state": "open", "points": 50 * number,
-                "waveProgramId": "program-id", "gitHubIssueNumber": number,
-                "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"},
-            })
-        };
         vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
             (
-                "https://wave-api.drips.network/api/wave-programs/stellar",
-                json!({"id": "program-id", "slug": "stellar"}),
-            ),
-            (
-                "https://wave-api.drips.network/api/wave-programs/program-id/repos",
+                WAVE_REPOS,
                 json!({"data": [{"id": "record", "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"}}],
                        "pagination": {"hasNextPage": false, "total": 1}}),
             ),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
+            (WAVE_REPOS, no_repos()),
             (
-                "https://wave-api.drips.network/api/issues?waveProgramId=program-id",
-                json!({"data": [issue(2), issue(1)],
-                       "pagination": {"hasNextPage": false, "nextCursor": null, "total": 2}}),
+                "https://api.github.com/repos/gone/repo/issues/3",
+                json!({"number": 3, "title": "Gone issue"}),
             ),
-            (
-                "https://wave-api.drips.network/api/wave-programs/program-id/repos",
-                json!({"data": [], "pagination": {"hasNextPage": false, "total": 0}}),
-            ),
+            // The search by title, then the program's issues.
+            (WAVE_ISSUES, wave_page(Vec::new())),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
         ]
     }
 
@@ -1898,9 +1914,61 @@ mod tests {
         );
         assert!(!report.meta.partial, "{:?}", report.meta.warnings);
         assert_eq!(report.meta.warnings, Vec::<String>::new());
-        // The program, one search and one listing for o/r, one search for
-        // gone/repo: no request per issue.
-        assert_eq!(requests, 4);
+        // The program, one search and one listing for o/r; for gone/repo,
+        // a search that misses it, its GitHub title, a Wave search by that
+        // title, and the program's issues, which lack it.
+        assert_eq!(requests, 7);
+    }
+
+    #[test]
+    fn applied_finds_the_issues_of_a_repository_the_search_misses() {
+        let config = Config::default();
+        // Wave's fuzzy repository search lists neither repository.
+        let answers = vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (WAVE_REPOS, no_repos()),
+            (
+                "https://api.github.com/repos/o/r/issues/1",
+                json!({"number": 1, "title": "Issue 1"}),
+            ),
+            // The search by title finds o/r#1, whose record carries the
+            // repository's UUID, so o/r#2 comes from its listing.
+            (WAVE_ISSUES, wave_page(vec![wave_issue(1)])),
+            (WAVE_ISSUES, wave_page(vec![wave_issue(2), wave_issue(1)])),
+            (WAVE_REPOS, no_repos()),
+            (
+                "https://api.github.com/repos/gone/repo/issues/3",
+                json!({"number": 3, "title": "Gone issue"}),
+            ),
+            (WAVE_ISSUES, wave_page(Vec::new())),
+            // The program has more issues than this page: #3 is unsettled.
+            (
+                WAVE_ISSUES,
+                json!({"data": [wave_issue(2), wave_issue(1)],
+                       "pagination": {"hasNextPage": true, "nextCursor": "next", "total": 500}}),
+            ),
+        ];
+        let (report, requests) =
+            applied_through_wave(&config, 20, FakeGitHub::new(answers, vec![]));
+        let rows = report.data.as_array().unwrap();
+        let by_number = |number: u64| rows.iter().find(|row| row["number"] == number).unwrap();
+        assert_eq!(
+            (&by_number(1)["wave_lookup"], &by_number(1)["wave_id"]),
+            (&json!("fetched"), &json!("wave-1"))
+        );
+        assert_eq!(
+            (&by_number(2)["wave_lookup"], &by_number(2)["points"]),
+            (&json!("fetched"), &json!(100))
+        );
+        assert_eq!(by_number(3)["wave_lookup"], "error");
+        let warnings = report.meta.warnings.join("\n");
+        assert!(
+            warnings.contains("could not find gone/repo#3 on Wave")
+                && warnings.contains("`dwave issue show gone/repo#3`"),
+            "{warnings}"
+        );
+        assert!(report.meta.partial);
+        assert_eq!(requests, 9);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use wave_core::engine::{Engine, EngineConfig, Freshness, WaveLookup};
 use wave_core::source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource};
 use wave_core::store::Store;
@@ -12,13 +14,22 @@ use wave_core::store::Store;
 const PROGRAM: &str = "program-id";
 
 /// Repository `org/alpha` (UUID `alpha-id`) holds Wave issues #1 and #2,
-/// one per page; `org/beta` (`beta-id`) holds #7. `elsewhere/repo` is not
-/// in the program. Every request is recorded.
+/// one per page; `org/beta` (`beta-id`) holds #7; `org/hidden`
+/// (`hidden-id`) holds #4 and #5 but Wave's repository search never lists
+/// it. `elsewhere/repo` is not in the program. Every Wave issue is titled
+/// `Issue N`, as on GitHub. Every request is recorded.
 #[derive(Default)]
 struct Source {
     requests: RefCell<Vec<String>>,
-    /// Wave issues missing from the listing, as if removed from Wave.
+    /// Wave issues missing from the listings, as if removed from Wave.
     removed: Vec<u64>,
+    /// The program has more issues than one page holds.
+    big: bool,
+    /// The repository search gives `org/alpha` an outdated UUID, whose
+    /// listing is empty.
+    stale: bool,
+    /// The listing of `org/beta` counts more issues than it returns.
+    short: bool,
 }
 
 fn wave_issue(repo: &str, repo_id: &str, number: u64) -> Value {
@@ -38,6 +49,28 @@ impl Source {
     fn count(&self) -> usize {
         self.requests.borrow().len()
     }
+
+    fn kept(&self, issues: Vec<Value>) -> Vec<Value> {
+        issues
+            .into_iter()
+            .filter(|issue| {
+                !self
+                    .removed
+                    .contains(&issue["gitHubIssueNumber"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    /// Every Wave issue of the program.
+    fn program_issues(&self) -> Vec<Value> {
+        self.kept(vec![
+            wave_issue("org/alpha", "alpha-id", 1),
+            wave_issue("org/alpha", "alpha-id", 2),
+            wave_issue("org/beta", "beta-id", 7),
+            wave_issue("org/hidden", "hidden-id", 4),
+            wave_issue("org/hidden", "hidden-id", 5),
+        ])
+    }
 }
 
 impl WaveSource for Source {
@@ -51,39 +84,80 @@ impl WaveSource for Source {
     }
 
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>> {
-        let repo_id = query.repo_id.clone().expect("listings are per repository");
         assert_eq!(query.state, None, "every state is listed");
+        assert_eq!(query.program_id, PROGRAM);
+        let Some(repo_id) = query.repo_id.clone() else {
+            if let Some(title) = &query.search {
+                // Wave's search by title: fuzzy, so it can return another
+                // repository's issue with the same number.
+                self.requests.borrow_mut().push(format!("search {title}"));
+                let data = self
+                    .program_issues()
+                    .into_iter()
+                    .filter(|issue| issue["title"] == *title)
+                    .collect();
+                return Ok(Page {
+                    data,
+                    total: None,
+                    next_cursor: None,
+                });
+            }
+            self.requests
+                .borrow_mut()
+                .push(format!("program issues {cursor:?}"));
+            assert_eq!(cursor, None, "only the first page is read");
+            let data = self.program_issues();
+            return Ok(Page {
+                total: Some(if self.big { 500 } else { data.len() as u64 }),
+                data,
+                next_cursor: self.big.then(|| "next".to_owned()),
+            });
+        };
         self.requests
             .borrow_mut()
             .push(format!("issues {repo_id} {cursor:?}"));
-        let keep = |issue: &Value| {
-            !self
-                .removed
-                .contains(&issue["gitHubIssueNumber"].as_u64().unwrap())
-        };
-        let (data, next_cursor) = match (repo_id.as_str(), cursor) {
-            ("alpha-id", None) => (vec![wave_issue("org/alpha", "alpha-id", 1)], Some("2")),
-            ("alpha-id", Some("2")) => (vec![wave_issue("org/alpha", "alpha-id", 2)], None),
-            ("beta-id", None) => (vec![wave_issue("org/beta", "beta-id", 7)], None),
+        let (data, next_cursor, total) = match (repo_id.as_str(), cursor) {
+            ("alpha-id", None) => (
+                vec![wave_issue("org/alpha", "alpha-id", 1)],
+                Some("2"),
+                None,
+            ),
+            ("alpha-id", Some("2")) => (vec![wave_issue("org/alpha", "alpha-id", 2)], None, None),
+            ("beta-id", None) => (
+                vec![wave_issue("org/beta", "beta-id", 7)],
+                None,
+                self.short.then_some(2),
+            ),
+            ("hidden-id", None) => (
+                vec![
+                    wave_issue("org/hidden", "hidden-id", 5),
+                    wave_issue("org/hidden", "hidden-id", 4),
+                ],
+                None,
+                Some(2),
+            ),
+            ("stale-id", None) => (Vec::new(), None, Some(0)),
             other => panic!("unexpected listing {other:?}"),
         };
         Ok(Page {
-            data: data.into_iter().filter(keep).collect(),
-            total: None,
+            data: self.kept(data),
+            total,
             next_cursor: next_cursor.map(str::to_owned),
         })
     }
 
     fn issue(&self, _: &str) -> Result<Option<Issue>> {
-        bail!("issues are looked up by repository")
+        bail!("issues are looked up by repository or reference")
     }
 
     fn program_repos(&self, program_id: &str, query: &RepoQuery) -> Result<Page<Value>> {
         assert_eq!(program_id, PROGRAM);
         let search = query.search.clone().unwrap_or_default();
         self.requests.borrow_mut().push(format!("repos {search}"));
-        // Wave's fuzzy search also returns near matches.
-        let data = [("org/alpha", "alpha-id"), ("org/beta", "beta-id")]
+        let alpha = if self.stale { "stale-id" } else { "alpha-id" };
+        // Wave's fuzzy search also returns near matches, and never
+        // org/hidden.
+        let data = [("org/alpha", alpha), ("org/beta", "beta-id")]
             .into_iter()
             .filter(|(name, _)| name.starts_with(search.split('/').next().unwrap()))
             .map(|(name, id)| json!({ "id": format!("record-{id}"), "repo": { "id": id, "gitHubRepoFullName": name } }))
@@ -93,6 +167,13 @@ impl WaveSource for Source {
             total: None,
             next_cursor: None,
         })
+    }
+
+    fn github_issue_title(&self, repo: &str, number: u64) -> Result<Option<String>> {
+        self.requests
+            .borrow_mut()
+            .push(format!("title {repo}#{number}"));
+        Ok(Some(format!("Issue {number}")))
     }
 }
 
@@ -139,6 +220,9 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
     assert_eq!(lookup.results[4].1.as_ref().unwrap()["points"], 70);
     // One program read, one repository search and the listing per
     // repository: org/alpha's two pages serve #1, #2 and the absent #99.
+    // The search misses elsewhere/repo, which proves nothing: its issue is
+    // looked up by title, then in the program's only page of issues, which
+    // lacks it.
     assert_eq!(
         source.requests(),
         [
@@ -147,6 +231,9 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
             "issues alpha-id None",
             "issues alpha-id Some(\"2\")",
             "repos elsewhere/repo",
+            "title elsewhere/repo#3",
+            "search Issue 3",
+            "program issues None",
             // The first search also listed org/beta, so its UUID is known.
             "issues beta-id None",
         ]
@@ -162,8 +249,188 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
         );
         assert_eq!(again.results[0].1, lookup.results[0].1);
     }
-    assert_eq!(source.count(), 6);
+    assert_eq!(source.count(), 9);
     assert!(store.cached_issue_by_github("org/alpha", 1)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_repository_the_search_misses_is_resolved_by_reference() -> Result<()> {
+    use WaveLookup::*;
+    // The program has one page of issues: #7 is proven absent from it.
+    let mut store = Store::memory()?;
+    let source = Source::default();
+    let wanted = references(&[("org/hidden", 7), ("org/hidden", 4), ("org/hidden", 5)]);
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [NotInWave, Fetched, Fetched]);
+    assert!(lookup.warnings.is_empty(), "{:?}", lookup.warnings);
+    assert_eq!(lookup.results[1].1.as_ref().unwrap()["id"], "wave-4");
+    assert_eq!(
+        source.requests(),
+        [
+            "program stellar",
+            "repos org/hidden",
+            // The title search returns org/beta#7, which is not org/hidden#7.
+            "title org/hidden#7",
+            "search Issue 7",
+            "program issues None",
+            // That page is all of the program, so it alone finds #4, which
+            // carries its repository's UUID: #5 comes from the listing.
+            "issues hidden-id None",
+        ]
+    );
+    assert!(store.cached_issue_by_github("org/hidden", 4)?.is_some());
+    assert!(store.cached_issue_by_github("org/hidden", 5)?.is_some());
+    let again = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Offline,
+    )?;
+    assert_eq!(kinds(&again), [NotInWave, Cached, Cached]);
+
+    // In a program with more issues than one page, nothing proves #7
+    // absent: it is an error that names the command to try, and the
+    // program's first page is read once.
+    let mut store = Store::memory()?;
+    let source = Source {
+        big: true,
+        ..Source::default()
+    };
+    let wanted = references(&[("org/hidden", 7), ("org/hidden", 8), ("org/hidden", 4)]);
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [Error, Error, Fetched]);
+    let warnings = lookup.warnings.join("\n");
+    assert!(
+        warnings.contains("could not find org/hidden#7 on Wave")
+            && warnings.contains("Wave's repository search did not list org/hidden")
+            && warnings.contains("`dwave issue show org/hidden#7`")
+            && warnings.contains("`dwave issue show org/hidden#8`"),
+        "{warnings}"
+    );
+    assert_eq!(
+        source
+            .requests()
+            .iter()
+            .filter(|request| request.starts_with("program issues"))
+            .count(),
+        1
+    );
+    assert!(store.cached_issue_by_github("org/hidden", 4)?.is_some());
+
+    // Out of budget, the reference lookup is skipped, not an error.
+    let mut store = Store::memory()?;
+    let source = Source::default();
+    let lookup = Engine::new(&mut store, &source, config(3)).issues_by_github(
+        "stellar",
+        &references(&[("org/hidden", 4), ("org/hidden", 5)]),
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [SkippedBudget, SkippedBudget]);
+    assert_eq!(source.requests(), ["program stellar", "repos org/hidden"]);
+    Ok(())
+}
+
+#[test]
+fn absences_recorded_from_a_repository_search_miss_are_not_trusted() -> Result<()> {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("old-absence-{}-{unique}", std::process::id()))
+        .join("cache.db");
+    let mut store = Store::open(&path)?;
+    let source = Source::default();
+    // Cache the program record.
+    Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/beta", 7)]),
+        Freshness::Default,
+    )?;
+    // A record an earlier version saved when the repository search missed
+    // org/hidden, which is in the program.
+    let now = chrono::Utc::now().timestamp_millis();
+    rusqlite::Connection::open(&path)?.execute(
+        "INSERT INTO repo_listings VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            format!("wave-absent:{PROGRAM}:org/hidden#4"),
+            json!({ "repo": "org/hidden", "number": 4 }).to_string(),
+            now,
+        ],
+    )?;
+    let wanted = references(&[("org/hidden", 4)]);
+    let offline = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Offline,
+    )?;
+    assert_eq!(kinds(&offline), [WaveLookup::SkippedOffline]);
+    let online = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&online), [WaveLookup::Fetched]);
+    assert_eq!(online.results[0].1.as_ref().unwrap()["id"], "wave-4");
+    Ok(())
+}
+
+#[test]
+fn a_listing_that_cannot_prove_absence_does_not() -> Result<()> {
+    use WaveLookup::*;
+    // The search gives org/alpha a UUID whose listing is empty: it says
+    // nothing about #99, and #1 is found by reference, which caches the
+    // repository's current UUID.
+    let mut store = Store::memory()?;
+    let source = Source {
+        big: true,
+        stale: true,
+        ..Source::default()
+    };
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/alpha", 99), ("org/alpha", 1)]),
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [Error, Fetched]);
+    assert!(
+        lookup
+            .warnings
+            .join("\n")
+            .contains("`dwave issue show org/alpha#99`"),
+        "{:?}",
+        lookup.warnings
+    );
+    let source = Source::default();
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/alpha", 99)]),
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [NotInWave]);
+    assert_eq!(
+        source.requests(),
+        ["issues alpha-id None", "issues alpha-id Some(\"2\")"]
+    );
+
+    // A listing shorter than Wave's own count proves nothing either.
+    let mut store = Store::memory()?;
+    let source = Source {
+        big: true,
+        short: true,
+        ..Source::default()
+    };
+    let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/beta", 8)]),
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [Error]);
     Ok(())
 }
 
@@ -214,17 +481,17 @@ fn offline_and_a_spent_budget_say_why_an_issue_was_not_looked_up() -> Result<()>
 #[test]
 fn fresh_relists_and_forgets_an_issue_removed_from_wave() -> Result<()> {
     let mut store = Store::memory()?;
-    let wanted = references(&[("org/beta", 7)]);
+    let wanted = references(&[("org/alpha", 2)]);
     let source = Source::default();
     Engine::new(&mut store, &source, config(50)).issues_by_github(
         "stellar",
         &wanted,
         Freshness::Default,
     )?;
-    assert!(store.cached_issue_by_github("org/beta", 7)?.is_some());
+    assert!(store.cached_issue_by_github("org/alpha", 2)?.is_some());
 
     let removed = Source {
-        removed: vec![7],
+        removed: vec![2],
         ..Source::default()
     };
     // Without --fresh the cached record answers.
@@ -245,11 +512,16 @@ fn fresh_relists_and_forgets_an_issue_removed_from_wave() -> Result<()> {
     assert_eq!(kinds(&fresh), [WaveLookup::NotInWave]);
     assert_eq!(
         removed.requests(),
-        ["program stellar", "issues beta-id None"]
+        [
+            "program stellar",
+            "issues alpha-id None",
+            "issues alpha-id Some(\"2\")"
+        ]
     );
-    assert!(store.cached_issue_by_github("org/beta", 7)?.is_none());
+    assert!(store.cached_issue_by_github("org/alpha", 2)?.is_none());
 
     // --fresh that cannot refresh keeps showing what is cached.
+    let wanted = references(&[("org/beta", 7)]);
     let mut store = Store::memory()?;
     Engine::new(&mut store, &source, config(50)).issues_by_github(
         "stellar",

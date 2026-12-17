@@ -753,8 +753,9 @@ fn applied_says_why_a_row_has_no_wave_details() {
         "{stderr}"
     );
 
-    // A lookup finds that other/repo is not in the program: the row says
-    // so, in JSON and in the WAVE ID column, and nothing is left to warn.
+    // A lookup finds that the program's issues, all on one page, lack
+    // other/repo#7: the row says so, in JSON and in the WAVE ID column, and
+    // nothing is left to warn.
     let mut store = fixture.store();
     let lookup = Engine::new(&mut store, &Source, EngineConfig::default())
         .issues_by_github("stellar", &[("other/repo".into(), 7)], Freshness::Default)
