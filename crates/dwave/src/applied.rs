@@ -295,15 +295,38 @@ impl App<'_> {
 
     /// Reads the comments of the listed issues the search did not list,
     /// and leaves out the ones the user applied to: search lags behind new
-    /// comments. Bounded by the rows given and the request budget.
+    /// comments. A `--github` check already read the last comments of each
+    /// issue (`github.applications`); where that settles it, no request is
+    /// made. Bounded by the rows given and the request budget.
     pub(crate) fn confirm_listed(
         &self,
         exclusion: &mut Exclusion,
         issues: Vec<Value>,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<Value>> {
-        let references: Vec<_> = issues.iter().filter_map(issue_reference).collect();
+        let mut issues = issues;
+        issues.retain(|issue| match checked_applicant(issue, &exclusion.login) {
+            Some(true) => {
+                exclusion.confirmed += 1;
+                if let Some((repo, number)) = issue_reference(issue) {
+                    exclusion.keys.insert(Exclusion::key(&repo, number));
+                }
+                false
+            }
+            _ => true,
+        });
+        let settled: Vec<bool> = issues
+            .iter()
+            .map(|issue| checked_applicant(issue, &exclusion.login) == Some(false))
+            .collect();
+        let references: Vec<_> = issues
+            .iter()
+            .zip(&settled)
+            .filter(|(_, settled)| !**settled)
+            .filter_map(|(issue, _)| issue_reference(issue))
+            .collect();
         if references.is_empty() {
+            Self::warn_confirmed(exclusion, warnings);
             return Ok(issues);
         }
         let client = self.applied_client()?;
@@ -317,8 +340,8 @@ impl App<'_> {
         warnings.extend(batch.warnings);
         let mut checks = references.into_iter().zip(batch.results);
         let mut kept = Vec::with_capacity(issues.len());
-        for issue in issues {
-            if issue_reference(&issue).is_none() {
+        for (issue, settled) in issues.into_iter().zip(settled) {
+            if settled || issue_reference(&issue).is_none() {
                 kept.push(issue);
                 continue;
             }
@@ -335,12 +358,7 @@ impl App<'_> {
                 }
             }
         }
-        if exclusion.confirmed > 0 {
-            warnings.push(format!(
-                "{} listed issue(s) were left out because their comments show your application, which GitHub search had not indexed yet; the page holds fewer rows",
-                exclusion.confirmed
-            ));
-        }
+        Self::warn_confirmed(exclusion, warnings);
         if exclusion.unconfirmed > 0 {
             warnings.push(format!(
                 "{} listed issue(s) could not be checked for an application made in the last few minutes (GitHub search lags behind new comments); see the other warnings",
@@ -348,6 +366,15 @@ impl App<'_> {
             ));
         }
         Ok(kept)
+    }
+
+    fn warn_confirmed(exclusion: &Exclusion, warnings: &mut Vec<String>) {
+        if exclusion.confirmed > 0 {
+            warnings.push(format!(
+                "{} listed issue(s) were left out because their comments show your application, which GitHub search had not indexed yet; the page holds fewer rows",
+                exclusion.confirmed
+            ));
+        }
     }
 
     /// Adds what `--exclude-applied` would spend to an explained plan:
@@ -435,6 +462,23 @@ impl App<'_> {
         }
         Ok(())
     }
+}
+
+/// What a `--github` check attached to the row says about `login`'s
+/// application: `Some(true)` when they are among the applicants of the
+/// comments it read, `Some(false)` when every comment was read and they are
+/// not, and `None` when it read none or only the most recent ones.
+fn checked_applicant(issue: &Value, login: &str) -> Option<bool> {
+    let applications = issue["github"].get("applications")?;
+    let applicants = applications["applicants"].as_array()?;
+    if applicants.iter().any(|applicant| {
+        applicant
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case(login))
+    }) {
+        return Some(true);
+    }
+    (applications["truncated"].as_bool() != Some(true)).then_some(false)
 }
 
 /// The GitHub login Wave shows as the issue's assigned applicant.

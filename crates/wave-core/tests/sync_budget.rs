@@ -1,0 +1,218 @@
+//! A first full sync larger than the default request budget, end to end
+//! through `HttpWaveSource` and the `Gateway` with a fake transport.
+
+use anyhow::Result;
+use reqwest::header::HeaderMap;
+use reqwest::Url;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use wave_core::engine::{Engine, EngineConfig, ListingOptions, AUTO_MAX_REQUESTS};
+use wave_core::gateway::{Gateway, GetRequest, HostPolicy, HttpResponse, HttpTransport};
+use wave_core::repos::available_filter;
+use wave_core::source::HttpWaveSource;
+use wave_core::store::Store;
+
+const PROGRAM_ID: &str = "program-id";
+
+/// Answers a program record and a scope of `pages` full issue pages.
+#[derive(Clone)]
+struct FakeWave {
+    pages: u64,
+    requests: Arc<Mutex<u64>>,
+}
+
+impl FakeWave {
+    fn new(pages: u64) -> Self {
+        Self {
+            pages,
+            requests: Arc::default(),
+        }
+    }
+
+    fn requests(&self) -> u64 {
+        *self.requests.lock().unwrap()
+    }
+
+    fn page(&self, url: &Url) -> Value {
+        let query = |key: &str| {
+            url.query_pairs()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.into_owned())
+        };
+        let limit: u64 = query("limit").unwrap().parse().unwrap();
+        let page: u64 = query("cursor").map_or(0, |cursor| cursor.parse().unwrap());
+        let data: Vec<Value> = (0..limit)
+            .map(|row| {
+                let number = page * 100 + row + 1;
+                json!({
+                    "id": format!("issue-{number}"),
+                    "waveProgramId": PROGRAM_ID,
+                    "title": format!("Issue {number}"),
+                    "state": "open",
+                    "points": 100,
+                    "assignedApplicant": null,
+                    "prLink": null,
+                    "gitHubIssueNumber": number,
+                    "repo": { "gitHubRepoFullName": "owner/repo" },
+                    "updatedAt": "2026-12-01T00:00:00Z",
+                })
+            })
+            .collect();
+        let next = page + 1;
+        let has_next = limit == 1 || next < self.pages;
+        json!({
+            "data": data,
+            "pagination": {
+                "total": self.pages * 100,
+                "hasNextPage": has_next,
+                "nextCursor": has_next.then(|| next.to_string()),
+            },
+        })
+    }
+}
+
+impl HttpTransport for FakeWave {
+    fn get(
+        &self,
+        _: &GetRequest,
+        url: &Url,
+        _: Duration,
+    ) -> std::result::Result<HttpResponse, wave_core::gateway::TransportError> {
+        *self.requests.lock().unwrap() += 1;
+        let body = if url.path().ends_with("/wave-programs/stellar") {
+            json!({ "id": PROGRAM_ID })
+        } else {
+            assert!(url.path().ends_with("/issues"), "unexpected {url}");
+            self.page(url)
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }
+}
+
+fn gateway(transport: &FakeWave, cap: u32) -> Arc<Gateway> {
+    Arc::new(
+        Gateway::with_transport(
+            cap,
+            HostPolicy {
+                rate_per_second: 1000.0,
+                burst: 1000,
+                retry_base: Duration::ZERO,
+                ..HostPolicy::default()
+            },
+            transport.clone(),
+        )
+        .unwrap(),
+    )
+}
+
+fn sync_options() -> ListingOptions {
+    ListingOptions {
+        sync: true,
+        limit: 1,
+        ..ListingOptions::default()
+    }
+}
+
+/// The CLI's engine config: the default budget of 50, raised by itself up
+/// to `ceiling` unless `--max-requests` was given.
+fn config(ceiling: Option<u64>) -> EngineConfig {
+    EngineConfig {
+        max_requests: 50,
+        auto_max_requests: ceiling,
+        ..EngineConfig::default()
+    }
+}
+
+#[test]
+fn a_first_full_sync_over_the_default_budget_raises_it_and_completes() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway), "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let listing = Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS))).list(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+
+    assert!(!listing.partial, "{:?}", listing.warnings);
+    assert_eq!(listing.total, 12_000);
+    // The program record, the size probe, and every page.
+    assert_eq!(transport.requests(), 122);
+    // 2 spent + 120 pages + 5% spare, rounded up to a multiple of ten.
+    assert_eq!(listing.plan.max_requests, 130);
+    assert_eq!(gateway.remaining(), 8);
+    assert_eq!(
+        listing.warnings,
+        ["this scope's full sync needs about 120 page requests, more than the 48 left in the request budget of 50; raised it to 130 for this run (pass --max-requests to cap it)"]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn an_explicit_max_requests_stays_a_strict_cap() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway), "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let error = Engine::new(&mut store, &source, config(None))
+        .list("stellar", &available_filter(), sync_options())
+        .unwrap_err();
+    assert!(
+        error.to_string().starts_with(
+            "scope needs about 120 page requests after the probe, with 48 remaining; rerun once with --max-requests 130"
+        ),
+        "{error}"
+    );
+    assert_eq!(transport.requests(), 2);
+    assert_eq!(gateway.remaining(), 48);
+    Ok(())
+}
+
+#[test]
+fn a_scope_beyond_the_ceiling_still_asks_for_max_requests() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway), "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let error = Engine::new(&mut store, &source, config(Some(100)))
+        .list("stellar", &available_filter(), sync_options())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("rerun once with --max-requests 130"),
+        "{error}"
+    );
+    assert_eq!(transport.requests(), 2);
+    Ok(())
+}
+
+#[test]
+fn explain_says_the_run_raises_its_own_budget() -> Result<()> {
+    let transport = FakeWave::new(120);
+    let gateway = gateway(&transport, 50);
+    let source = HttpWaveSource::with_base_url(Arc::clone(&gateway), "https://wave.example/")?;
+    let mut store = Store::memory()?;
+    let (plan, _) = Engine::new(&mut store, &source, config(Some(AUTO_MAX_REQUESTS)))
+        .explain_measured("stellar", &available_filter(), sync_options())?;
+    assert_eq!(plan.estimated_requests, Some(120));
+    assert_eq!(plan.suggested_max_requests, None);
+    assert_eq!(plan.auto_max_requests, Some(130));
+
+    // With an explicit cap the plan suggests a value instead.
+    let (plan, _) = Engine::new(&mut store, &source, config(None)).explain_measured(
+        "stellar",
+        &available_filter(),
+        sync_options(),
+    )?;
+    assert_eq!(plan.auto_max_requests, None);
+    assert_eq!(plan.suggested_max_requests, Some(130));
+    Ok(())
+}

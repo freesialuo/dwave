@@ -27,6 +27,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::applications::{applicant, Comment};
 use crate::config::parse_duration;
 use crate::engine::Freshness;
 use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpStatus};
@@ -34,7 +35,7 @@ use crate::github::github_token;
 use crate::store::Store;
 
 /// The text of the comment Drips posts from the applicant's account.
-pub const APPLIED_PHRASE: &str = "has applied to work on this issue";
+pub use crate::applications::APPLICATION_PHRASE as APPLIED_PHRASE;
 /// Drips assigns at most this many issues per organization to one
 /// contributor in one wave.
 pub const ORG_ASSIGNED_LIMIT: u64 = 4;
@@ -984,17 +985,25 @@ fn parse_search_item(item: &Value) -> Option<Application> {
 
 /// The time of `login`'s first application comment among `comments`, a
 /// REST array or GraphQL `nodes`: `Some(None)` when there is none, and
-/// `None` when `comments` is not a list of comments.
+/// `None` when `comments` is not a list of comments. Whether a comment is
+/// an application is [`crate::applications::applicant`]'s call.
 pub fn find_application(comments: &Value, login: &str) -> Option<Option<DateTime<Utc>>> {
     let comments = comments.as_array()?;
     Some(comments.iter().find_map(|comment| {
-        let author = comment["author"]["login"]
-            .as_str()
-            .or_else(|| comment["user"]["login"].as_str())?;
-        let body = comment["body"].as_str()?;
-        (author.eq_ignore_ascii_case(login) && body.to_lowercase().contains(APPLIED_PHRASE))
-            .then(|| time(&comment["createdAt"]).or_else(|| time(&comment["created_at"])))
-            .flatten()
+        let graphql = comment.get("author").is_some();
+        let comment_view = Comment {
+            author: if graphql {
+                comment["author"]["login"].as_str()
+            } else {
+                comment["user"]["login"].as_str()
+            },
+            bot: comment["author"]["__typename"] == "Bot" || comment["user"]["type"] == "Bot",
+            created_at: time(&comment["createdAt"]).or_else(|| time(&comment["created_at"])),
+            body: comment["body"].as_str().unwrap_or_default(),
+        };
+        applicant(&comment_view)
+            .filter(|author| author.eq_ignore_ascii_case(login))
+            .and(comment_view.created_at)
     }))
 }
 
@@ -1035,7 +1044,7 @@ fn comments_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
         selections.push('}');
     }
     let query = format!(
-        "query({}){{{selections}}} fragment C on Issue{{comments(first:{COMMENTS_PER_PAGE}){{pageInfo{{hasNextPage}} nodes{{author{{login}} body createdAt}}}}}}",
+        "query({}){{{selections}}} fragment C on Issue{{comments(first:{COMMENTS_PER_PAGE}){{pageInfo{{hasNextPage}} nodes{{author{{__typename login}} body createdAt}}}}}}",
         declared.join(",")
     );
     (json!({ "query": query, "variables": variables }), aliases)

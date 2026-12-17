@@ -120,6 +120,9 @@ pub trait WaveSource {
     fn remaining_requests(&self) -> Option<u64> {
         None
     }
+
+    /// Allow `extra` more requests than the source's own cap, if it has one.
+    fn extend_budget(&self, _extra: u64) {}
 }
 
 pub struct HttpWaveSource {
@@ -332,6 +335,11 @@ impl WaveSource for HttpWaveSource {
 
     fn remaining_requests(&self) -> Option<u64> {
         Some(self.gateway.remaining().into())
+    }
+
+    fn extend_budget(&self, extra: u64) {
+        self.gateway
+            .extend_cap(u32::try_from(extra).unwrap_or(u32::MAX));
     }
 }
 

@@ -538,3 +538,60 @@ fn presets_without_exclude_applied_still_parse() {
         .unwrap();
     assert!(old["filter"].get("exclude_applied").is_none());
 }
+
+#[test]
+fn a_github_check_supplies_the_applicants_without_reading_comments() {
+    use wave_core::{
+        applications::GhApplications,
+        github::{cache_status, GhIssueStatus},
+    };
+    let fixture = seeded("exclude-applied-github");
+    let store = fixture.store();
+    let now = Utc::now();
+    for number in 1..=5 {
+        let mut status = GhIssueStatus::new("org/project", "open", [], []);
+        // #3 shows the user's application among the comments GitHub read;
+        // the rest show none, and every comment was read.
+        let applicants = if number == 3 {
+            vec![LOGIN.to_owned()]
+        } else {
+            vec![]
+        };
+        status.applications = Some(Box::new(GhApplications {
+            count: applicants.len() as u64,
+            applicants,
+            latest_at: None,
+            truncated: false,
+        }));
+        cache_status(&store, "org/project", number, Some(&status), now).unwrap();
+    }
+    drop(store);
+    let out = envelope(
+        &fixture.run(&[
+            "--offline",
+            "--json",
+            "issues",
+            "--preset",
+            "unassigned",
+            "--github",
+            "--exclude-applied",
+        ]),
+        0,
+    );
+    let numbers: Vec<_> = out["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["gitHubIssueNumber"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [5, 1]);
+    let check = &out["meta"]["applied_check"];
+    assert_eq!(
+        (
+            &check["excluded"],
+            &check["confirmed"],
+            &check["unconfirmed"]
+        ),
+        (&json!(2), &json!(1), &json!(0))
+    );
+}
