@@ -146,6 +146,12 @@ fn application(repo: &str, number: u64, state: &str, assignees: &[&str]) -> Appl
 /// (pending), org/project#4 (assigned), other/repo#7 (closed, applied in
 /// November), and org/project#5, which the user only commented on.
 fn seeded(name: &str) -> Fixture {
+    seeded_with_check_at(name, Utc::now())
+}
+
+/// [`seeded`], with the comment read of org/project#5 (which found no
+/// application) made at `checked`.
+fn seeded_with_check_at(name: &str, checked: DateTime<Utc>) -> Fixture {
     let fixture = Fixture::new(name);
     let mut store = fixture.store();
     let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
@@ -185,7 +191,8 @@ fn seeded(name: &str) -> Fixture {
         ("other/repo", 7, Some("2026-11-10T10:00:00Z")),
         ("org/project", 5, None),
     ] {
-        cache_comment_check(&store, LOGIN, repo, number, at.map(time), now).unwrap();
+        let as_of = if number == 5 { checked } else { now };
+        cache_comment_check(&store, LOGIN, repo, number, at.map(time), as_of).unwrap();
     }
     fixture
 }
@@ -610,4 +617,72 @@ fn a_github_check_supplies_the_applicants_without_reading_comments() {
         ),
         (&json!(2), &json!(1), &json!(0))
     );
+}
+
+#[test]
+fn an_old_read_without_an_application_no_longer_keeps_a_search_hit_listed() {
+    let list = |fixture: &Fixture, extra: &[&str]| {
+        let mut args = vec![
+            "--offline",
+            "--json",
+            "issues",
+            "--preset",
+            "unassigned",
+            "--exclude-applied",
+        ];
+        args.extend(extra);
+        envelope(&fixture.run(&args), 0)
+    };
+    let numbers = |out: &Value| -> Vec<u64> {
+        out["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["gitHubIssueNumber"].as_u64().unwrap())
+            .collect()
+    };
+    // Within github_ttl (30m) the read holds: #5 is only commented on, with
+    // or without --group-by.
+    let recent = seeded("exclude-applied-recent-read");
+    for extra in [&[][..], &["--group-by", "repo"][..]] {
+        let out = list(&recent, extra);
+        let check = &out["meta"]["applied_check"];
+        assert_eq!(check["excluded"], 2, "{extra:?}");
+        assert_eq!(
+            (&check["rechecked"], &check["assumed_applied"]),
+            (&json!(0), &json!(0))
+        );
+    }
+    assert_eq!(numbers(&list(&recent, &[])), [5, 3, 1]);
+
+    // Two hours later the read is too old to trust, and offline cannot
+    // repeat it: the search hit counts as an application, also in a rollup.
+    let old = seeded_with_check_at("exclude-applied-old-read", Utc::now() - TimeDelta::hours(2));
+    for extra in [&[][..], &["--group-by", "repo"][..]] {
+        let out = list(&old, extra);
+        let check = &out["meta"]["applied_check"];
+        assert_eq!(check["excluded"], 3, "{extra:?}");
+        assert_eq!(check["applications"], 4, "{extra:?}");
+        assert_eq!(
+            (&check["rechecked"], &check["assumed_applied"]),
+            (&json!(0), &json!(1))
+        );
+        let warnings = out["meta"]["warnings"].to_string();
+        assert!(
+            warnings.contains("1 issue(s) GitHub search lists as applied to are left out")
+                && warnings.contains("offline mode cannot read them again"),
+            "{warnings}"
+        );
+    }
+    assert_eq!(numbers(&list(&old, &[])), [3, 1]);
+    // `dwave applied` keeps it as an application of unknown date.
+    let applied = envelope(&old.run(&["--offline", "--json", "applied"]), 0);
+    let row = applied["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == 5)
+        .expect("org/project#5 is listed");
+    assert_eq!(row["applied_at"], Value::Null);
+    assert_eq!(applied["meta"]["partial"], true);
 }

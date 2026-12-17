@@ -418,6 +418,19 @@ impl AppliedClient {
         self.token().is_some()
     }
 
+    /// Whether a cached comment read made at `as_of` that found no
+    /// application still holds: within the TTL, and not under `--fresh`.
+    /// A found application holds until `--fresh` or `cache prune`.
+    pub fn trusts_negative(
+        &self,
+        as_of: DateTime<Utc>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> bool {
+        freshness != Freshness::Fresh
+            && !Freshness::Default.allows_fetch(Some(as_of), self.ttl, now)
+    }
+
     /// The login cached for the current credential, if any, however old.
     pub fn cached_login(&self, store: &Store) -> Result<Option<String>> {
         Ok(match self.viewer(store)? {
@@ -743,6 +756,7 @@ impl AppliedClient {
         };
         let mut queue: Vec<(usize, String, u64)> = Vec::new();
         let mut offline_missing = 0;
+        let mut offline_stale = 0;
         for (index, (repo, number)) in issues.iter().enumerate() {
             let Ok(key) = comment_key(login, repo, *number) else {
                 batch.results[index] = CommentCheck::NotApplied;
@@ -764,6 +778,12 @@ impl AppliedClient {
             if reuse || freshness == Freshness::Offline {
                 batch.results[index] = match answer {
                     Some((Some(at), _)) => CommentCheck::Applied(at),
+                    // Offline, a read that found no application is trusted
+                    // for the TTL only: the user may have applied since.
+                    Some((None, at)) if !self.trusts_negative(at, freshness, now) => {
+                        offline_stale += 1;
+                        CommentCheck::Unknown
+                    }
                     Some((None, _)) => CommentCheck::NotApplied,
                     None => {
                         offline_missing += 1;
@@ -778,6 +798,12 @@ impl AppliedClient {
             batch.partial = true;
             batch.warnings.push(format!(
                 "{offline_missing} issue(s) have no cached comment check in offline mode, so a recent application to them may be missed"
+            ));
+        }
+        if offline_stale > 0 {
+            batch.partial = true;
+            batch.warnings.push(format!(
+                "{offline_stale} issue(s) have only a comment check older than github_ttl that found no application, which offline mode cannot repeat, so whether you applied since is unknown; rerun online to check again"
             ));
         }
         if queue.is_empty() {
@@ -1190,23 +1216,26 @@ fn write_check(
 }
 
 /// What a cached comment read found for `login` on `repo#number`, however
-/// old; `None` when nothing is cached.
+/// old, and when it was made; `None` when nothing is cached. A read that
+/// found no application holds only as [`AppliedClient::trusts_negative`]
+/// says.
 pub fn cached_comment_check(
     store: &Store,
     login: &str,
     repo: &str,
     number: u64,
-) -> Result<Option<CommentCheck>> {
+) -> Result<Option<(CommentCheck, DateTime<Utc>)>> {
     let Ok(key) = comment_key(login, repo, number) else {
         return Ok(None);
     };
     Ok(read_row(store, &key)?.map(|row| {
-        row.body["applied_at"]
+        let check = row.body["applied_at"]
             .as_str()
             .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
             .map_or(CommentCheck::NotApplied, |at| {
                 CommentCheck::Applied(at.with_timezone(&Utc))
-            })
+            });
+        (check, row.fetched_at)
     }))
 }
 
@@ -2138,6 +2167,56 @@ mod tests {
         assert_eq!(again.results[..2], batch.results[..2]);
         assert_eq!(again.results[2], CommentCheck::Unknown);
         assert!(again.partial);
+    }
+
+    #[test]
+    fn a_check_that_found_no_application_expires_after_the_ttl() {
+        let store = Store::memory().unwrap();
+        let checked = now() - chrono::TimeDelta::hours(2);
+        cache_comment_check(&store, LOGIN, "o/r", 1, None, checked).unwrap();
+        cache_comment_check(&store, LOGIN, "o/r", 2, Some(checked), checked).unwrap();
+        cache_comment_check(&store, LOGIN, "o/r", 3, None, now()).unwrap();
+        let issues: Vec<(String, u64)> =
+            vec![("o/r".into(), 1), ("o/r".into(), 2), ("o/r".into(), 3)];
+        let (client, _) = scripted(0, None, vec![]);
+        // Offline the old negative read is unknown; the found application
+        // and the recent negative read still hold.
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Offline, now())
+            .unwrap();
+        assert_eq!(
+            batch.results,
+            [
+                CommentCheck::Unknown,
+                CommentCheck::Applied(checked),
+                CommentCheck::NotApplied
+            ]
+        );
+        assert!(batch.partial);
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("older than github_ttl")),
+            "{:?}",
+            batch.warnings
+        );
+        assert!(!client.trusts_negative(checked, Freshness::Offline, now()));
+        assert!(client.trusts_negative(now(), Freshness::Offline, now()));
+        assert!(client.trusts_negative(now(), Freshness::Default, now()));
+        assert!(!client.trusts_negative(now(), Freshness::Fresh, now()));
+        assert_eq!(
+            cached_comment_check(&store, LOGIN, "O/R", 1).unwrap(),
+            Some((CommentCheck::NotApplied, checked))
+        );
+        // Online the old negative read is read again (here the budget is
+        // spent, so it stays unknown); the recent one is not.
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(batch.results[0], CommentCheck::Unknown);
+        assert_eq!(batch.results[2], CommentCheck::NotApplied);
+        assert_eq!(client.gateway.metrics().requests, 0);
     }
 
     #[test]

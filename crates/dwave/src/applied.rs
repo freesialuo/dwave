@@ -40,6 +40,17 @@ pub(crate) struct Exclusion {
     confirmed: u64,
     /// Listed rows whose comments could not be read.
     unconfirmed: u64,
+    /// Search hits whose cached read found no application but was too old
+    /// to trust (older than `github_ttl`, or `--fresh`), and that were read
+    /// again this run.
+    rechecked: u64,
+    /// Search hits left out as applications because their only read that
+    /// found no application was too old to trust and was not repeated:
+    /// offline, with `--group-by`, or when the budget ran out.
+    assumed: u64,
+    /// Search hits whose read that found no application is too old to
+    /// trust, before any recheck.
+    stale: u64,
 }
 
 impl Exclusion {
@@ -107,6 +118,12 @@ impl Exclusion {
         self.unconfirmed
     }
 
+    /// Search hits whose read that found no application is too old to
+    /// trust: a run that reads comments reads theirs again.
+    pub(crate) fn stale(&self) -> u64 {
+        self.stale
+    }
+
     /// `meta.applied_check`.
     pub(crate) fn meta(&self) -> Value {
         json!({
@@ -115,6 +132,8 @@ impl Exclusion {
             "excluded": self.excluded,
             "confirmed": self.confirmed,
             "unconfirmed": self.unconfirmed,
+            "rechecked": self.rechecked,
+            "assumed_applied": self.assumed,
             "as_of": self.list.as_of,
             "complete": self.list.complete,
         })
@@ -277,32 +296,82 @@ impl App<'_> {
     }
 
     /// The applications `issues --exclude-applied` leaves out. With
-    /// `freshness` offline it reads the cache only.
-    pub(crate) fn exclusion(&self, freshness: Freshness) -> Result<Exclusion> {
+    /// `freshness` offline it reads the cache only. A search hit whose
+    /// comments were read and hold no application of the user's is an
+    /// issue they only commented on, while that read is recent (see
+    /// [`AppliedClient::trusts_negative`]). An older read is repeated when
+    /// `recheck` allows (not for `--group-by`), within the budget; where it
+    /// is not, the search hit counts as an application.
+    pub(crate) fn exclusion(&self, freshness: Freshness, recheck: bool) -> Result<Exclusion> {
         let client = self.applied_client()?;
         let login = client
             .login(&self.store, None, false, freshness, self.now)
             .map_err(|error| {
                 anyhow!("--exclude-applied needs the GitHub login of your token: {error:#}")
             })?;
-        let list = client.applications(&self.store, &login, freshness, self.now)?;
+        let mut list = client.applications(&self.store, &login, freshness, self.now)?;
         let mut keys = BTreeSet::new();
+        let mut stale = Vec::new();
         for app in &list.applications {
-            // A search hit whose comments were read and hold no application
-            // of the user's is an issue they only commented on.
-            let check = cached_comment_check(&self.store, &login, &app.repo, app.number)?;
-            if check != Some(CommentCheck::NotApplied) {
-                keys.insert(Exclusion::key(&app.repo, app.number));
+            match cached_comment_check(&self.store, &login, &app.repo, app.number)? {
+                // Only commented on, by a read recent enough to trust.
+                Some((CommentCheck::NotApplied, at))
+                    if client.trusts_negative(at, self.freshness, self.now) => {}
+                // Settled below: read again, or counted as applied.
+                Some((CommentCheck::NotApplied, _)) => stale.push((app.repo.clone(), app.number)),
+                _ => {
+                    keys.insert(Exclusion::key(&app.repo, app.number));
+                }
             }
         }
-        Ok(Exclusion {
+        let mut exclusion = Exclusion {
             login,
-            list,
+            list: AppliedList::default(),
             keys,
             excluded: 0,
             confirmed: 0,
             unconfirmed: 0,
-        })
+            rechecked: 0,
+            assumed: 0,
+            stale: stale.len() as u64,
+        };
+        let checks = if recheck && freshness != Freshness::Offline && !stale.is_empty() {
+            let batch =
+                client.comments(&self.store, &exclusion.login, &stale, freshness, self.now)?;
+            list.warnings.extend(batch.warnings);
+            list.partial |= batch.partial;
+            batch.results
+        } else {
+            vec![CommentCheck::Unknown; stale.len()]
+        };
+        for ((repo, number), check) in stale.into_iter().zip(checks) {
+            match check {
+                CommentCheck::NotApplied => exclusion.rechecked += 1,
+                CommentCheck::Applied(_) => {
+                    exclusion.rechecked += 1;
+                    exclusion.keys.insert(Exclusion::key(&repo, number));
+                }
+                CommentCheck::Unknown => {
+                    exclusion.assumed += 1;
+                    exclusion.keys.insert(Exclusion::key(&repo, number));
+                }
+            }
+        }
+        if exclusion.assumed > 0 {
+            let why = if freshness == Freshness::Offline {
+                "offline mode cannot read them again"
+            } else if !recheck {
+                "--group-by reads no comments"
+            } else {
+                "they could not be read again (see the other warnings)"
+            };
+            list.warnings.push(format!(
+                "{} issue(s) GitHub search lists as applied to are left out as applications, although your comments there once showed no application: that read is older than github_ttl (or --fresh was given) and {why}; rerun online without --group-by to check them again",
+                exclusion.assumed
+            ));
+        }
+        exclusion.list = list;
+        Ok(exclusion)
     }
 
     /// Reads the comments of the listed issues the search did not list,
@@ -391,17 +460,26 @@ impl App<'_> {
 
     /// Adds what `--exclude-applied` would spend to an explained plan:
     /// `rows` is how many listed issues the run reads comments of (`None`
-    /// when unknown). Makes no request.
-    pub(crate) fn explain_applied(&self, report: &mut Report, rows: Option<u64>) -> Result<()> {
+    /// when unknown), and `recheck` how many search hits it reads again
+    /// because their read that found no application is too old. Makes no
+    /// request.
+    pub(crate) fn explain_applied(
+        &self,
+        report: &mut Report,
+        rows: Option<u64>,
+        recheck: u64,
+    ) -> Result<()> {
         let client = self.applied_client()?;
         let search = client.search_cost(&self.store, None, self.freshness, self.now)?;
         let offline = self.freshness == Freshness::Offline;
         let comments = if offline {
             Some(0)
         } else if search.authenticated {
-            rows.map(|rows| rows.div_ceil(COMMENT_BATCH as u64))
+            rows.map(|rows| {
+                rows.div_ceil(COMMENT_BATCH as u64) + recheck.div_ceil(COMMENT_BATCH as u64)
+            })
         } else {
-            rows
+            rows.map(|rows| rows + recheck)
         };
         let requests = match (search.search, comments) {
             (Some(search_pages), Some(comments)) => Some(search.identity + search_pages + comments),

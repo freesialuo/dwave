@@ -365,7 +365,8 @@ impl<'a> App<'a> {
             } else {
                 self.freshness
             };
-            match self.exclusion(freshness) {
+            // A rollup reads no comments, so it rechecks none either.
+            match self.exclusion(freshness, args.group_by.is_none()) {
                 Ok(exclusion) => Some(exclusion),
                 Err(_) if args.explain => None,
                 Err(error) => return Err(error),
@@ -396,7 +397,11 @@ impl<'a> App<'a> {
                     (None, true) => None,
                     (None, false) => Some(u64::from(limit)),
                 };
-                self.explain_applied(&mut report, rows)?;
+                let recheck = exclusion
+                    .as_ref()
+                    .filter(|_| args.group_by.is_none())
+                    .map_or(0, |exclusion| exclusion.stale());
+                self.explain_applied(&mut report, rows, recheck)?;
             }
             return Ok(report);
         }
@@ -1576,6 +1581,215 @@ mod tests {
             );
             assert_eq!(app.gateway.metrics().requests, 0);
         }
+    }
+
+    /// Answers GitHub requests from a script: GETs by URL prefix, and
+    /// GraphQL queries in order. Anything else panics.
+    struct FakeGitHub {
+        gets: std::sync::Mutex<Vec<(&'static str, Value)>>,
+        graphql: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl FakeGitHub {
+        fn new(gets: Vec<(&'static str, Value)>, graphql: Vec<Value>) -> Self {
+            Self {
+                gets: std::sync::Mutex::new(gets),
+                graphql: std::sync::Mutex::new(graphql),
+            }
+        }
+
+        fn reply(body: &Value) -> wave_core::gateway::HttpResponse {
+            wave_core::gateway::HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: serde_json::to_vec(body).unwrap(),
+            }
+        }
+    }
+
+    impl wave_core::gateway::HttpTransport for FakeGitHub {
+        fn get(
+            &self,
+            _: &wave_core::gateway::GetRequest,
+            url: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            let mut gets = self.gets.lock().unwrap();
+            let index = gets
+                .iter()
+                .position(|(prefix, _)| url.as_str().starts_with(prefix))
+                .unwrap_or_else(|| panic!("unexpected GET {url}"));
+            Ok(Self::reply(&gets.remove(index).1))
+        }
+
+        fn post_graphql(
+            &self,
+            _: &wave_core::gateway::GraphQlRequest,
+            _: &reqwest::Url,
+            _: Duration,
+        ) -> std::result::Result<wave_core::gateway::HttpResponse, wave_core::gateway::TransportError>
+        {
+            let mut queries = self.graphql.lock().unwrap();
+            assert!(!queries.is_empty(), "unexpected GraphQL query");
+            Ok(Self::reply(&queries.remove(0)))
+        }
+    }
+
+    const APPLICANT: &str = "fixture-user";
+
+    /// An app with a cached login and search listing o/r#1 and o/r#2. The
+    /// comments of #1 were read two hours ago and of #2 just now; neither
+    /// read found an application.
+    fn stale_exclusion_app(
+        config: &Config,
+        freshness: Freshness,
+        transport: Option<FakeGitHub>,
+    ) -> App<'_> {
+        use wave_core::applied::{cache_applications, cache_comment_check, cache_login};
+        let mut app = app_without_budget(config, Some("fixture-token"));
+        app.freshness = freshness;
+        if let Some(transport) = transport {
+            app.gateway =
+                Arc::new(Gateway::with_transport(5, HostPolicy::default(), transport).unwrap());
+        }
+        let now = app.now;
+        cache_login(&app.store, APPLICANT, Some("fixture-token"), now).unwrap();
+        let application = |number: u64| wave_core::applied::Application {
+            repo: "o/r".into(),
+            number,
+            title: String::new(),
+            state: "open".into(),
+            assignees: Vec::new(),
+            url: None,
+            updated_at: None,
+            applied_at: None,
+        };
+        cache_applications(
+            &app.store,
+            APPLICANT,
+            &[application(1), application(2)],
+            now,
+        )
+        .unwrap();
+        let old = now - chrono::TimeDelta::hours(2);
+        cache_comment_check(&app.store, APPLICANT, "o/r", 1, None, old).unwrap();
+        cache_comment_check(&app.store, APPLICANT, "o/r", 2, None, now).unwrap();
+        app
+    }
+
+    /// The numbers the exclusion leaves out of o/r#1..=2, its counters, and
+    /// its warnings.
+    fn excluded_numbers(
+        app: &App,
+        freshness: Freshness,
+        recheck: bool,
+    ) -> (Vec<String>, Value, Vec<String>) {
+        let mut exclusion = app.exclusion(freshness, recheck).unwrap();
+        let (_, ids) = exclusion.exclude(rows(1..=2));
+        let (warnings, _) = exclusion.warnings();
+        (ids, exclusion.meta(), warnings)
+    }
+
+    fn graphql_comments(first: &[(u64, bool)]) -> Value {
+        let phrase = format!("@{APPLICANT} has applied to work on this issue");
+        let mut repo = serde_json::Map::new();
+        for (number, applied) in first {
+            let nodes = if *applied {
+                json!([{"author": {"__typename": "User", "login": APPLICANT}, "body": phrase, "createdAt": "2026-12-16T00:00:00Z"}])
+            } else {
+                json!([{"author": {"__typename": "User", "login": APPLICANT}, "body": "a question"}])
+            };
+            repo.insert(
+                format!("i{number}"),
+                json!({"comments": {"pageInfo": {"hasNextPage": false}, "nodes": nodes}}),
+            );
+        }
+        json!({"data": {"r0": repo}})
+    }
+
+    #[test]
+    fn an_old_read_without_an_application_counts_the_search_hit_unless_read_again() {
+        let config = Config::default();
+        // A rollup reads no comments: the old read's hit counts as applied,
+        // the recent read's does not.
+        let app = stale_exclusion_app(&config, Freshness::Default, None);
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, false);
+        assert_eq!(ids, ["issue-1"]);
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(0), &json!(1))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("--group-by reads no comments")),
+            "{warnings:?}"
+        );
+        // A listing reads it again, but the budget is spent.
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, true);
+        assert_eq!(ids, ["issue-1"]);
+        assert_eq!(meta["assumed_applied"], 1);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("could not be read again")),
+            "{warnings:?}"
+        );
+        assert_eq!(app.gateway.metrics().requests, 0);
+
+        // With budget, one GraphQL query reads #1 again: still no application.
+        let fake = FakeGitHub::new(vec![], vec![graphql_comments(&[(1, false)])]);
+        let app = stale_exclusion_app(&config, Freshness::Default, Some(fake));
+        let (ids, meta, warnings) = excluded_numbers(&app, Freshness::Default, true);
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(1), &json!(0))
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(app.gateway.metrics().requests, 1);
+        // The new read is cached: the next run trusts it without a request.
+        let (ids, meta, _) = excluded_numbers(&app, Freshness::Default, true);
+        assert!(ids.is_empty());
+        assert_eq!(meta["rechecked"], 0);
+        assert_eq!(app.gateway.metrics().requests, 1);
+    }
+
+    #[test]
+    fn fresh_reads_every_check_that_found_no_application_again() {
+        let config = Config::default();
+        let items: Vec<Value> = [1, 2]
+            .iter()
+            .map(|number| {
+                json!({
+                    "repository_url": "https://api.github.com/repos/o/r", "number": number,
+                    "title": "t", "state": "open", "assignees": [],
+                })
+            })
+            .collect();
+        let search = json!({ "items": items });
+        // The user applied to #2 since its recent read.
+        let fake = FakeGitHub::new(
+            vec![
+                ("https://api.github.com/user", json!({"login": APPLICANT})),
+                ("https://api.github.com/search/issues", search),
+            ],
+            vec![graphql_comments(&[(1, false), (2, true)])],
+        );
+        let app = stale_exclusion_app(&config, Freshness::Fresh, Some(fake));
+        let (ids, meta, _) = excluded_numbers(&app, Freshness::Fresh, true);
+        assert_eq!(ids, ["issue-2"]);
+        assert_eq!(
+            (&meta["rechecked"], &meta["assumed_applied"]),
+            (&json!(2), &json!(0))
+        );
+        assert_eq!(app.gateway.metrics().requests, 3);
+        // A --fresh rollup reads nothing again: both hits count as applied.
+        let app = stale_exclusion_app(&config, Freshness::Fresh, None);
+        let (ids, meta, _) = excluded_numbers(&app, Freshness::Fresh, false);
+        assert_eq!(ids, ["issue-1", "issue-2"]);
+        assert_eq!(meta["assumed_applied"], 2);
     }
 
     #[test]
