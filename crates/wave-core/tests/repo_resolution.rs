@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions};
+use wave_core::engine::{Engine, EngineConfig, Freshness, Listing, ListingOptions, RepoOptions};
 use wave_core::filter::Filter;
 use wave_core::gateway::{
     Gateway, GetRequest, HostPolicy, HttpResponse, HttpTransport, TransportError,
@@ -471,7 +471,7 @@ fn a_similarly_named_repository_is_never_taken_for_the_one_asked_for() -> Result
 
 /// (d) A complete, small catalogue (every page read, as many repositories
 /// as Wave counts) lacks the repository, and no issue shows it: a definite
-/// refusal.
+/// refusal once `dwave repos` has cached that catalogue.
 #[test]
 fn a_complete_catalogue_without_the_repository_is_a_definite_refusal() -> Result<()> {
     let world = World {
@@ -492,6 +492,19 @@ fn a_complete_catalogue_without_the_repository_is_a_definite_refusal() -> Result
     let transport = FakeWave::new(world);
     let mut store = Store::memory()?;
 
+    // `dwave repos` caches the whole catalogue; only that complete,
+    // unfiltered catalogue proves absence (a fuzzy search never does).
+    {
+        let source = source(&transport)?;
+        Engine::new(&mut store, &source, config()).ranked_repos(
+            "stellar",
+            &RepoOptions {
+                freshness: Freshness::Default,
+                limit: 100,
+                ..RepoOptions::default()
+            },
+        )?;
+    }
     let error = list(&mut store, &transport, Freshness::Default)
         .expect_err("a complete catalogue lacks the repository");
     assert!(error.to_string().contains(ABSENT), "{error:#}");
