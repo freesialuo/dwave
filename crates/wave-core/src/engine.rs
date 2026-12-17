@@ -1467,15 +1467,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .cached_repo_listing::<Value>(&absence_key(program_id, repo, *number))?,
                 None => None,
             };
+            // Only a record of the selected program counts: one of another
+            // program, or one whose program cannot be checked, is a miss.
             // Evidence of absence newer than a cached record supersedes it.
-            let cached = self
-                .store
-                .cached_issue_by_github(repo, *number)?
-                .filter(|cached| {
-                    absent
-                        .as_ref()
-                        .is_none_or(|absent| absent.fetched_at < cached.fetched_at)
-                });
+            let cached = match &cached_program {
+                Some(program_id) => self
+                    .store
+                    .cached_program_issue_by_github(program_id, repo, *number)?,
+                None => None,
+            };
+            let cached = cached.filter(|cached| {
+                absent
+                    .as_ref()
+                    .is_none_or(|absent| absent.fetched_at < cached.fetched_at)
+            });
             if let Some(cached) = cached {
                 if freshness != Freshness::Fresh {
                     lookup.results[index] = (WaveLookup::Cached, Some(cached.data));

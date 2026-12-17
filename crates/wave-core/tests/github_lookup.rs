@@ -579,3 +579,52 @@ fn fresh_relists_and_forgets_an_issue_removed_from_wave() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_cached_record_of_another_program_is_a_miss() -> Result<()> {
+    use WaveLookup::*;
+    let mut store = Store::memory()?;
+    let source = Source::default();
+    // org/alpha#1 was cached while another program was selected.
+    let mut elsewhere = wave_issue("org/alpha", "alpha-id", 1);
+    elsewhere["id"] = json!("other-wave-1");
+    elsewhere["waveProgramId"] = json!("other-program");
+    elsewhere["points"] = json!(999);
+    store.upsert_issue(&elsewhere, chrono::Utc::now())?;
+    let wanted = references(&[("org/alpha", 1)]);
+
+    // Without the selected program cached, the record cannot be checked.
+    let unknown = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Offline,
+    )?;
+    assert_eq!(kinds(&unknown), [SkippedOffline]);
+    assert_eq!(unknown.results[0].1, None);
+
+    // With it cached, the other program's record is still not this one's.
+    Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &references(&[("org/beta", 7)]),
+        Freshness::Default,
+    )?;
+    let offline = Engine::new(&mut store, &source, config(50)).issues_by_github(
+        "stellar",
+        &wanted,
+        Freshness::Offline,
+    )?;
+    assert_eq!(kinds(&offline), [SkippedOffline]);
+    assert_eq!(offline.results[0].1, None);
+
+    // Online, the selected program's record is fetched, then cached.
+    for (freshness, how) in [(Freshness::Default, Fetched), (Freshness::Offline, Cached)] {
+        let lookup = Engine::new(&mut store, &source, config(50))
+            .issues_by_github("stellar", &wanted, freshness)?;
+        assert_eq!(kinds(&lookup), [how]);
+        let record = lookup.results[0].1.as_ref().unwrap();
+        assert_eq!(record["id"], "wave-1");
+        assert_eq!(record["waveProgramId"], PROGRAM);
+        assert_eq!(record["points"], 10);
+    }
+    Ok(())
+}

@@ -621,6 +621,30 @@ impl Store {
         row.map(|(raw, value)| read_cached(&raw, value)).transpose()
     }
 
+    /// The newest cached Wave record of `repo#number` that belongs to the
+    /// program: its `waveProgramId` names the program, or, lacking one, the
+    /// program it was cached under (if any) does.
+    pub(crate) fn cached_program_issue_by_github(
+        &self,
+        program_id: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<Cached<Value>>> {
+        let number = i64::try_from(number).context("GitHub issue number is too large")?;
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT raw_json, fetched_at FROM issues
+                 WHERE repo_name = ?2 AND issue_number = ?3 AND raw_json IS NOT NULL
+                   AND coalesce(json_extract(raw_json, '$.waveProgramId'), program_id, ?1) = ?1
+                 ORDER BY fetched_at DESC, id ASC LIMIT 1",
+                params![program_id, repo, number],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(raw, value)| read_cached(&raw, value)).transpose()
+    }
+
     /// The Wave UUID cached for `repo#number` in the program: the newest
     /// record Wave still has, or else the newest one it no longer has.
     pub(crate) fn cached_issue_reference(
