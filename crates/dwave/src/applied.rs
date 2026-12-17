@@ -12,7 +12,7 @@ use wave_core::{
         Application, AppliedClient, AppliedList, CommentCheck, Window, COMMENT_BATCH,
     },
     config::parse_duration,
-    engine::Freshness,
+    engine::{Freshness, WaveLookup},
     filter::{Bound, Filter},
     github::issue_reference,
 };
@@ -188,7 +188,7 @@ impl App<'_> {
         let batch = client.comments(&self.store, &login, &references, self.freshness, self.now)?;
         warnings.extend(batch.warnings);
         partial |= batch.partial;
-        let mut rows = Vec::new();
+        let mut kept = Vec::new();
         let mut undated = 0;
         for (app, check) in list.applications.iter().zip(batch.results) {
             let mut app = app.clone();
@@ -204,10 +204,23 @@ impl App<'_> {
                     None => undated += 1,
                 }
             }
-            let wave = self
-                .store
-                .cached_issue_by_github(&app.repo, app.number)?
-                .map(|cached| cached.data);
+            kept.push(app);
+        }
+        // The Wave issue of each application: cached, or looked up by
+        // repository within the budget.
+        let references: Vec<_> = kept
+            .iter()
+            .map(|app| (app.repo.clone(), app.number))
+            .collect();
+        let freshness = self.freshness;
+        let lookup = self
+            .engine()
+            .issues_by_github(program, &references, freshness)?;
+        warnings.extend(lookup.warnings);
+        let mut counts = WaveLookupCounts::default();
+        let mut rows = Vec::new();
+        for (app, (how, wave)) in kept.into_iter().zip(lookup.results) {
+            counts.add(how, &app);
             let wave_assignee = wave.as_ref().and_then(wave_assignee);
             let state = status(&app, &login, wave_assignee.as_deref());
             let mut record = to_json(&app)?;
@@ -219,8 +232,11 @@ impl App<'_> {
             record["points"] = wave
                 .as_ref()
                 .map_or(Value::Null, |issue| issue["points"].clone());
+            record["wave_lookup"] = to_json(how)?;
             rows.push((app, state, record));
         }
+        partial |= counts.skipped_budget + counts.error > 0;
+        warnings.extend(counts.warnings());
         if undated > 0 {
             warnings.push(format!(
                 "{undated} application(s) are counted in the window without a known date, because their comments could not be read"
@@ -247,6 +263,7 @@ impl App<'_> {
         warnings.extend(limit_warnings(&summary, window.is_some()));
         let mut summary = to_json(&summary)?;
         summary["window"] = to_json(window)?;
+        summary["wave_lookup"] = counts.meta();
         let records = rows.into_iter().map(|(.., record)| record).collect();
         let mut report =
             Report::new(View::Applied, Value::Array(records), list.as_of).program(program);
@@ -513,7 +530,8 @@ impl App<'_> {
     }
 
     /// `watch list --applied`: marks each watched issue with `applied`
-    /// (`true`, `false`, or `null` when unknown) and `applied_at`.
+    /// (`true`, `false`, or `null` when unknown), `applied_at`, and
+    /// `applied_basis`, what settled it.
     pub(crate) fn watch_applied(
         &self,
         entries: &mut Value,
@@ -538,20 +556,107 @@ impl App<'_> {
         warnings.extend(batch.warnings);
         *partial |= batch.partial;
         let mut checks = batch.results.into_iter();
+        let mut unreferenced = Vec::new();
         for (row, reference) in rows.iter_mut().zip(references) {
-            let (applied, at) = match reference {
-                None => (Value::Null, None),
+            // What settled the mark: the issue's comments, the search
+            // alone, nothing, or no GitHub reference to look for.
+            let (applied, at, basis) = match reference {
+                None => {
+                    unreferenced.extend(row["issue_id"].as_str().map(str::to_owned));
+                    (Value::Null, None, "no_github_reference")
+                }
                 Some((repo, number)) => match checks.next().unwrap_or(CommentCheck::Unknown) {
-                    CommentCheck::Applied(at) => (json!(true), Some(at)),
-                    CommentCheck::NotApplied => (json!(false), None),
-                    CommentCheck::Unknown if list.contains(&repo, number) => (json!(true), None),
-                    CommentCheck::Unknown => (Value::Null, None),
+                    CommentCheck::Applied(at) => (json!(true), Some(at), "comments"),
+                    CommentCheck::NotApplied => (json!(false), None, "comments"),
+                    CommentCheck::Unknown if list.contains(&repo, number) => {
+                        (json!(true), None, "search")
+                    }
+                    CommentCheck::Unknown => (Value::Null, None, "unknown"),
                 },
             };
             row["applied"] = applied;
             row["applied_at"] = to_json(at)?;
+            row["applied_basis"] = json!(basis);
+        }
+        if let Some(example) = unreferenced.first() {
+            *partial = true;
+            warnings.push(format!(
+                "{} watched issue(s) have no cached GitHub reference, so whether you applied is unknown (applied: null, applied_basis: no_github_reference); run `dwave issue show {example}` to cache the Wave issue, then list again",
+                unreferenced.len()
+            ));
         }
         Ok(())
+    }
+}
+
+/// How the Wave issues of `dwave applied`'s rows were found.
+#[derive(Default)]
+struct WaveLookupCounts {
+    cached: u64,
+    fetched: u64,
+    not_in_wave: u64,
+    skipped_offline: u64,
+    skipped_budget: u64,
+    error: u64,
+    /// A row without Wave details, for the command that fills it.
+    example: Option<String>,
+}
+
+impl WaveLookupCounts {
+    fn add(&mut self, how: WaveLookup, app: &Application) {
+        let count = match how {
+            WaveLookup::Cached => &mut self.cached,
+            WaveLookup::Fetched => &mut self.fetched,
+            WaveLookup::NotInWave => &mut self.not_in_wave,
+            WaveLookup::SkippedOffline => &mut self.skipped_offline,
+            WaveLookup::SkippedBudget => &mut self.skipped_budget,
+            WaveLookup::Error => &mut self.error,
+        };
+        *count += 1;
+        if matches!(
+            how,
+            WaveLookup::SkippedOffline | WaveLookup::SkippedBudget | WaveLookup::Error
+        ) && self.example.is_none()
+        {
+            self.example = Some(format!("{}#{}", app.repo, app.number));
+        }
+    }
+
+    /// `meta.applications.wave_lookup`.
+    fn meta(&self) -> Value {
+        json!({
+            "cached": self.cached,
+            "fetched": self.fetched,
+            "not_in_wave": self.not_in_wave,
+            "skipped_offline": self.skipped_offline,
+            "skipped_budget": self.skipped_budget,
+            "error": self.error,
+        })
+    }
+
+    /// Why rows have no Wave details, and what fills them.
+    fn warnings(&self) -> Vec<String> {
+        let example = self.example.as_deref().unwrap_or("OWNER/REPO#N");
+        let mut warnings = Vec::new();
+        if self.skipped_offline > 0 {
+            warnings.push(format!(
+                "{} application(s) have no Wave ID or points (wave_lookup: skipped_offline): their Wave issues are not cached and --offline makes no requests; rerun without --offline (about 1 Wave request per repository, then cached), or run `dwave issue show {example}`",
+                self.skipped_offline
+            ));
+        }
+        if self.skipped_budget > 0 {
+            warnings.push(format!(
+                "{} application(s) have no Wave ID or points (wave_lookup: skipped_budget): the request budget ran out before their Wave issues were looked up; rerun, or raise --max-requests (issues found stay cached), or run `dwave issue show {example}`",
+                self.skipped_budget
+            ));
+        }
+        if self.error > 0 {
+            warnings.push(format!(
+                "{} application(s) have no Wave ID or points (wave_lookup: error): the Wave lookup failed (see the other warnings); rerun, or run `dwave issue show {example}`",
+                self.error
+            ));
+        }
+        warnings
     }
 }
 

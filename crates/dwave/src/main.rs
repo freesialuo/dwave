@@ -1792,6 +1792,130 @@ mod tests {
         assert_eq!(meta["assumed_applied"], 2);
     }
 
+    /// `dwave applied` with the GitHub side cached: o/r#1 and o/r#2 (both
+    /// on Wave) and gone/repo#3 (a repository outside the program). Wave
+    /// answers through `transport`, within `budget` requests.
+    fn applied_through_wave(config: &Config, budget: u32, transport: FakeGitHub) -> (Report, u32) {
+        use wave_core::applied::{cache_applications, cache_comment_check, cache_login};
+        let mut app = app_without_budget(config, Some("fixture-token"));
+        app.gateway =
+            Arc::new(Gateway::with_transport(budget, HostPolicy::default(), transport).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.engine_config.max_requests = u64::from(budget);
+        let now = app.now;
+        cache_login(&app.store, APPLICANT, Some("fixture-token"), now).unwrap();
+        let application = |repo: &str, number: u64| wave_core::applied::Application {
+            repo: repo.into(),
+            number,
+            title: format!("Issue {number}"),
+            state: "open".into(),
+            assignees: Vec::new(),
+            url: None,
+            updated_at: None,
+            applied_at: None,
+        };
+        let apps = [
+            application("o/r", 1),
+            application("o/r", 2),
+            application("gone/repo", 3),
+        ];
+        cache_applications(&app.store, APPLICANT, &apps, now).unwrap();
+        for app_row in &apps {
+            cache_comment_check(
+                &app.store,
+                APPLICANT,
+                &app_row.repo,
+                app_row.number,
+                Some(now),
+                now,
+            )
+            .unwrap();
+        }
+        let args = args::AppliedArgs {
+            user: None,
+            since: None,
+            wave: None,
+        };
+        let report = app.applied("stellar", &args).unwrap();
+        (report, app.gateway.metrics().requests)
+    }
+
+    fn wave_answers() -> Vec<(&'static str, Value)> {
+        let issue = |number: u64| {
+            json!({
+                "id": format!("wave-{number}"), "state": "open", "points": 50 * number,
+                "waveProgramId": "program-id", "gitHubIssueNumber": number,
+                "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"},
+            })
+        };
+        vec![
+            (
+                "https://wave-api.drips.network/api/wave-programs/stellar",
+                json!({"id": "program-id", "slug": "stellar"}),
+            ),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/repos",
+                json!({"data": [{"id": "record", "repo": {"id": "r-id", "gitHubRepoFullName": "o/r"}}],
+                       "pagination": {"hasNextPage": false, "total": 1}}),
+            ),
+            (
+                "https://wave-api.drips.network/api/issues?waveProgramId=program-id",
+                json!({"data": [issue(2), issue(1)],
+                       "pagination": {"hasNextPage": false, "nextCursor": null, "total": 2}}),
+            ),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/repos",
+                json!({"data": [], "pagination": {"hasNextPage": false, "total": 0}}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn applied_fills_wave_details_per_repository_and_marks_the_rest() {
+        let config = Config::default();
+        let (report, requests) =
+            applied_through_wave(&config, 10, FakeGitHub::new(wave_answers(), vec![]));
+        let rows = report.data.as_array().unwrap();
+        let by_number = |number: u64| rows.iter().find(|row| row["number"] == number).unwrap();
+        assert_eq!(by_number(1)["wave_id"], "wave-1");
+        assert_eq!(by_number(2)["points"], 100);
+        assert_eq!(by_number(1)["wave_lookup"], "fetched");
+        assert_eq!(by_number(3)["wave_lookup"], "not_in_wave");
+        let summary = report.meta.applications.as_ref().unwrap();
+        assert_eq!(
+            summary["wave_lookup"],
+            json!({"cached": 0, "fetched": 2, "not_in_wave": 1,
+                   "skipped_offline": 0, "skipped_budget": 0, "error": 0})
+        );
+        assert!(!report.meta.partial, "{:?}", report.meta.warnings);
+        assert_eq!(report.meta.warnings, Vec::<String>::new());
+        // The program, one search and one listing for o/r, one search for
+        // gone/repo: no request per issue.
+        assert_eq!(requests, 4);
+    }
+
+    #[test]
+    fn applied_says_when_the_budget_ran_out_before_wave_was_asked() {
+        let config = Config::default();
+        // Two requests: after the program, one is left, too few for a
+        // repository search and a listing, so it is not spent.
+        let (report, requests) =
+            applied_through_wave(&config, 2, FakeGitHub::new(wave_answers(), vec![]));
+        assert_eq!(requests, 1);
+        let rows = report.data.as_array().unwrap();
+        assert!(rows
+            .iter()
+            .all(|row| row["wave_lookup"] == "skipped_budget" && row["wave_id"].is_null()));
+        assert!(report.meta.partial);
+        assert!(
+            report.meta.warnings.iter().any(|w| w.starts_with(
+                "3 application(s) have no Wave ID or points (wave_lookup: skipped_budget)"
+            ) && w.contains("--max-requests")),
+            "{:?}",
+            report.meta.warnings
+        );
+    }
+
     #[test]
     fn broken_pipes_are_recognized_inside_json_errors() {
         let pipe = || io::Error::from(io::ErrorKind::BrokenPipe);

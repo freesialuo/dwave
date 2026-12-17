@@ -20,6 +20,8 @@ const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const REPO_LOOKUP_PAGES: u32 = 5;
 /// One repository-search request plus the listing's probe and first page.
 const REPO_LOOKUP_MIN_BUDGET: u64 = 3;
+/// One repository-search request plus one page of the repository's issues.
+const GITHUB_LOOKUP_MIN_BUDGET: u64 = 2;
 /// The most a run may raise its own budget to for a first full sync, when
 /// the caller set no explicit cap (see [`EngineConfig::auto_max_requests`]).
 pub const AUTO_MAX_REQUESTS: u64 = 400;
@@ -335,6 +337,50 @@ enum CatalogueEnd {
     Idle,
     /// Wave's last page left the listing short of Wave's own count.
     Short,
+}
+
+/// How [`Engine::issues_by_github`] settled a GitHub issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveLookup {
+    /// From the cache, without a request.
+    Cached,
+    /// Fetched from Wave in this run, and cached.
+    Fetched,
+    /// Wave has no such issue in the program: the repository is not in the
+    /// program's catalogue, or a complete listing of its Wave issues lacks
+    /// it (for example an issue removed from Wave since).
+    NotInWave,
+    /// Not cached, and offline runs make no request.
+    SkippedOffline,
+    /// Not cached, and the request budget ran out first.
+    SkippedBudget,
+    /// The lookup failed; the warnings say why.
+    Error,
+}
+
+/// The results of [`Engine::issues_by_github`].
+#[derive(Debug, Clone, Default)]
+pub struct GitHubLookup {
+    /// One per reference, in order, with the Wave record when known.
+    pub results: Vec<(WaveLookup, Option<Value>)>,
+    pub warnings: Vec<String>,
+}
+
+/// What a search of the program's repositories found.
+enum RepoSearch {
+    /// The UUID is cached now.
+    Found,
+    /// The search read to its last page without the repository.
+    Absent,
+    /// The repository is listed without a UUID.
+    NoUuid,
+    /// Fewer requests are left than the caller needs.
+    TooSmall,
+    Budget,
+    Failed(anyhow::Error),
+    /// Not on the first [`REPO_LOOKUP_PAGES`] pages.
+    Unfinished,
 }
 
 pub struct Engine<'a, S: WaveSource + ?Sized> {
@@ -932,36 +978,64 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         {
             return Ok(Vec::new());
         }
+        let warning = match self.search_repo_id(program_id, repo, REPO_LOOKUP_MIN_BUDGET)? {
+            RepoSearch::Found => return Ok(Vec::new()),
+            RepoSearch::TooSmall => format!(
+                "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
+            ),
+            RepoSearch::Budget => format!(
+                "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
+            ),
+            // The lookup only narrows the scope; an unexpected response from
+            // the undocumented endpoint must not block the listing itself.
+            RepoSearch::Failed(error) => format!(
+                "could not resolve repository {repo} ({error:#}); filtering the program-wide listing locally"
+            ),
+            // The repository is in the program, but Wave omitted its UUID.
+            RepoSearch::NoUuid => format!(
+                "Wave listed repository {repo} without its UUID; filtering the program-wide listing locally"
+            ),
+            RepoSearch::Absent => {
+                let slug = program_slug.trim().to_ascii_lowercase();
+                let hint = repo.rsplit('/').next().unwrap_or(repo);
+                bail!(
+                    "repository {repo} is not in the Wave program {slug}; find repositories with: dwave repos --search {hint}"
+                );
+            }
+            RepoSearch::Unfinished => format!(
+                "repository {repo} was not among the first {REPO_LOOKUP_PAGES} pages of Wave's repository search; filtering the program-wide listing locally"
+            ),
+        };
+        Ok(vec![warning])
+    }
+
+    /// Searches the program's repositories for `repo` and caches the UUIDs
+    /// of every repository it reads. Before every search page, at least
+    /// `min_budget` requests must remain, so that what the UUID is for can
+    /// still run.
+    fn search_repo_id(
+        &mut self,
+        program_id: &str,
+        repo: &str,
+        min_budget: u64,
+    ) -> Result<RepoSearch> {
         let mut query = RepoQuery {
-            search: Some(repo.clone()),
+            search: Some(repo.to_owned()),
             limit: PAGE_LIMIT,
             page: 1,
             ..RepoQuery::default()
         };
         while query.page <= REPO_LOOKUP_PAGES {
-            // Before every search page, leave room for the listing itself (a
-            // probe and one page), so a lookup that yields no UUID cannot
-            // starve the local-filtering fallback.
-            if self.remaining() < REPO_LOOKUP_MIN_BUDGET {
-                return Ok(vec![format!(
-                    "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
-                )]);
+            if self.remaining() < min_budget {
+                return Ok(RepoSearch::TooSmall);
             }
             let Some(result) = self.request(|source| source.program_repos(program_id, &query))
             else {
-                return Ok(vec![format!(
-                    "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
-                )]);
+                return Ok(RepoSearch::Budget);
             };
-            // The lookup only narrows the scope; an unexpected response from
-            // the undocumented endpoint must not block the listing itself.
             let page = match result {
                 Ok(page) => page,
-                Err(error) => {
-                    return Ok(vec![format!(
-                        "could not resolve repository {repo} ({error:#}); filtering the program-wide listing locally"
-                    )])
-                }
+                Err(error) => return Ok(RepoSearch::Failed(error)),
             };
             self.store
                 .save_repo_ids(program_id, &page.data, Utc::now())?;
@@ -973,30 +1047,291 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 })
                 .peekable();
             if named.peek().is_some() {
-                if named.any(|record| {
-                    record["repo"]["id"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty())
-                }) {
-                    return Ok(Vec::new());
-                }
-                // The repository is in the program, but Wave omitted its UUID.
-                return Ok(vec![format!(
-                    "Wave listed repository {repo} without its UUID; filtering the program-wide listing locally"
-                )]);
+                return Ok(
+                    if named.any(|record| {
+                        record["repo"]["id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty())
+                    }) {
+                        RepoSearch::Found
+                    } else {
+                        RepoSearch::NoUuid
+                    },
+                );
             }
             if page.next_cursor.is_none() {
-                let slug = program_slug.trim().to_ascii_lowercase();
-                let hint = repo.rsplit('/').next().unwrap_or(repo);
-                bail!(
-                    "repository {repo} is not in the Wave program {slug}; find repositories with: dwave repos --search {hint}"
-                );
+                return Ok(RepoSearch::Absent);
             }
             query.page += 1;
         }
-        Ok(vec![format!(
-            "repository {repo} was not among the first {REPO_LOOKUP_PAGES} pages of Wave's repository search; filtering the program-wide listing locally"
-        )])
+        Ok(RepoSearch::Unfinished)
+    }
+
+    /// The Wave records of GitHub issues, one result per reference, in
+    /// order. A cached record answers without a request (at any age,
+    /// unless `freshness` is [`Freshness::Fresh`]). The rest are fetched
+    /// per repository: its UUID (cached, or one repository search), then
+    /// pages of the repository's Wave issues in every state until each
+    /// wanted issue is found, so issues in one repository share requests.
+    /// An issue is [`WaveLookup::NotInWave`] only on definite evidence:
+    /// its repository is not in the program's catalogue (a search that
+    /// read to its last page), or a complete listing of the repository
+    /// lacks it. That evidence is cached and trusted for `listing_ttl`
+    /// (offline, at any age).
+    pub fn issues_by_github(
+        &mut self,
+        program_slug: &str,
+        references: &[(String, u64)],
+        freshness: Freshness,
+    ) -> Result<GitHubLookup> {
+        let slug = program_slug.trim().to_ascii_lowercase();
+        let now = Utc::now();
+        let mut lookup = GitHubLookup {
+            results: vec![(WaveLookup::SkippedOffline, None); references.len()],
+            warnings: Vec::new(),
+        };
+        let cached_program = self
+            .store
+            .cached_program(&slug)?
+            .and_then(|program| record_id(&program.data).ok().map(str::to_owned));
+        let mut pending = Vec::new();
+        let mut fallback = vec![None; references.len()];
+        for (index, (repo, number)) in references.iter().enumerate() {
+            if let Some(cached) = self.store.cached_issue_by_github(repo, *number)? {
+                if freshness != Freshness::Fresh {
+                    lookup.results[index] = (WaveLookup::Cached, Some(cached.data));
+                    continue;
+                }
+                fallback[index] = Some(cached.data);
+            }
+            if let Some(program_id) = &cached_program {
+                let key = absence_key(program_id, repo, *number);
+                let absent = self.store.cached_repo_listing::<Value>(&key)?;
+                if absent.is_some_and(|absent| {
+                    !freshness.allows_fetch(Some(absent.fetched_at), self.config.listing_ttl, now)
+                }) {
+                    lookup.results[index] = (WaveLookup::NotInWave, None);
+                    continue;
+                }
+            }
+            if freshness == Freshness::Offline {
+                continue;
+            }
+            pending.push(index);
+        }
+        if !pending.is_empty() {
+            self.fetch_by_github(&slug, references, &pending, freshness, &mut lookup)?;
+        }
+        // A --fresh run that could not refresh a cached record still shows it.
+        let mut kept = 0;
+        for ((how, data), cached) in lookup.results.iter_mut().zip(fallback) {
+            if let (WaveLookup::SkippedBudget | WaveLookup::Error, Some(cached)) = (*how, cached) {
+                *how = WaveLookup::Cached;
+                *data = Some(cached);
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            lookup.warnings.push(format!(
+                "{kept} issue(s) show cached Wave details because they could not be refreshed"
+            ));
+        }
+        Ok(lookup)
+    }
+
+    fn fetch_by_github(
+        &mut self,
+        slug: &str,
+        references: &[(String, u64)],
+        pending: &[usize],
+        freshness: Freshness,
+        lookup: &mut GitHubLookup,
+    ) -> Result<()> {
+        let mark = |lookup: &mut GitHubLookup, indexes: &[usize], how: WaveLookup| {
+            for index in indexes {
+                lookup.results[*index] = (how, None);
+            }
+        };
+        let program = match self.program(slug, freshness) {
+            Ok(program) => program,
+            Err(error) => {
+                lookup
+                    .warnings
+                    .push(format!("could not read the Wave program {slug}: {error:#}"));
+                mark(lookup, pending, WaveLookup::Error);
+                return Ok(());
+            }
+        };
+        if program.data.is_null() {
+            mark(lookup, pending, WaveLookup::SkippedBudget);
+            return Ok(());
+        }
+        let program_id = record_id(&program.data)?.to_owned();
+        let mut repos: Vec<(String, Vec<usize>)> = Vec::new();
+        for index in pending {
+            let repo = &references[*index].0;
+            match repos
+                .iter_mut()
+                .find(|(known, _)| known.eq_ignore_ascii_case(repo))
+            {
+                Some((_, indexes)) => indexes.push(*index),
+                None => repos.push((repo.clone(), vec![*index])),
+            }
+        }
+        for (repo, indexes) in repos {
+            let example = format!("{repo}#{}", references[indexes[0]].1);
+            let repo_id = match self.store.repo_id(&program_id, &repo)? {
+                Some(id) => Some(id),
+                None => match self.search_repo_id(&program_id, &repo, GITHUB_LOOKUP_MIN_BUDGET)? {
+                    RepoSearch::Found => self.store.repo_id(&program_id, &repo)?,
+                    RepoSearch::Absent => {
+                        for index in &indexes {
+                            let (repo, number) = &references[*index];
+                            self.save_absence(&program_id, repo, *number)?;
+                        }
+                        mark(lookup, &indexes, WaveLookup::NotInWave);
+                        continue;
+                    }
+                    RepoSearch::TooSmall | RepoSearch::Budget => {
+                        mark(lookup, &indexes, WaveLookup::SkippedBudget);
+                        continue;
+                    }
+                    RepoSearch::Failed(error) => {
+                        lookup.warnings.push(format!(
+                            "could not look up repository {repo} on Wave ({error:#}); try `dwave issue show {example}`"
+                        ));
+                        mark(lookup, &indexes, WaveLookup::Error);
+                        continue;
+                    }
+                    RepoSearch::NoUuid => None,
+                    RepoSearch::Unfinished => {
+                        lookup.warnings.push(format!(
+                            "repository {repo} was not among the first {REPO_LOOKUP_PAGES} pages of Wave's repository search; try `dwave issue show {example}`"
+                        ));
+                        mark(lookup, &indexes, WaveLookup::Error);
+                        continue;
+                    }
+                },
+            };
+            let Some(repo_id) = repo_id else {
+                lookup.warnings.push(format!(
+                    "Wave listed repository {repo} without its UUID, so its issues cannot be listed; try `dwave issue show {example}`"
+                ));
+                mark(lookup, &indexes, WaveLookup::Error);
+                continue;
+            };
+            self.list_repo_issues(&program_id, &repo, &repo_id, references, indexes, lookup)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the Wave issues of one repository, in every state, until the
+    /// wanted ones are found or the listing ends.
+    fn list_repo_issues(
+        &mut self,
+        program_id: &str,
+        repo: &str,
+        repo_id: &str,
+        references: &[(String, u64)],
+        mut wanted: Vec<usize>,
+        lookup: &mut GitHubLookup,
+    ) -> Result<()> {
+        let query = RemoteQuery {
+            program_id: program_id.to_owned(),
+            repo_id: Some(repo_id.to_owned()),
+            sort_by: Some("updatedAt".into()),
+            sort_order: Some("desc".into()),
+            limit: PAGE_LIMIT,
+            ..RemoteQuery::default()
+        };
+        let mut seen = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let failed = loop {
+            let Some(result) = self.request(|source| source.issues_page(&query, cursor.as_deref()))
+            else {
+                break WaveLookup::SkippedBudget;
+            };
+            let page = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    lookup.warnings.push(format!(
+                        "could not list the Wave issues of {repo} ({error:#}); try `dwave issue show {repo}#{}`",
+                        references[wanted[0]].1
+                    ));
+                    break WaveLookup::Error;
+                }
+            };
+            let now = Utc::now();
+            for issue in &page.data {
+                let Some(number) = github_issue_number(issue) else {
+                    continue;
+                };
+                let same_repo = repo_name(issue)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+                    || issue["repo"]["id"].as_str() == Some(repo_id);
+                let same_program = issue["waveProgramId"]
+                    .as_str()
+                    .is_none_or(|id| id == program_id);
+                if !same_repo || !same_program {
+                    continue;
+                }
+                let (found, rest): (Vec<usize>, Vec<usize>) = wanted
+                    .iter()
+                    .partition(|index| references[**index].1 == number);
+                if found.is_empty() {
+                    continue;
+                }
+                self.store
+                    .upsert_issue_for_program(issue, Some(program_id), now)?;
+                for index in found {
+                    lookup.results[index] = (WaveLookup::Fetched, Some(issue.clone()));
+                }
+                wanted = rest;
+            }
+            if wanted.is_empty() {
+                return Ok(());
+            }
+            match page.next_cursor {
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                Some(_) => {
+                    lookup.warnings.push(format!(
+                        "Wave returned a repeated cursor while listing the issues of {repo}"
+                    ));
+                    break WaveLookup::Error;
+                }
+                None => {
+                    // The whole repository was listed: these are not on Wave.
+                    for index in &wanted {
+                        let (repo, number) = &references[*index];
+                        self.save_absence(program_id, repo, *number)?;
+                        lookup.results[*index] = (WaveLookup::NotInWave, None);
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        for index in wanted {
+            lookup.results[index] = (failed, None);
+        }
+        Ok(())
+    }
+
+    /// Records that Wave has no `repo#number` in the program, and forgets
+    /// any record of it cached before.
+    fn save_absence(&mut self, program_id: &str, repo: &str, number: u64) -> Result<()> {
+        let now = Utc::now();
+        self.store.save_repo_listing(
+            &absence_key(program_id, repo, number),
+            &serde_json::json!({ "repo": repo, "number": number }),
+            now,
+        )?;
+        if let Some(id) = self
+            .store
+            .cached_issue_reference(program_id, repo, number)?
+        {
+            self.store.set_issue_missing(&id, now)?;
+        }
+        Ok(())
     }
 
     pub fn issue(
@@ -2518,6 +2853,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             result => Some(result),
         }
     }
+}
+
+/// Where the evidence that Wave has no `repo#number` in a program is kept.
+fn absence_key(program_id: &str, repo: &str, number: u64) -> String {
+    format!(
+        "wave-absent:{program_id}:{}#{number}",
+        repo.to_ascii_lowercase()
+    )
 }
 
 /// A program repository's identity across upstream pages.

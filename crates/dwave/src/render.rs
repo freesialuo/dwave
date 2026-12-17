@@ -1512,7 +1512,7 @@ fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()>
             out,
             color,
             &format!(
-                "{:<8} {:<width$} {:<6} {:<16} {:<8} {:>6}  TITLE",
+                "{:<8} {:<width$} {:<6} {:<16} {:<11} {:>6}  TITLE",
                 "STATUS", "REPO#ISSUE", "STATE", "APPLIED (UTC)", "WAVE ID", "POINTS"
             ),
         )?;
@@ -1524,12 +1524,18 @@ fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()>
                     || "-".to_owned(),
                     |at| at.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
                 );
+            // An issue Wave does not have is marked; one not looked up is
+            // blank, and a warning says why.
+            let wave_id = if row["wave_lookup"] == "not_in_wave" {
+                "not in Wave".to_owned()
+            } else {
+                fit(&cell(&row["wave_id"]), 8)
+            };
             writeln!(
                 out,
-                "{:<8} {reference:<width$} {:<6} {applied:<16} {:<8} {:>6}  {}",
+                "{:<8} {reference:<width$} {:<6} {applied:<16} {wave_id:<11} {:>6}  {}",
                 cell(&row["status"]),
                 cell(&row["state"]),
-                fit(&cell(&row["wave_id"]), 8),
                 cell(&row["points"]),
                 fit(&cell(&row["title"]), 80),
             )?;

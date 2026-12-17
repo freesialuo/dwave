@@ -12,9 +12,9 @@ use std::{
 };
 use wave_core::{
     applied::{cache_applications, cache_comment_check, cache_login, Application},
-    engine::{Engine, EngineConfig, Freshness, ListingOptions},
+    engine::{Engine, EngineConfig, Freshness, ListingOptions, WaveLookup},
     filter::Filter,
-    source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
+    source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, WaveSource},
     store::Store,
 };
 
@@ -126,6 +126,17 @@ impl WaveSource for Source {
     fn issue(&self, _: &str) -> anyhow::Result<Option<Issue>> {
         anyhow::bail!("fixture has no single-issue endpoint")
     }
+
+    /// The program has one repository, org/project.
+    fn program_repos(&self, _: &str, _: &RepoQuery) -> anyhow::Result<Page<Value>> {
+        Ok(Page {
+            data: vec![
+                json!({"id": "record", "repo": {"id": "project-id", "gitHubRepoFullName": "org/project"}}),
+            ],
+            total: Some(1),
+            next_cursor: None,
+        })
+    }
 }
 
 fn application(repo: &str, number: u64, state: &str, assignees: &[&str]) -> Application {
@@ -217,6 +228,8 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
     assert_eq!(rows[1]["status"], "assigned");
     assert_eq!(rows[2]["status"], "closed");
     assert_eq!(rows[2]["wave_id"], Value::Null);
+    assert_eq!(first["wave_lookup"], "cached");
+    assert_eq!(rows[2]["wave_lookup"], "skipped_offline");
 
     let summary = &out["meta"]["applications"];
     assert_eq!(summary["login"], LOGIN);
@@ -504,7 +517,12 @@ fn watch_list_marks_issues_the_user_applied_to() {
     let fixture = seeded("watch-applied");
     let store = fixture.store();
     let now = Utc::now();
-    for id in ["wave-issue-2", "wave-issue-5", "wave-issue-1"] {
+    for id in [
+        "wave-issue-2",
+        "wave-issue-5",
+        "wave-issue-1",
+        "never-cached",
+    ] {
         store.watch_add(id, None, now).unwrap();
     }
     drop(store);
@@ -536,6 +554,27 @@ fn watch_list_marks_issues_the_user_applied_to() {
     // Nothing cached for #1 offline: unknown, and the result is partial.
     assert_eq!(mark("wave-issue-1"), Value::Null);
     assert_eq!(out["meta"]["partial"], true);
+    // Each mark says what settled it; an issue with no cached GitHub
+    // reference is unknown, and a warning says how to fill it in.
+    let basis = |id: &str| {
+        out["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["issue_id"] == id)
+            .unwrap()["applied_basis"]
+            .clone()
+    };
+    assert_eq!(basis("wave-issue-2"), "comments");
+    assert_eq!(basis("wave-issue-1"), "unknown");
+    assert_eq!(mark("never-cached"), Value::Null);
+    assert_eq!(basis("never-cached"), "no_github_reference");
+    let warnings = out["meta"]["warnings"].to_string();
+    assert!(
+        warnings.contains("1 watched issue(s) have no cached GitHub reference")
+            && warnings.contains("dwave issue show never-cached"),
+        "{warnings}"
+    );
 
     // Without --applied the entries are unchanged.
     let plain = envelope(&fixture.run(&["--offline", "--json", "watch", "list"]), 0);
@@ -685,4 +724,61 @@ fn an_old_read_without_an_application_no_longer_keeps_a_search_hit_listed() {
         .expect("org/project#5 is listed");
     assert_eq!(row["applied_at"], Value::Null);
     assert_eq!(applied["meta"]["partial"], true);
+}
+
+#[test]
+fn applied_says_why_a_row_has_no_wave_details() {
+    let fixture = seeded("applied-wave-lookup");
+    // other/repo#7 is not cached, and offline it is not looked up.
+    let out = envelope(&fixture.run(&["--offline", "--json", "applied"]), 0);
+    assert_eq!(
+        out["meta"]["applications"]["wave_lookup"],
+        json!({"cached": 2, "fetched": 0, "not_in_wave": 0,
+               "skipped_offline": 1, "skipped_budget": 0, "error": 0})
+    );
+    let warnings = out["meta"]["warnings"].to_string();
+    assert!(
+        warnings
+            .contains("1 application(s) have no Wave ID or points (wave_lookup: skipped_offline)")
+            && warnings.contains("rerun without --offline")
+            && warnings.contains("dwave issue show other/repo#7"),
+        "{warnings}"
+    );
+    // Offline alone does not make the result partial; the warning says why.
+    assert_eq!(out["meta"]["partial"], false);
+    let human = fixture.run(&["--offline", "applied"]);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("Warning: 1 application(s) have no Wave ID or points"),
+        "{stderr}"
+    );
+
+    // A lookup finds that other/repo is not in the program: the row says
+    // so, in JSON and in the WAVE ID column, and nothing is left to warn.
+    let mut store = fixture.store();
+    let lookup = Engine::new(&mut store, &Source, EngineConfig::default())
+        .issues_by_github("stellar", &[("other/repo".into(), 7)], Freshness::Default)
+        .unwrap();
+    assert_eq!(lookup.results[0].0, WaveLookup::NotInWave);
+    drop(store);
+    let out = envelope(&fixture.run(&["--offline", "--json", "applied"]), 0);
+    let row = out["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == 7)
+        .unwrap();
+    assert_eq!(
+        (&row["wave_lookup"], &row["wave_id"]),
+        (&json!("not_in_wave"), &Value::Null)
+    );
+    assert_eq!(out["meta"]["applications"]["wave_lookup"]["not_in_wave"], 1);
+    assert!(!out["meta"]["warnings"].to_string().contains("wave_lookup"));
+    let human = fixture.run(&["--offline", "applied"]);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.contains("other/repo#7"))
+        .unwrap();
+    assert!(line.contains("not in Wave"), "{stdout}");
 }
