@@ -7,10 +7,11 @@ use std::{
     io::{self, IsTerminal, Write},
 };
 use wave_core::{
+    drift::Drift,
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
-    github::{GhIssueStatus, GhPr, TIMELINE_EVENTS},
+    github::{GhIssueStatus, GhPr, COMMENTS, TIMELINE_EVENTS},
     repos::AVAILABLE_FIELD,
     rollup::weighted_points,
     store::Store,
@@ -88,6 +89,38 @@ pub struct GitHubCheck {
     /// Matching issues that were not checked because the requested page was
     /// already full; they belong to later pages.
     pub unchecked: u64,
+    /// Checked issues where GitHub disagrees with Wave (each row's
+    /// `github_drift`), including taken issues that were left out.
+    pub drift: u64,
+    pub drift_by: DriftCounts,
+}
+
+/// Issues where GitHub disagrees with Wave, by reason; an issue counts
+/// under every reason that applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DriftCounts {
+    pub assignee: u64,
+    pub pr: u64,
+    pub closed: u64,
+    pub applications: u64,
+}
+
+impl GitHubCheck {
+    /// Counts one checked issue's disagreements with Wave.
+    pub fn count_drift(&mut self, reasons: &[Drift]) {
+        if reasons.is_empty() {
+            return;
+        }
+        self.drift += 1;
+        for reason in reasons {
+            *match reason {
+                Drift::Assignee => &mut self.drift_by.assignee,
+                Drift::Pr => &mut self.drift_by.pr,
+                Drift::Closed => &mut self.drift_by.closed,
+                Drift::Applications => &mut self.drift_by.applications,
+            } += 1;
+        }
+    }
 }
 
 /// The issues a GitHub check looked at.
@@ -560,6 +593,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     writeln!(out, "GitHub: not found (see warnings)")?;
                 } else {
                     for line in github_lines(github, repo_name(data)) {
+                        writeln!(out, "{line}")?;
+                    }
+                    if let Some(line) = drift_line(data) {
                         writeln!(out, "{line}")?;
                     }
                 }
@@ -1109,7 +1145,11 @@ fn github_label(issue: &Value) -> String {
         .as_ref()
         .and_then(|status| status.verdict(repo_name(issue)))
     {
-        Some(verdict) => format!(" [GitHub: {}]", clean(&verdict.replace(" on GitHub", ""))),
+        Some(verdict) => format!(
+            " [GitHub: {}{}]",
+            clean(&verdict.replace(" on GitHub", "")),
+            status.as_ref().map_or_else(String::new, applicants_note)
+        ),
         None if issue["github_missing"] == true => " [GitHub: not found]".into(),
         None if github.is_null() => " [GitHub unavailable]".into(),
         // A record without a verdict, as stored before 0.3.2.
@@ -1120,6 +1160,45 @@ fn github_label(issue: &Value) -> String {
             github["linked_prs"].as_array().map_or(0, Vec::len),
         ),
     }
+}
+
+/// ` · 2 applicants` when GitHub shows Drips application comments.
+fn applicants_note(status: &GhIssueStatus) -> String {
+    match status.applications.as_ref().map_or(0, |found| found.count) {
+        0 => String::new(),
+        1 => " · 1 applicant".into(),
+        count => format!(" · {count} applicants"),
+    }
+}
+
+/// `issue show --github`: who applied through Drips, as GitHub comments
+/// show it. `None` when the comments were not read.
+fn applicants_line(status: &GhIssueStatus) -> Option<String> {
+    let found = status.applications.as_ref()?;
+    let window = if found.truncated {
+        format!(" (only the last {COMMENTS} comments were read)")
+    } else {
+        String::new()
+    };
+    Some(match &found.latest_at {
+        Some(latest) if !found.applicants.is_empty() => format!(
+            "GitHub applicants: {} (latest {}){window}",
+            clean(&found.applicants.join(", ")),
+            latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        _ if !found.applicants.is_empty() => format!(
+            "GitHub applicants: {}{window}",
+            clean(&found.applicants.join(", "))
+        ),
+        _ => format!("GitHub applicants: none{window}"),
+    })
+}
+
+/// The reasons in a row's `github_drift`, in words.
+fn drift_line(issue: &Value) -> Option<String> {
+    let reasons: Vec<Drift> = serde_json::from_value(issue.get("github_drift")?.clone()).ok()?;
+    let words: Vec<_> = reasons.iter().map(|reason| reason.describe()).collect();
+    (!words.is_empty()).then(|| format!("GitHub disagrees with Wave: {}", words.join("; ")))
 }
 
 /// A `github` value as the status it stores, if it is one.
@@ -1161,6 +1240,7 @@ fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
             clean(&status.assignees.join(", "))
         }
     ));
+    lines.extend(applicants_line(&status));
     match &status.prs {
         Some(prs) if !prs.is_empty() => {
             for pr in prs {
@@ -1227,6 +1307,10 @@ fn github_summary(github: &Value) -> String {
         (false, false) => format!("PR {}", prs.join(", PR ")),
         (false, true) => format!("PR {} ({})", prs.join(", PR "), timeline_note()),
     });
+    let applicants = applicants_note(&status);
+    if let Some(count) = applicants.strip_prefix(" · ") {
+        parts.push(count.to_owned());
+    }
     parts.extend(status.verdict(None));
     clean(&parts.join("; "))
 }
@@ -1299,6 +1383,23 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
         parts.push(format!(
             "{} not checked yet (use --all or --group-by repo to check every match)",
             check.unchecked
+        ));
+    }
+    if check.drift > 0 {
+        let reasons: Vec<_> = [
+            (check.drift_by.assignee, "assigned"),
+            (check.drift_by.pr, "open PR"),
+            (check.drift_by.closed, "closed"),
+            (check.drift_by.applications, "with applicants"),
+        ]
+        .into_iter()
+        .filter(|(issues, _)| *issues > 0)
+        .map(|(issues, reason)| format!("{issues} {reason}"))
+        .collect();
+        parts.push(format!(
+            "{} out of date on Wave ({})",
+            check.drift,
+            reasons.join(", ")
         ));
     }
     writeln!(out, "GitHub: {}", parts.join(" · "))
@@ -1835,6 +1936,7 @@ mod tests {
             missing: 1,
             unverified: 1,
             unchecked: 1,
+            ..GitHubCheck::default()
         });
         let output = rendered(&report);
         let lines: Vec<_> = output.lines().collect();
@@ -2317,5 +2419,91 @@ mod tests {
         assert_eq!(usd(&json!("-1000.00")), "-$1,000");
         assert_eq!(usd(&Value::Null), "-");
         assert_eq!(usd(&json!("n/a")), "n/a");
+    }
+
+    #[test]
+    fn applicants_and_wave_drift_show_on_rows_issue_details_and_footers() {
+        use wave_core::applications::GhApplications;
+
+        let applied = |count: u64, truncated: bool| {
+            let status = GhIssueStatus {
+                applications: Some(Box::new(GhApplications {
+                    count,
+                    applicants: ["alice", "bob"][..count as usize]
+                        .iter()
+                        .map(|login| (*login).to_owned())
+                        .collect(),
+                    latest_at: (count > 0).then(|| "2026-12-16T07:00:00Z".parse().unwrap()),
+                    truncated,
+                })),
+                ..GhIssueStatus::new("org/project", "open", [], [])
+            };
+            serde_json::to_value(status).unwrap()
+        };
+        let row = |github: Value| {
+            json!({
+                "id": "a", "title": "Row", "points": 10, "pendingApplicationsCount": 0,
+                "repo": { "gitHubRepoFullName": "org/project" }, "gitHubIssueNumber": 7,
+                "github": github, "github_as_of": "2026-12-16T08:00:00Z",
+                "github_drift": ["applications"],
+            })
+        };
+        assert_eq!(
+            github_label(&row(applied(2, false))),
+            " [GitHub: available · 2 applicants]"
+        );
+        assert_eq!(
+            github_label(&row(applied(1, false))),
+            " [GitHub: available · 1 applicant]"
+        );
+        assert_eq!(
+            github_label(&row(applied(0, false))),
+            " [GitHub: available]"
+        );
+        assert_eq!(
+            github_summary(&applied(2, false)),
+            "open; no assignee; no PR; 2 applicants; available on GitHub"
+        );
+
+        let show = |github: Value| {
+            let mut data = row(github);
+            data["title"] = json!("Fix it");
+            rendered(&Report::new(View::Issue { body: false }, data, None))
+        };
+        assert_eq!(
+            github_part(&show(applied(2, true))),
+            [
+                "GitHub: available on GitHub",
+                "GitHub state: open",
+                "GitHub assignees: none",
+                "GitHub applicants: alice, bob (latest 2026-12-16T07:00:00Z) (only the last 20 comments were read)",
+                "GitHub PRs: none",
+                "GitHub disagrees with Wave: applicants on GitHub, none pending on Wave",
+                "GitHub as of: 2026-12-16T08:00:00Z",
+            ]
+        );
+        assert!(github_part(&show(applied(0, false))).contains(&"GitHub applicants: none"));
+        // A status that did not read the comments says nothing about them.
+        assert!(!show(github("open", &[], vec![])).contains("GitHub applicants"));
+
+        let mut report = Report::new(
+            View::Issues { weighted: false },
+            json!([row(applied(2, false))]),
+            None,
+        );
+        report.page = Some(Page::new(1, 20, 1));
+        let mut check = GitHubCheck {
+            issues: 3,
+            verified: 3,
+            ..GitHubCheck::default()
+        };
+        check.count_drift(&[Drift::Applications]);
+        check.count_drift(&[Drift::Assignee, Drift::Pr]);
+        check.count_drift(&[]);
+        assert_eq!(check.drift, 2);
+        report.meta.github_check = Some(check);
+        assert!(rendered(&report).ends_with(
+            "\nGitHub: 3 of 3 listed issue(s) checked · none taken · 2 out of date on Wave (1 assigned, 1 open PR, 1 with applicants)\n"
+        ));
     }
 }
