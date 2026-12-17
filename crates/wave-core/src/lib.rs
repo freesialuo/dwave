@@ -9,7 +9,9 @@
 //! - [`github::GitHubClient`] for cross-checking issues with GitHub: batched GraphQL status checks cached per issue, with a conditional (`ETag`/`304`) REST fallback when no token is available, and
 //! - tolerant typed projections ([`Issue`], [`IssueState`], [`Program`], [`Repo`], [`Wave`], [`WaveStatus`]) that preserve unrecognized fields in `extra`.
 
+pub mod applications;
 pub mod config;
+pub mod drift;
 pub mod engine;
 pub mod farm;
 pub mod filter;

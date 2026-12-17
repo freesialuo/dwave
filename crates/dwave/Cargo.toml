@@ -13,3 +13,6 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wave-core = { path = "../wave-core" }
+
+[dev-dependencies]
+reqwest.workspace = true

@@ -643,16 +643,17 @@ fn issue_show_github_prints_readable_status_and_keeps_json_structured() {
         .filter(|line| line.starts_with("GitHub") && !line.starts_with("GitHub issue:"))
         .collect();
     assert_eq!(
-        github[..4],
+        github[..5],
         [
             "GitHub: taken: open PR #91",
             "GitHub state: open",
             "GitHub assignees: none",
             "GitHub PR: #91 open, closes this issue  https://github.com/org/project/pull/91",
+            "GitHub disagrees with Wave: open PR on GitHub, no Wave PR link",
         ],
         "{stdout}"
     );
-    assert!(github[4].starts_with("GitHub as of: 20"), "{stdout}");
+    assert!(github[5].starts_with("GitHub as of: 20"), "{stdout}");
     assert!(
         !stdout.contains("linked_prs") && !stdout.contains('{'),
         "{stdout}"
@@ -981,6 +982,7 @@ fn renders_offline_program_waves_and_issue_pages_from_the_shared_store() {
             "filtered": true, "scope": "new", "issues": 1, "verified": 0, "taken": 0,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
             "removed": 0, "missing": 1, "unverified": 0, "unchecked": 0,
+            "drift": 0, "drift_by": { "assignee": 0, "pr": 0, "closed": 0, "applications": 0 },
         })
     );
     assert_eq!(unlinked["page"]["total"], 0);
@@ -1137,6 +1139,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
             "issues": 1, "verified": 1, "taken": 1,
             "taken_by": { "closed": 0, "assignee": 1, "closing_pr": 0, "referencing_pr": 0 },
             "removed": u64::from(filtered), "missing": 0, "unverified": 0, "unchecked": 0,
+            "drift": 1, "drift_by": { "assignee": 1, "pr": 0, "closed": 0, "applications": 0 },
         })
     };
     for filter in [
@@ -1167,7 +1170,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
         stdout.ends_with(
             " No PR yet [GitHub: taken: assigned to al]\n\
              Page 1 of 1 · 1 of 1 issue(s)\n\
-             GitHub: 1 of 1 listed issue(s) checked · 1 taken (1 assigned)\n"
+             GitHub: 1 of 1 listed issue(s) checked · 1 taken (1 assigned) · 1 out of date on Wave (1 assigned)\n"
         ),
         "{stdout}"
     );
@@ -1183,6 +1186,7 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
             "issues": 1, "verified": 0, "taken": 0,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
             "removed": 0, "missing": 0, "unverified": 1, "unchecked": 0,
+            "drift": 0, "drift_by": { "assignee": 0, "pr": 0, "closed": 0, "applications": 0 },
         })
     };
     let verified = envelope(
@@ -1339,6 +1343,7 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
             "filtered": true, "scope": "new", "issues": 4, "verified": 3, "taken": 2,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 2, "referencing_pr": 0 },
             "removed": 2, "missing": 0, "unverified": 1, "unchecked": 0,
+            "drift": 2, "drift_by": { "assignee": 0, "pr": 2, "closed": 0, "applications": 0 },
         })
     );
     assert_eq!(first["meta"]["partial"], true);
@@ -1410,7 +1415,7 @@ fn new_issues_page_through_the_whole_queue_when_github_removes_some() {
     );
     assert!(
         stdout.contains(
-            "\nGitHub: 3 of 4 new issue(s) checked · 2 taken and left out (2 open PR) · 1 could not be checked and wait for the next run\n"
+            "\nGitHub: 3 of 4 new issue(s) checked · 2 taken and left out (2 open PR) · 1 could not be checked and wait for the next run · 2 out of date on Wave (2 open PR)\n"
         ),
         "{stdout}"
     );
@@ -1539,6 +1544,7 @@ fn issues_github_has_no_record_of_are_left_out_for_good() {
             "filtered": true, "scope": "matching", "issues": 4, "verified": 2, "taken": 0,
             "taken_by": { "closed": 0, "assignee": 0, "closing_pr": 0, "referencing_pr": 0 },
             "removed": 0, "missing": 2, "unverified": 0, "unchecked": 0,
+            "drift": 0, "drift_by": { "assignee": 0, "pr": 0, "closed": 0, "applications": 0 },
         })
     );
     assert_eq!(
@@ -2623,6 +2629,7 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
         "filtered": true, "scope": "matching", "issues": 9, "verified": 9, "taken": 4,
         "taken_by": { "closed": 1, "assignee": 1, "closing_pr": 1, "referencing_pr": 1 },
         "removed": 4, "missing": 0, "unverified": 0, "unchecked": 0,
+        "drift": 4, "drift_by": { "assignee": 1, "pr": 2, "closed": 1, "applications": 0 },
     });
 
     // Wave lists nine issues as available; GitHub shows four of them taken.
@@ -2681,7 +2688,7 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
     assert_eq!(lines[6], "Page 1 of 1 · 5 of 5 issue(s)");
     assert_eq!(
         lines[7],
-        "GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed)"
+        "GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed) · 4 out of date on Wave (1 assigned, 2 open PR, 1 closed)"
     );
     assert!(!String::from_utf8_lossy(&human.stderr).contains("Warning"));
 
@@ -2717,7 +2724,7 @@ fn github_decides_which_available_issues_are_listed_counted_and_paged() {
     let human = run(&["--group-by", "repo"]);
     assert!(String::from_utf8_lossy(&human.stdout).ends_with(
         "3 repositories · 5 issues · drill in with: dwave issues --repo OWNER/REPO\n\
-         GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed)\n"
+         GitHub: 9 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed) · 4 out of date on Wave (1 assigned, 2 open PR, 1 closed)\n"
     ));
     assert!(!String::from_utf8_lossy(&human.stderr).contains("can lag"));
 
@@ -2764,7 +2771,7 @@ fn github_leaves_out_issues_it_could_not_check_and_says_so() {
     assert!(
         stdout.ends_with(
             "Page 1 · 4 of 4 issue(s) confirmed so far\n\
-             GitHub: 8 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed) · 1 could not be checked and left out\n"
+             GitHub: 8 of 9 matching issue(s) checked · 4 taken and left out (1 open PR, 1 PR mention, 1 assigned, 1 closed) · 1 could not be checked and left out · 4 out of date on Wave (1 assigned, 2 open PR, 1 closed)\n"
         ),
         "{stdout}"
     );
