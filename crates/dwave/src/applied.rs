@@ -51,6 +51,9 @@ pub(crate) struct Exclusion {
     /// Search hits whose read that found no application is too old to
     /// trust, before any recheck.
     stale: u64,
+    /// Search hits read again this run that still hold no application:
+    /// settled, so the listed rows' comments are not read twice.
+    reread: BTreeSet<(String, u64)>,
 }
 
 impl Exclusion {
@@ -351,6 +354,7 @@ impl App<'_> {
             rechecked: 0,
             assumed: 0,
             stale: stale.len() as u64,
+            reread: BTreeSet::new(),
         };
         let checks = if recheck && freshness != Freshness::Offline && !stale.is_empty() {
             let batch =
@@ -363,7 +367,10 @@ impl App<'_> {
         };
         for ((repo, number), check) in stale.into_iter().zip(checks) {
             match check {
-                CommentCheck::NotApplied => exclusion.rechecked += 1,
+                CommentCheck::NotApplied => {
+                    exclusion.rechecked += 1;
+                    exclusion.reread.insert(Exclusion::key(&repo, number));
+                }
                 CommentCheck::Applied(_) => {
                     exclusion.rechecked += 1;
                     exclusion.keys.insert(Exclusion::key(&repo, number));
@@ -415,7 +422,12 @@ impl App<'_> {
         });
         let settled: Vec<bool> = issues
             .iter()
-            .map(|issue| checked_applicant(issue, &exclusion.login) == Some(false))
+            .map(|issue| {
+                checked_applicant(issue, &exclusion.login) == Some(false)
+                    || issue_reference(issue).is_some_and(|(repo, number)| {
+                        exclusion.reread.contains(&Exclusion::key(&repo, number))
+                    })
+            })
             .collect();
         let references: Vec<_> = issues
             .iter()

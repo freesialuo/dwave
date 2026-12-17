@@ -1778,12 +1778,21 @@ mod tests {
             vec![graphql_comments(&[(1, false), (2, true)])],
         );
         let app = stale_exclusion_app(&config, Freshness::Fresh, Some(fake));
-        let (ids, meta, _) = excluded_numbers(&app, Freshness::Fresh, true);
+        let mut exclusion = app.exclusion(Freshness::Fresh, true).unwrap();
+        let (kept, ids) = exclusion.exclude(rows(1..=2));
         assert_eq!(ids, ["issue-2"]);
+        let meta = exclusion.meta();
         assert_eq!(
             (&meta["rechecked"], &meta["assumed_applied"]),
             (&json!(2), &json!(0))
         );
+        assert_eq!(app.gateway.metrics().requests, 3);
+        // The listed #1 was just read again: it is not read a second time.
+        let mut warnings = Vec::new();
+        let kept = app
+            .confirm_listed(&mut exclusion, kept, &mut warnings)
+            .unwrap();
+        assert_eq!(kept.len(), 1);
         assert_eq!(app.gateway.metrics().requests, 3);
         // A --fresh rollup reads nothing again: both hits count as applied.
         let app = stale_exclusion_app(&config, Freshness::Fresh, None);
