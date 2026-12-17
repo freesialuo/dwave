@@ -232,6 +232,9 @@ pub struct RepoOptions {
     pub limit: u32,
     /// One-based page of the sorted catalogue.
     pub page: u32,
+    /// Leave out repositories that [`crate::farm::AUTHORSHIP_FIELD`] marks
+    /// as templated issue farms; needs the cached available-issue scope.
+    pub hide_farms: bool,
 }
 
 fn repo_search(search: Option<&str>) -> Option<&str> {
@@ -271,6 +274,7 @@ impl Default for RepoOptions {
             sort: None,
             limit: 20,
             page: 1,
+            hide_farms: false,
         }
     }
 }
@@ -631,6 +635,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
         }
         Availability::annotate(rollup.as_ref(), &mut data);
+        crate::farm::annotate(
+            rollup.as_ref().map(|_| available.data.as_slice()),
+            &mut data,
+        );
+        if options.hide_farms {
+            if rollup.is_some() {
+                data.retain(|record| !crate::farm::record_is_farm(record));
+            } else {
+                warnings.push(format!(
+                    "issue farms are not hidden because the available-issue scope is not completely synced; run: {sync}"
+                ));
+            }
+        }
         // Wave's search is a loose filter in its own sort order, so a search
         // without a sort key ranks its matches by name here.
         match (order, options.search()) {

@@ -1993,6 +1993,7 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
     assert_eq!(first["data"][0], {
         let mut top = record(0);
         top["dwave_available"] = Value::Null;
+        top["dwave_authorship"] = Value::Null;
         top
     });
     assert_eq!(first["data"][1]["repo"]["gitHubRepoFullName"], "org/repo-1");
@@ -2009,13 +2010,20 @@ fn repos_pages_through_a_program_and_shows_multipliers_and_tags() {
         .map(|record| record["repo"]["gitHubRepoFullName"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["org/repo-2", "org/repo-3"]);
-    // JSON keeps Wave's record and adds exactly one field to it.
+    // JSON keeps Wave's record and adds only dwave's own fields to it.
     let mut wave_record = second["data"][0].clone();
     assert_eq!(
         wave_record
             .as_object_mut()
             .unwrap()
             .remove("dwave_available"),
+        Some(Value::Null)
+    );
+    assert_eq!(
+        wave_record
+            .as_object_mut()
+            .unwrap()
+            .remove("dwave_authorship"),
         Some(Value::Null)
     );
     assert_eq!(wave_record, record(2));

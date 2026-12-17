@@ -615,6 +615,11 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     fit(&languages(&row["repo"]["languages"]), 28),
                     fit(&tags(&row["repo"]["tags"]), 40),
                 )?;
+                if let Some(note) =
+                    wave_core::farm::farm_note(&row[wave_core::farm::AUTHORSHIP_FIELD])
+                {
+                    writeln!(out, "  ^ {}", clean(&note))?;
+                }
             }
             match &report.page {
                 Some(page) if rows.is_empty() && !page.total_exact => writeln!(

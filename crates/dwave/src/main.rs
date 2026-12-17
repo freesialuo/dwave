@@ -293,6 +293,7 @@ impl<'a> App<'a> {
             sort: args.sort.map(Into::into),
             limit: args.limit,
             page: args.page,
+            hide_farms: args.hide_farms,
         };
         let listing = self.engine().ranked_repos(program, &options)?;
         let mut report =

@@ -110,7 +110,13 @@ Columns:
   MULT          The repository's points multiplier
 
 JSON keeps each Wave record and adds `dwave_available` ({issues, points,
-weighted_points, as_of}, or null while that scope is not synced).";
+weighted_points, as_of}, or null while that scope is not synced).
+
+FARM under a row marks a possible templated issue farm: at least 10 available
+issues, and one author filed 80% or more of them or 50% or more share one title
+template. JSON adds `dwave_authorship` ({issues, top_author, top_author_issues,
+top_author_share, authors, similar_titles, similar_share, sample_title, farm},
+or null while that scope is not synced); --hide-farms leaves farms out.";
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
@@ -262,6 +268,11 @@ pub struct ReposArgs {
     /// One-based result page.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub page: u32,
+
+    /// Leave out repositories marked FARM (templated issue farms), judged from
+    /// the cached available-issue scope; needs that scope synced.
+    #[arg(long)]
+    pub hide_farms: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod farm;
 pub mod filter;
 pub mod gateway;
 pub mod github;
