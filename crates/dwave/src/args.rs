@@ -106,7 +106,9 @@ Columns:
                 issue scope (`dwave sync --unassigned --no-pr`); `-` until it
                 is synced
   WEIGHTED PTS  Points of those available issues times the repository multiplier
-  POINTS LEFT   The repository's remaining points budget
+  POINTS LEFT   The repository's remaining points budget; it only limits
+                maintainers adding new issues, and issues already listed still
+                pay in full
   MULT          The repository's points multiplier
 
 JSON keeps each Wave record and adds `dwave_available` ({issues, points,

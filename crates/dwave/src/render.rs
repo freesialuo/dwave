@@ -867,7 +867,12 @@ fn next_run(next: &str, plan: &Value) -> String {
         format!("{}; {what}", parts.join(" + "))
     };
     let budget = match (plan["suggested_max_requests"].as_u64(), next, bound) {
-        (None, ..) => String::new(),
+        (None, ..) => match plan["auto_max_requests"].as_u64() {
+            Some(raised) => format!(
+                "; more than the request budget, so the run raises it to {raised} (--max-requests caps it)"
+            ),
+            None => String::new(),
+        },
         (Some(enough), "full", Some("at_most")) => {
             format!("; may exceed the request budget, --max-requests {enough} is enough")
         }
@@ -2131,6 +2136,19 @@ mod tests {
         assert_eq!(
             next_run("full", &small),
             "~3 requests (1 program record + 1 probe + 1 page; full sync)"
+        );
+    }
+
+    #[test]
+    fn plan_says_when_a_first_full_sync_raises_its_own_budget() {
+        let plan = json!({
+            "mode": "scoped_sync", "estimated_requests": 160, "max_requests": 50,
+            "next_run": { "requests": 160, "bound": "about", "program": 0, "repo_lookup": 0, "probe": 0, "pages": 160 },
+            "auto_max_requests": 170,
+        });
+        assert_eq!(
+            next_run("full", &plan),
+            "~160 requests (160 pages; full sync); more than the request budget, so the run raises it to 170 (--max-requests caps it)"
         );
     }
 

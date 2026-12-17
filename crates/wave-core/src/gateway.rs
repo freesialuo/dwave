@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -280,7 +281,8 @@ impl TokenBucket {
 }
 
 pub struct Gateway {
-    cap: u32,
+    /// Grows only, through [`Gateway::extend_cap`].
+    cap: AtomicU32,
     wave_policy: HostPolicy,
     transport: Box<dyn HttpTransport>,
     state: Mutex<State>,
@@ -318,7 +320,7 @@ impl Gateway {
             "request timeout must be positive"
         );
         Ok(Self {
-            cap: max_requests,
+            cap: AtomicU32::new(max_requests),
             wave_policy,
             transport: Box::new(transport),
             state: Mutex::new(State::default()),
@@ -326,7 +328,17 @@ impl Gateway {
     }
 
     pub fn remaining(&self) -> u32 {
-        self.cap - self.metrics().requests
+        let requests = self.metrics().requests;
+        self.cap.load(Ordering::SeqCst).saturating_sub(requests)
+    }
+
+    /// Allow `extra` more requests in this gateway's budget.
+    pub fn extend_cap(&self, extra: u32) {
+        // Writers take the state lock, which also orders this against
+        // `start_attempt`'s check.
+        let _state = self.state.lock().expect("gateway state poisoned");
+        let cap = self.cap.load(Ordering::SeqCst);
+        self.cap.store(cap.saturating_add(extra), Ordering::SeqCst);
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -445,7 +457,7 @@ impl Gateway {
         loop {
             let delay = {
                 let mut state = self.state.lock().expect("gateway state poisoned");
-                if state.metrics.requests == self.cap {
+                if state.metrics.requests >= self.cap.load(Ordering::SeqCst) {
                     return Err(BudgetExhausted.into());
                 }
                 let now = Instant::now();

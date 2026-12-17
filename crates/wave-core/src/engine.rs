@@ -20,6 +20,9 @@ const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const REPO_LOOKUP_PAGES: u32 = 5;
 /// One repository-search request plus the listing's probe and first page.
 const REPO_LOOKUP_MIN_BUDGET: u64 = 3;
+/// The most a run may raise its own budget to for a first full sync, when
+/// the caller set no explicit cap (see [`EngineConfig::auto_max_requests`]).
+pub const AUTO_MAX_REQUESTS: u64 = 400;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Freshness {
@@ -61,6 +64,10 @@ pub struct EngineConfig {
     pub overlap: Duration,
     pub full_interval: Duration,
     pub max_requests: u64,
+    /// When set, a first full sync that does not fit `max_requests` raises
+    /// the run's budget to the measured size plus spare for retries, up to
+    /// this ceiling, instead of failing. `None` keeps `max_requests` strict.
+    pub auto_max_requests: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +80,7 @@ impl Default for EngineConfig {
             overlap: Duration::from_secs(10 * 60),
             full_interval: Duration::from_secs(24 * 60 * 60),
             max_requests: 50,
+            auto_max_requests: None,
         }
     }
 }
@@ -1445,12 +1453,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 if let Some(pages) =
                     pages.filter(|pages| bound != Bound::AtLeast && *pages > remaining)
                 {
+                    // `sync_scope` raises the budget of a first full sync by
+                    // itself when the caller set no explicit cap.
+                    let mandatory = state.full_at.is_none() || options.full;
+                    let used = self.config.max_requests.saturating_sub(remaining);
+                    plan.auto_max_requests = self
+                        .auto_budget(used, pages)
+                        .filter(|_| next == NextSync::Full && mandatory);
                     // Like the hint in `sync_scope`'s budget error: what
                     // precedes the pages, with a probe, and 5% spare.
                     let before =
                         next_run.program + next_run.repo_lookup + u64::from(next == NextSync::Full);
-                    plan.suggested_max_requests =
-                        Some((before + pages + pages.div_ceil(20)).next_multiple_of(10));
+                    plan.suggested_max_requests = plan
+                        .auto_max_requests
+                        .is_none()
+                        .then(|| (before + pages + pages.div_ceil(20)).next_multiple_of(10));
                 }
                 next
             }
@@ -1610,9 +1627,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         Mode::Passthrough => {
                             !self.passthrough(&key, &plan.remote, &mut state, filter, effective)?
                         }
-                        Mode::ScopedSync => {
-                            !self.sync_scope(&key, &plan.remote, &mut state, effective)?
-                        }
+                        Mode::ScopedSync => !self.sync_scope(
+                            &key,
+                            &plan.remote,
+                            &mut state,
+                            effective,
+                            &mut warnings,
+                        )?,
                     };
                 }
             } else {
@@ -1635,8 +1656,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else if budget_reached {
                 partial = true;
                 warnings.push(
-                    "request budget reached; the next run can continue from the cached cursor"
-                        .into(),
+                    "request budget reached; rerun to continue from the cached cursor".into(),
                 );
             } else if lock_busy {
                 partial = true;
@@ -2246,6 +2266,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         remote: &RemoteQuery,
         state: &mut ScopeState,
         options: ListingOptions,
+        warnings: &mut Vec<String>,
     ) -> Result<bool> {
         let now = Utc::now();
         let replace_incremental = options.full
@@ -2272,7 +2293,23 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 } else {
                     None
                 };
-                let remaining = self.remaining();
+                let mut remaining = self.remaining();
+                if let Some(estimate) = state
+                    .estimated_requests
+                    .filter(|estimate| mandatory_full && *estimate > remaining)
+                {
+                    let used = self.config.max_requests.saturating_sub(remaining);
+                    if let Some(raised) = self.auto_budget(used, estimate) {
+                        let default = self.config.max_requests;
+                        let extra = raised - default;
+                        self.config.max_requests = raised;
+                        self.source.extend_budget(extra);
+                        warnings.push(format!(
+                            "this scope's full sync needs about {estimate} page requests, more than the {remaining} left in the request budget of {default}; raised it to {raised} for this run (pass --max-requests to cap it)"
+                        ));
+                        remaining = self.remaining();
+                    }
+                }
                 match state.estimated_requests {
                     Some(estimate) if estimate > remaining && mandatory_full => {
                         self.store.save_scope_state(key, state, now)?;
@@ -2439,6 +2476,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             state,
             now,
         )
+    }
+
+    /// The budget a run may raise itself to so that `pages` page requests
+    /// fit after the `used` ones, with 5% spare for retries; `None` without
+    /// an automatic ceiling, or when that would exceed it.
+    fn auto_budget(&self, used: u64, pages: u64) -> Option<u64> {
+        let ceiling = self.config.auto_max_requests?;
+        let needed = (used + pages + pages.div_ceil(20)).next_multiple_of(10);
+        (needed > self.config.max_requests && needed <= ceiling).then_some(needed)
     }
 
     fn remaining(&self) -> u64 {

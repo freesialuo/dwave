@@ -18,6 +18,7 @@ use wave_core::{
     },
     engine::{
         Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
+        AUTO_MAX_REQUESTS,
     },
     filter::{Bound, Filter, GitHubCost, NextSync, Plan, Sort},
     gateway::{Gateway, HostPolicy},
@@ -202,6 +203,8 @@ impl<'a> App<'a> {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<Self> {
+        // Without --max-requests, a first full sync may raise the budget.
+        let auto_max_requests = max_requests.is_none().then_some(AUTO_MAX_REQUESTS);
         let max_requests = max_requests.unwrap_or(config.max_requests);
         let gateway = Arc::new(Gateway::new(
             max_requests,
@@ -219,6 +222,7 @@ impl<'a> App<'a> {
             overlap: parse_duration(&config.overlap)?,
             full_interval: parse_duration(&config.full_interval)?,
             max_requests: u64::from(max_requests),
+            auto_max_requests,
         };
         Ok(Self {
             config,
