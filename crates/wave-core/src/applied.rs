@@ -1,0 +1,1828 @@
+//! The issues a GitHub user applied to through Drips Wave.
+//!
+//! When someone applies to a Wave issue, Drips posts a comment from the
+//! applicant's own GitHub account on the issue, containing
+//! [`APPLIED_PHRASE`]. The public Wave API exposes no applications, so
+//! GitHub is the only record of them. [`AppliedClient::applications`] finds
+//! them with one GitHub search (`commenter:LOGIN "…" in:comments is:issue`,
+//! 100 results per request), and [`AppliedClient::comments`] confirms an
+//! issue by reading its comments: one GraphQL request per
+//! [`COMMENT_BATCH`] issues with a token, or one REST request per issue
+//! without one. Reading comments both dates an application and catches one
+//! that GitHub search has not indexed yet (search lags new comments by a
+//! few minutes); it also rules out issues where the user only commented
+//! while someone else applied.
+//!
+//! Everything is read-only and drawn from the [`Gateway`] request budget.
+//! Results are cached in the GitHub cache table under `applied:` keys.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use reqwest::{header, Url};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::config::parse_duration;
+use crate::engine::Freshness;
+use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpStatus};
+use crate::github::github_token;
+use crate::store::Store;
+
+/// The text of the comment Drips posts from the applicant's account.
+pub const APPLIED_PHRASE: &str = "has applied to work on this issue";
+/// Drips assigns at most this many issues per organization to one
+/// contributor in one wave.
+pub const ORG_ASSIGNED_LIMIT: u64 = 4;
+/// Drips accepts at most this many pending applications per contributor.
+pub const PENDING_LIMIT: u64 = 15;
+/// Issues whose comments one GraphQL request reads.
+pub const COMMENT_BATCH: usize = 100;
+/// Comments read per issue: one GraphQL connection or one REST page.
+const COMMENTS_PER_PAGE: u32 = 100;
+/// REST pages of comments read per issue before giving up on it.
+const REST_COMMENT_PAGES: usize = 3;
+/// GitHub search returns at most 1,000 results: 10 pages of 100.
+const SEARCH_PAGES: usize = 10;
+const HOST: &str = "api.github.com";
+const VIEWER_KEY: &str = "applied:viewer";
+const UNAUTHENTICATED: &str =
+    "GitHub is unauthenticated (60 requests/hour, 10 searches/minute); set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`, to read the comments of 100 issues per request";
+const BUDGET: &str =
+    "request budget reached before every application was read; rerun to continue (what was read stays cached), or raise --max-requests";
+
+/// One issue the user applied to, as GitHub search reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Application {
+    /// `owner/name` as GitHub reports it now.
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    /// GitHub's state: `open` or `closed`.
+    pub state: String,
+    /// GitHub assignees' logins.
+    pub assignees: Vec<String>,
+    pub url: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+    /// When the application comment was posted, once its comments are read.
+    #[serde(default)]
+    pub applied_at: Option<DateTime<Utc>>,
+}
+
+impl Application {
+    /// The organization or user that owns the repository.
+    pub fn org(&self) -> &str {
+        self.repo
+            .split_once('/')
+            .map_or(&self.repo, |(owner, _)| owner)
+    }
+
+    /// Whether `login` is among the GitHub assignees.
+    pub fn assigned_to(&self, login: &str) -> bool {
+        self.assignees
+            .iter()
+            .any(|assignee| assignee.eq_ignore_ascii_case(login))
+    }
+}
+
+/// Where an application stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationStatus {
+    /// The user is assigned, on GitHub or on Wave. Counts toward the
+    /// per-organization limit, whatever the issue's state.
+    Assigned,
+    /// The issue is open and not assigned to the user, including one that
+    /// GitHub shows as assigned to somebody else: Drips may still count
+    /// the application as pending, so the count errs on the high side.
+    Pending,
+    /// The issue is closed and was not assigned to the user.
+    Closed,
+}
+
+/// The status of `application` for `login`. `wave_assignee` is the login
+/// Wave shows as assigned, when the Wave issue is cached.
+pub fn status(
+    application: &Application,
+    login: &str,
+    wave_assignee: Option<&str>,
+) -> ApplicationStatus {
+    if application.assigned_to(login)
+        || wave_assignee.is_some_and(|assignee| assignee.eq_ignore_ascii_case(login))
+    {
+        ApplicationStatus::Assigned
+    } else if application.state.eq_ignore_ascii_case("open") {
+        ApplicationStatus::Pending
+    } else {
+        ApplicationStatus::Closed
+    }
+}
+
+/// Applications per organization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OrgCount {
+    pub org: String,
+    pub applications: u64,
+    pub pending: u64,
+    pub assigned: u64,
+    pub closed: u64,
+}
+
+/// Counts of applications against the Drips limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub login: String,
+    pub applications: u64,
+    pub pending: u64,
+    pub assigned: u64,
+    pub closed: u64,
+    pub pending_limit: u64,
+    pub org_assigned_limit: u64,
+    /// Most applications first, then by name.
+    pub orgs: Vec<OrgCount>,
+}
+
+/// Counts `(organization, status)` pairs per organization and overall.
+pub fn summarize<'a>(
+    login: &str,
+    rows: impl IntoIterator<Item = (&'a str, ApplicationStatus)>,
+) -> Summary {
+    let mut summary = Summary {
+        login: login.to_owned(),
+        pending_limit: PENDING_LIMIT,
+        org_assigned_limit: ORG_ASSIGNED_LIMIT,
+        ..Summary::default()
+    };
+    let mut orgs: BTreeMap<String, OrgCount> = BTreeMap::new();
+    for (org, status) in rows {
+        let count = orgs
+            .entry(org.to_ascii_lowercase())
+            .or_insert_with(|| OrgCount {
+                org: org.to_owned(),
+                ..OrgCount::default()
+            });
+        count.applications += 1;
+        summary.applications += 1;
+        let (total, own) = match status {
+            ApplicationStatus::Assigned => (&mut summary.assigned, &mut count.assigned),
+            ApplicationStatus::Pending => (&mut summary.pending, &mut count.pending),
+            ApplicationStatus::Closed => (&mut summary.closed, &mut count.closed),
+        };
+        *total += 1;
+        *own += 1;
+    }
+    summary.orgs = orgs.into_values().collect();
+    summary.orgs.sort_by(|left, right| {
+        right.applications.cmp(&left.applications).then_with(|| {
+            left.org
+                .to_ascii_lowercase()
+                .cmp(&right.org.to_ascii_lowercase())
+        })
+    });
+    summary
+}
+
+/// Warnings for counts at or over the Drips limits. The per-organization
+/// limit applies within one wave, so it is checked only when `per_wave`
+/// says the summary covers a single wave's window.
+pub fn limit_warnings(summary: &Summary, per_wave: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let pending = summary.pending;
+    if pending > PENDING_LIMIT {
+        warnings.push(format!(
+            "{pending} pending applications (open issues not assigned to you) exceed the Drips limit of {PENDING_LIMIT}; Drips may refuse new applications until some are resolved"
+        ));
+    } else if pending == PENDING_LIMIT {
+        warnings.push(format!(
+            "{pending} pending applications (open issues not assigned to you) reach the Drips limit of {PENDING_LIMIT}; Drips may refuse new applications until some are resolved"
+        ));
+    }
+    for org in summary.orgs.iter().filter(|_| per_wave) {
+        let name = &org.org;
+        let assigned = org.assigned;
+        if assigned > ORG_ASSIGNED_LIMIT {
+            warnings.push(format!(
+                "{name}: {assigned} issues assigned to you exceed the Drips limit of {ORG_ASSIGNED_LIMIT} per organization per wave"
+            ));
+        } else if assigned == ORG_ASSIGNED_LIMIT {
+            warnings.push(format!(
+                "{name}: {assigned} issues assigned to you reach the Drips limit of {ORG_ASSIGNED_LIMIT} per organization per wave"
+            ));
+        } else if assigned + org.pending > ORG_ASSIGNED_LIMIT {
+            warnings.push(format!(
+                "{name}: {assigned} assigned and {} pending applications, but Drips assigns at most {ORG_ASSIGNED_LIMIT} issues per organization per wave, so at most {} more can be assigned",
+                org.pending,
+                ORG_ASSIGNED_LIMIT - assigned
+            ));
+        }
+    }
+    warnings
+}
+
+/// A time span applications are counted in, such as one wave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Window {
+    pub since: DateTime<Utc>,
+    /// Exclusive; `None` is open-ended.
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl Window {
+    /// Whether the application falls in the window: `None` when that is
+    /// unknown, because its comment was not read. An issue last updated
+    /// before the window cannot have been applied to in it, since the
+    /// comment itself would have updated it.
+    pub fn contains(&self, application: &Application) -> Option<bool> {
+        match application.applied_at {
+            Some(at) => Some(at >= self.since && self.until.is_none_or(|until| at < until)),
+            None if application
+                .updated_at
+                .is_some_and(|updated| updated < self.since) =>
+            {
+                Some(false)
+            }
+            None => None,
+        }
+    }
+}
+
+/// `--since`: a duration before `now` (`7d`), a date (`2026-12-01`, UTC
+/// midnight), or an RFC 3339 time.
+pub fn parse_since(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    if let Ok(duration) = parse_duration(raw) {
+        let delta = chrono::TimeDelta::from_std(duration).ok();
+        return delta
+            .and_then(|delta| now.checked_sub_signed(delta))
+            .with_context(|| format!("--since {raw:?} is outside the supported calendar"));
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(raw) {
+        return Ok(time.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Ok(date
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists")
+            .and_utc());
+    }
+    bail!("invalid --since {raw:?}; use a duration such as 7d, a date such as 2026-12-01, or an RFC 3339 time")
+}
+
+/// A GitHub login: letters, digits and single inner hyphens, at most 39
+/// characters. Checked before it is put in a search query.
+pub fn validate_login(login: &str) -> Result<()> {
+    ensure!(
+        !login.is_empty()
+            && login.len() <= 39
+            && !login.starts_with('-')
+            && !login.ends_with('-')
+            && login
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "invalid GitHub login {login:?}"
+    );
+    Ok(())
+}
+
+/// The applications GitHub search found for a user.
+#[derive(Clone, Debug, Default)]
+pub struct AppliedList {
+    pub login: String,
+    /// In the order GitHub returned them, without duplicates.
+    pub applications: Vec<Application>,
+    /// When the search was made; `None` when nothing is known.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Every page of the search was read.
+    pub complete: bool,
+    pub partial: bool,
+    pub warnings: Vec<String>,
+}
+
+impl AppliedList {
+    pub fn contains(&self, repo: &str, number: u64) -> bool {
+        self.applications
+            .iter()
+            .any(|app| app.number == number && app.repo.eq_ignore_ascii_case(repo))
+    }
+}
+
+/// What reading an issue's comments showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentCheck {
+    /// The user posted the application comment at this time.
+    Applied(DateTime<Utc>),
+    /// Every comment was read, and none is the user's application; or
+    /// GitHub has no such issue.
+    NotApplied,
+    /// Not known: the comments could not be read this time (see the
+    /// warnings), or there are more than were read.
+    Unknown,
+}
+
+/// The comment checks of a list of issues, in the same order.
+#[derive(Clone, Debug, Default)]
+pub struct CommentBatch {
+    pub results: Vec<CommentCheck>,
+    /// Some check is unknown because a request failed, the budget ran out,
+    /// or an offline run had nothing cached.
+    pub partial: bool,
+    pub warnings: Vec<String>,
+}
+
+/// What a run would spend on finding applications, for `--explain`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SearchCost {
+    /// `GET /user` to learn the login of the token.
+    pub identity: u64,
+    /// Search pages; `None` when the cache gives no size.
+    pub search: Option<u64>,
+    /// The cached search is fresh.
+    pub cached: bool,
+    pub authenticated: bool,
+}
+
+/// Reads applications from GitHub, within the gateway's request budget.
+pub struct AppliedClient {
+    gateway: Arc<Gateway>,
+    ttl: Duration,
+    token: OnceLock<Option<String>>,
+    /// Why no more requests are sent in this run.
+    halted: OnceLock<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedSearch {
+    login: String,
+    applications: Vec<Application>,
+    complete: bool,
+}
+
+struct CachedRow {
+    body: Value,
+    fetched_at: DateTime<Utc>,
+}
+
+impl AppliedClient {
+    /// `ttl` is how long a search, the token's login, and a comment read
+    /// that found no application stay fresh. A found application stays
+    /// cached until `--fresh` or `cache prune`.
+    pub fn new(gateway: Arc<Gateway>, ttl: Duration) -> Self {
+        Self {
+            gateway,
+            ttl,
+            token: OnceLock::new(),
+            halted: OnceLock::new(),
+        }
+    }
+
+    /// A client with the token given by the caller instead of taken from the
+    /// environment or `gh`; `None` reads without one.
+    pub fn with_token(gateway: Arc<Gateway>, ttl: Duration, token: Option<String>) -> Self {
+        let client = Self::new(gateway, ttl);
+        client
+            .token
+            .set(token)
+            .expect("a new client has no token yet");
+        client
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.token.get_or_init(github_token).as_deref()
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.token().is_some()
+    }
+
+    /// The login cached for the token, if any, however old.
+    pub fn cached_login(&self, store: &Store) -> Result<Option<String>> {
+        Ok(read_row(store, VIEWER_KEY)?
+            .and_then(|row| row.body["login"].as_str().map(str::to_owned)))
+    }
+
+    /// The GitHub login to look for: `user` when given, else the token's
+    /// login (`GET /user`, cached for the TTL; offline, any cached one).
+    /// Without either there is nobody to look for, which is an error.
+    pub fn login(
+        &self,
+        store: &Store,
+        user: Option<&str>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        if let Some(user) = user {
+            validate_login(user)?;
+            return Ok(user.to_owned());
+        }
+        let cached = read_row(store, VIEWER_KEY)?;
+        let cached_login = cached
+            .as_ref()
+            .and_then(|row| row.body["login"].as_str().map(str::to_owned));
+        let as_of = cached.as_ref().map(|row| row.fetched_at);
+        let refresh = cached_login.is_none() || freshness.allows_fetch(as_of, self.ttl, now);
+        if !refresh || freshness == Freshness::Offline {
+            return cached_login.context(
+                "no GitHub login is cached for offline use; pass --user LOGIN, or run once online with a GitHub token",
+            );
+        }
+        let Some(token) = self.token() else {
+            return cached_login.context(
+                "finding your applications needs your GitHub login: set GITHUB_TOKEN or GH_TOKEN, run `gh auth login`, or pass --user LOGIN",
+            );
+        };
+        let mut request = GetRequest::new(format!("https://{HOST}/user"));
+        request.bearer_token = Some(token.to_owned());
+        request.accept = Some("application/vnd.github+json".into());
+        let login = match self.gateway.get_json::<Value>(request) {
+            Ok(response) => response
+                .body
+                .and_then(|body| body["login"].as_str().map(str::to_owned))
+                .filter(|login| validate_login(login).is_ok()),
+            Err(error) => {
+                if let Some(login) = cached_login {
+                    return Ok(login);
+                }
+                return Err(error).context(halt_reason_text("reading the token's GitHub login"));
+            }
+        };
+        let login = login.context("GitHub did not return a login for the token")?;
+        write_row(store, VIEWER_KEY, &json!({ "login": login }), now)?;
+        Ok(login)
+    }
+
+    /// The issues GitHub search shows `login` applied to, from the cache
+    /// within the TTL. Failures become warnings, with any cached list.
+    pub fn applications(
+        &self,
+        store: &Store,
+        login: &str,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<AppliedList> {
+        validate_login(login)?;
+        let key = search_key(login);
+        let cached = read_search(store, &key)?;
+        let as_of = cached.as_ref().map(|(_, at)| *at);
+        let mut list = AppliedList {
+            login: login.to_owned(),
+            ..AppliedList::default()
+        };
+        if let Some((search, at)) = &cached {
+            list.applications.clone_from(&search.applications);
+            list.complete = search.complete;
+            list.as_of = Some(*at);
+            if !search.complete {
+                list.partial = true;
+                list.warnings
+                    .push("the cached search for applications was not finished; rerun online to complete it".into());
+            }
+        }
+        if !freshness.allows_fetch(as_of, self.ttl, now) {
+            match as_of {
+                None => {
+                    list.partial = true;
+                    list.warnings.push(format!(
+                        "no cached applications for {login} in offline mode; run `dwave applied` online first"
+                    ));
+                }
+                Some(at) if Freshness::Default.allows_fetch(Some(at), self.ttl, now) => {
+                    list.warnings.push(format!(
+                        "using stale GitHub cache of applications from {}",
+                        at.to_rfc3339_opts(SecondsFormat::Secs, true)
+                    ));
+                }
+                Some(_) => {}
+            }
+            return Ok(list);
+        }
+        if !self.authenticated() {
+            list.warnings.push(UNAUTHENTICATED.into());
+        }
+        let mut found: Vec<Application> = Vec::new();
+        let mut next = Some(search_url(login)?);
+        let mut pages = 0;
+        let mut complete = false;
+        let mut failure = None;
+        while let Some(url) = next.take() {
+            if pages == SEARCH_PAGES {
+                list.warnings.push(format!(
+                    "GitHub search returns at most {} results; older applications are not listed",
+                    SEARCH_PAGES * 100
+                ));
+                complete = true;
+                break;
+            }
+            pages += 1;
+            let mut request = GetRequest::new(url.as_str());
+            request.bearer_token = self.token().map(str::to_owned);
+            request.accept = Some("application/vnd.github+json".into());
+            let response = match self.gateway.get_json::<Value>(request) {
+                Ok(response) => response,
+                Err(error) => {
+                    failure = Some(if error.downcast_ref::<BudgetExhausted>().is_some() {
+                        BUDGET.to_owned()
+                    } else if let Some(HttpStatus { status: 422, .. }) = error.downcast_ref() {
+                        format!("GitHub search rejected the query for {login} (HTTP 422); check that the GitHub user exists")
+                    } else {
+                        format!(
+                            "GitHub search for applications failed: {}",
+                            halt_reason(&error)
+                        )
+                    });
+                    break;
+                }
+            };
+            let Some(body) = response.body else {
+                failure = Some("GitHub search returned no content".into());
+                break;
+            };
+            let Some(items) = parse_search_page(&body) else {
+                failure = Some("GitHub search returned unexpected content".into());
+                break;
+            };
+            if body["incomplete_results"] == true {
+                list.partial = true;
+                list.warnings.push(
+                    "GitHub search timed out and returned incomplete results; rerun later".into(),
+                );
+            }
+            for item in items {
+                if !found.iter().any(|known| {
+                    known.number == item.number && known.repo.eq_ignore_ascii_case(&item.repo)
+                }) {
+                    found.push(item);
+                }
+            }
+            next = next_url(&response.headers);
+            if next.is_none() {
+                complete = true;
+            }
+        }
+        if let Some(failure) = failure {
+            list.partial = true;
+            list.warnings.push(failure);
+            // Keep the cached list, and add what this run found.
+            for item in found {
+                if let Some(known) = list.applications.iter_mut().find(|known| {
+                    known.number == item.number && known.repo.eq_ignore_ascii_case(&item.repo)
+                }) {
+                    *known = item;
+                } else {
+                    list.applications.push(item);
+                }
+            }
+            return Ok(list);
+        }
+        let search = CachedSearch {
+            login: login.to_owned(),
+            applications: found,
+            complete,
+        };
+        write_row(store, &key, &serde_json::to_value(&search)?, now)?;
+        list.applications = search.applications;
+        list.complete = complete;
+        list.as_of = Some(now);
+        list.partial = list
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("incomplete results"));
+        list.warnings
+            .retain(|warning| !warning.starts_with("the cached search"));
+        Ok(list)
+    }
+
+    /// What [`Self::applications`] would spend now, from the cache alone.
+    pub fn search_cost(
+        &self,
+        store: &Store,
+        user: Option<&str>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<SearchCost> {
+        let authenticated = self.authenticated();
+        let viewer = read_row(store, VIEWER_KEY)?;
+        let login = user.map(str::to_owned).or_else(|| {
+            viewer
+                .as_ref()
+                .and_then(|row| row.body["login"].as_str().map(str::to_owned))
+        });
+        let identity = u64::from(
+            user.is_none()
+                && authenticated
+                && freshness.allows_fetch(viewer.as_ref().map(|row| row.fetched_at), self.ttl, now)
+                && freshness != Freshness::Offline,
+        );
+        let cached = match &login {
+            Some(login) => read_search(store, &search_key(login))?,
+            None => None,
+        };
+        let fresh = cached.as_ref().is_some_and(|(search, at)| {
+            search.complete && !freshness.allows_fetch(Some(*at), self.ttl, now)
+        });
+        let search = if freshness == Freshness::Offline || fresh {
+            Some(0)
+        } else {
+            cached
+                .as_ref()
+                .map(|(search, _)| (search.applications.len() as u64).div_ceil(100).max(1))
+        };
+        Ok(SearchCost {
+            identity,
+            search,
+            cached: fresh,
+            authenticated,
+        })
+    }
+
+    /// Whether the user's application comment is among each issue's
+    /// comments. A found application is cached until `--fresh`; a read that
+    /// found none stays fresh for the TTL. With a token this reads
+    /// [`COMMENT_BATCH`] issues per GraphQL request; without one, one REST
+    /// request per issue. It stops when the budget runs out or GitHub
+    /// refuses, leaving the rest [`CommentCheck::Unknown`].
+    pub fn comments(
+        &self,
+        store: &Store,
+        login: &str,
+        issues: &[(String, u64)],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<CommentBatch> {
+        validate_login(login)?;
+        let mut batch = CommentBatch {
+            results: vec![CommentCheck::Unknown; issues.len()],
+            ..CommentBatch::default()
+        };
+        let mut queue: Vec<(usize, String, u64)> = Vec::new();
+        let mut offline_missing = 0;
+        for (index, (repo, number)) in issues.iter().enumerate() {
+            let Ok(key) = comment_key(login, repo, *number) else {
+                batch.results[index] = CommentCheck::NotApplied;
+                continue;
+            };
+            let cached = read_row(store, &key)?;
+            let answer = cached.as_ref().map(|row| {
+                let applied_at = row.body["applied_at"]
+                    .as_str()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.with_timezone(&Utc));
+                (applied_at, row.fetched_at)
+            });
+            let reuse = match answer {
+                Some((Some(_), _)) => freshness != Freshness::Fresh,
+                Some((None, at)) => !freshness.allows_fetch(Some(at), self.ttl, now),
+                None => false,
+            };
+            if reuse || freshness == Freshness::Offline {
+                batch.results[index] = match answer {
+                    Some((Some(at), _)) => CommentCheck::Applied(at),
+                    Some((None, _)) => CommentCheck::NotApplied,
+                    None => {
+                        offline_missing += 1;
+                        CommentCheck::Unknown
+                    }
+                };
+                continue;
+            }
+            queue.push((index, repo.clone(), *number));
+        }
+        if offline_missing > 0 {
+            batch.partial = true;
+            batch.warnings.push(format!(
+                "{offline_missing} issue(s) have no cached comment check in offline mode, so a recent application to them may be missed"
+            ));
+        }
+        if queue.is_empty() {
+            return Ok(batch);
+        }
+        match self.token().map(str::to_owned) {
+            Some(token) => {
+                for chunk in queue.chunks(COMMENT_BATCH) {
+                    self.graphql_comments(store, login, &token, chunk, now, &mut batch)?;
+                }
+            }
+            None => {
+                batch.warnings.push(UNAUTHENTICATED.into());
+                for (index, repo, number) in &queue {
+                    let check = self.rest_comments(login, repo, *number, &mut batch);
+                    if check != CommentCheck::Unknown {
+                        write_check(store, login, repo, *number, check, now)?;
+                    }
+                    batch.results[*index] = check;
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    fn stop(&self, batch: &mut CommentBatch, error: &anyhow::Error) {
+        batch.partial = true;
+        if error.downcast_ref::<BudgetExhausted>().is_some() {
+            batch.warnings.push(BUDGET.into());
+            self.halted.get_or_init(|| BUDGET.into());
+        } else {
+            let reason = format!("reading comments stopped: {}", halt_reason(error));
+            batch
+                .warnings
+                .push(self.halted.get_or_init(|| reason).clone());
+        }
+    }
+
+    fn graphql_comments(
+        &self,
+        store: &Store,
+        login: &str,
+        token: &str,
+        chunk: &[(usize, String, u64)],
+        now: DateTime<Utc>,
+        batch: &mut CommentBatch,
+    ) -> Result<()> {
+        if let Some(reason) = self.halted.get() {
+            batch.partial = true;
+            batch.warnings.push(reason.clone());
+            return Ok(());
+        }
+        let issues: Vec<_> = chunk
+            .iter()
+            .map(|(_, repo, number)| (repo.as_str(), *number))
+            .collect();
+        let (body, aliases) = comments_query(&issues);
+        let request = GraphQlRequest {
+            bearer_token: token.to_owned(),
+            body: serde_json::to_vec(&body)?,
+        };
+        let response = match self.gateway.github_graphql::<Value>(&request) {
+            Ok(response) => response,
+            Err(error) => {
+                self.stop(batch, &error);
+                return Ok(());
+            }
+        };
+        let body = response.body.unwrap_or(Value::Null);
+        let errors = body["errors"].as_array().map_or(&[][..], Vec::as_slice);
+        let rate_limited = errors.iter().any(|error| {
+            error["type"] == "RATE_LIMITED"
+                || error["message"]
+                    .as_str()
+                    .is_some_and(|message| message.to_ascii_lowercase().contains("rate limit"))
+        });
+        let pathless = errors
+            .iter()
+            .any(|error| error["path"].as_array().is_none_or(|path| path.is_empty()));
+        let data = body["data"]
+            .as_object()
+            .filter(|_| !pathless && !rate_limited);
+        let Some(data) = data else {
+            batch.partial = true;
+            let reason = if rate_limited {
+                "GitHub's rate limit is used up; reading comments stopped".to_owned()
+            } else {
+                let message = errors
+                    .first()
+                    .and_then(|error| error["message"].as_str())
+                    .unwrap_or("no data");
+                format!("GitHub could not read comments: {}", short(message))
+            };
+            batch.warnings.push(reason.clone());
+            if rate_limited {
+                self.halted.get_or_init(|| reason);
+            }
+            return Ok(());
+        };
+        for ((index, repo, number), (repo_alias, issue_alias)) in chunk.iter().zip(&aliases) {
+            let node = &data.get(repo_alias).unwrap_or(&Value::Null)[issue_alias.as_str()];
+            let error = errors.iter().find(|error| {
+                error["path"].as_array().is_some_and(|path| {
+                    path.first().and_then(Value::as_str) == Some(repo_alias)
+                        && path
+                            .get(1)
+                            .is_none_or(|at| at.as_str() == Some(issue_alias.as_str()))
+                })
+            });
+            let check = match (node.is_null(), error) {
+                (true, Some(error)) if error["type"] == "NOT_FOUND" => CommentCheck::NotApplied,
+                (_, Some(error)) => {
+                    batch.partial = true;
+                    batch.warnings.push(format!(
+                        "GitHub could not read the comments of {repo}#{number}: {}",
+                        short(error["message"].as_str().unwrap_or("unknown error"))
+                    ));
+                    CommentCheck::Unknown
+                }
+                (true, None) => {
+                    batch.partial = true;
+                    batch
+                        .warnings
+                        .push(format!("GitHub returned no comments for {repo}#{number}"));
+                    CommentCheck::Unknown
+                }
+                (false, None) => match find_application(&node["comments"]["nodes"], login) {
+                    Some(Some(at)) => CommentCheck::Applied(at),
+                    Some(None) if node["comments"]["pageInfo"]["hasNextPage"] == false => {
+                        CommentCheck::NotApplied
+                    }
+                    Some(None) => {
+                        batch.warnings.push(format!(
+                            "{repo}#{number} has more than {COMMENTS_PER_PAGE} comments; only the first {COMMENTS_PER_PAGE} were read for an application"
+                        ));
+                        CommentCheck::Unknown
+                    }
+                    None => {
+                        batch.partial = true;
+                        batch.warnings.push(format!(
+                            "GitHub returned unexpected comments for {repo}#{number}"
+                        ));
+                        CommentCheck::Unknown
+                    }
+                },
+            };
+            if check != CommentCheck::Unknown {
+                write_check(store, login, repo, *number, check, now)?;
+            }
+            batch.results[*index] = check;
+        }
+        Ok(())
+    }
+
+    fn rest_comments(
+        &self,
+        login: &str,
+        repo: &str,
+        number: u64,
+        batch: &mut CommentBatch,
+    ) -> CommentCheck {
+        let mut next = Some(format!(
+            "https://{HOST}/repos/{}/issues/{number}/comments?per_page={COMMENTS_PER_PAGE}",
+            repo.to_ascii_lowercase()
+        ));
+        let mut pages = 0;
+        while let Some(url) = next.take() {
+            if let Some(reason) = self.halted.get() {
+                batch.partial = true;
+                batch.warnings.push(reason.clone());
+                return CommentCheck::Unknown;
+            }
+            if pages == REST_COMMENT_PAGES || !safe_comments_url(&url) {
+                batch.warnings.push(format!(
+                    "{repo}#{number} has more than {} comments; only the first ones were read for an application",
+                    REST_COMMENT_PAGES as u32 * COMMENTS_PER_PAGE
+                ));
+                return CommentCheck::Unknown;
+            }
+            pages += 1;
+            let mut request = GetRequest::new(url);
+            request.bearer_token = self.token().map(str::to_owned);
+            request.accept = Some("application/vnd.github+json".into());
+            let response = match self.gateway.get_json::<Value>(request) {
+                Ok(response) => response,
+                Err(error)
+                    if error
+                        .downcast_ref::<HttpStatus>()
+                        .is_some_and(|status| status.status == 410) =>
+                {
+                    return CommentCheck::NotApplied;
+                }
+                Err(error) => {
+                    let halts = error
+                        .downcast_ref::<HttpStatus>()
+                        .is_none_or(|error| matches!(error.status, 401 | 403 | 429 | 500..=599));
+                    if halts {
+                        self.stop(batch, &error);
+                    } else {
+                        batch.partial = true;
+                        batch.warnings.push(format!(
+                            "GitHub could not read the comments of {repo}#{number}: {error:#}"
+                        ));
+                    }
+                    return CommentCheck::Unknown;
+                }
+            };
+            if response.status == 404 {
+                return CommentCheck::NotApplied;
+            }
+            let Some(body) = response.body else {
+                batch.partial = true;
+                batch
+                    .warnings
+                    .push(format!("GitHub returned no comments for {repo}#{number}"));
+                return CommentCheck::Unknown;
+            };
+            match find_application(&body, login) {
+                Some(Some(at)) => return CommentCheck::Applied(at),
+                Some(None) => next = next_url(&response.headers).map(String::from),
+                None => {
+                    batch.partial = true;
+                    batch.warnings.push(format!(
+                        "GitHub returned unexpected comments for {repo}#{number}"
+                    ));
+                    return CommentCheck::Unknown;
+                }
+            }
+        }
+        CommentCheck::NotApplied
+    }
+}
+
+/// The applications on one page of GitHub search results; pull requests
+/// are left out. `None` when the page is not a search result.
+pub fn parse_search_page(body: &Value) -> Option<Vec<Application>> {
+    Some(
+        body["items"]
+            .as_array()?
+            .iter()
+            .filter_map(parse_search_item)
+            .collect(),
+    )
+}
+
+fn parse_search_item(item: &Value) -> Option<Application> {
+    if item.get("pull_request").is_some_and(|pr| !pr.is_null()) {
+        return None;
+    }
+    let repo = item["repository_url"]
+        .as_str()?
+        .strip_prefix("https://api.github.com/repos/")?;
+    let (owner, name) = repo.split_once('/')?;
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
+    if !segment(owner) || !segment(name) {
+        return None;
+    }
+    let number = item["number"].as_u64().filter(|number| *number > 0)?;
+    let mut assignees: Vec<String> = item["assignees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|user| user["login"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(assignee) = item["assignee"]["login"].as_str() {
+        if !assignees
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(assignee))
+        {
+            assignees.push(assignee.to_owned());
+        }
+    }
+    Some(Application {
+        repo: repo.to_owned(),
+        number,
+        title: item["title"].as_str().unwrap_or_default().to_owned(),
+        state: item["state"].as_str()?.to_ascii_lowercase(),
+        assignees,
+        url: item["html_url"].as_str().map(str::to_owned),
+        updated_at: time(&item["updated_at"]),
+        applied_at: None,
+    })
+}
+
+/// The time of `login`'s first application comment among `comments`, a
+/// REST array or GraphQL `nodes`: `Some(None)` when there is none, and
+/// `None` when `comments` is not a list of comments.
+pub fn find_application(comments: &Value, login: &str) -> Option<Option<DateTime<Utc>>> {
+    let comments = comments.as_array()?;
+    Some(comments.iter().find_map(|comment| {
+        let author = comment["author"]["login"]
+            .as_str()
+            .or_else(|| comment["user"]["login"].as_str())?;
+        let body = comment["body"].as_str()?;
+        (author.eq_ignore_ascii_case(login) && body.to_lowercase().contains(APPLIED_PHRASE))
+            .then(|| time(&comment["createdAt"]).or_else(|| time(&comment["created_at"])))
+            .flatten()
+    }))
+}
+
+/// One query reading the first comments of every issue. Repository names
+/// travel as variables; aliases and numbers are generated here. Returns the
+/// body and each issue's `(repository alias, issue alias)`.
+fn comments_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
+    let mut repos: Vec<(String, Vec<u64>)> = Vec::new();
+    let mut aliases = Vec::with_capacity(issues.len());
+    for (repo, number) in issues {
+        let repo = repo.to_ascii_lowercase();
+        let slot = repos
+            .iter()
+            .position(|(known, _)| *known == repo)
+            .unwrap_or_else(|| {
+                repos.push((repo, Vec::new()));
+                repos.len() - 1
+            });
+        if !repos[slot].1.contains(number) {
+            repos[slot].1.push(*number);
+        }
+        aliases.push((format!("r{slot}"), format!("i{number}")));
+    }
+    let mut declared = Vec::new();
+    let mut selections = String::new();
+    let mut variables = Map::new();
+    for (slot, (repo, numbers)) in repos.iter().enumerate() {
+        let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+        declared.push(format!("$o{slot}:String!,$n{slot}:String!"));
+        variables.insert(format!("o{slot}"), owner.into());
+        variables.insert(format!("n{slot}"), name.into());
+        selections.push_str(&format!(
+            "r{slot}:repository(owner:$o{slot},name:$n{slot}){{"
+        ));
+        for number in numbers {
+            selections.push_str(&format!("i{number}:issue(number:{number}){{...C}} "));
+        }
+        selections.push('}');
+    }
+    let query = format!(
+        "query({}){{{selections}}} fragment C on Issue{{comments(first:{COMMENTS_PER_PAGE}){{pageInfo{{hasNextPage}} nodes{{author{{login}} body createdAt}}}}}}",
+        declared.join(",")
+    );
+    (json!({ "query": query, "variables": variables }), aliases)
+}
+
+fn search_url(login: &str) -> Result<Url> {
+    let query = format!("commenter:{login} \"{APPLIED_PHRASE}\" in:comments is:issue");
+    Ok(Url::parse_with_params(
+        &format!("https://{HOST}/search/issues"),
+        [("q", query.as_str()), ("per_page", "100")],
+    )?)
+}
+
+fn search_key(login: &str) -> String {
+    format!("applied:search:{}", login.to_ascii_lowercase())
+}
+
+fn comment_key(login: &str, repo: &str, number: u64) -> Result<String> {
+    let (owner, name) = repo
+        .split_once('/')
+        .context("repository must be owner/name")?;
+    ensure!(
+        !owner.is_empty() && !name.is_empty() && number > 0 && number <= i32::MAX as u64,
+        "invalid GitHub issue {repo}#{number}"
+    );
+    Ok(format!(
+        "applied:comments:{}:{}#{number}",
+        login.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
+fn write_check(
+    store: &Store,
+    login: &str,
+    repo: &str,
+    number: u64,
+    check: CommentCheck,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let applied_at = match check {
+        CommentCheck::Applied(at) => Some(at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        _ => None,
+    };
+    write_row(
+        store,
+        &comment_key(login, repo, number)?,
+        &json!({ "applied_at": applied_at }),
+        now,
+    )
+}
+
+/// What a cached comment read found for `login` on `repo#number`, however
+/// old; `None` when nothing is cached.
+pub fn cached_comment_check(
+    store: &Store,
+    login: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Option<CommentCheck>> {
+    let Ok(key) = comment_key(login, repo, number) else {
+        return Ok(None);
+    };
+    Ok(read_row(store, &key)?.map(|row| {
+        row.body["applied_at"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map_or(CommentCheck::NotApplied, |at| {
+                CommentCheck::Applied(at.with_timezone(&Utc))
+            })
+    }))
+}
+
+/// Records what reading `repo#number`'s comments found for `login`, as
+/// [`AppliedClient::comments`] does: later runs within the TTL, and offline
+/// ones, read it back.
+pub fn cache_comment_check(
+    store: &Store,
+    login: &str,
+    repo: &str,
+    number: u64,
+    applied_at: Option<DateTime<Utc>>,
+    as_of: DateTime<Utc>,
+) -> Result<()> {
+    let check = applied_at.map_or(CommentCheck::NotApplied, CommentCheck::Applied);
+    write_check(store, login, repo, number, check, as_of)
+}
+
+/// Records a finished search for `login`'s applications made at `as_of`, as
+/// [`AppliedClient::applications`] does.
+pub fn cache_applications(
+    store: &Store,
+    login: &str,
+    applications: &[Application],
+    as_of: DateTime<Utc>,
+) -> Result<()> {
+    validate_login(login)?;
+    let search = CachedSearch {
+        login: login.to_owned(),
+        applications: applications.to_vec(),
+        complete: true,
+    };
+    write_row(
+        store,
+        &search_key(login),
+        &serde_json::to_value(&search)?,
+        as_of,
+    )
+}
+
+/// Records `login` as the token's GitHub login, as [`AppliedClient::login`]
+/// does.
+pub fn cache_login(store: &Store, login: &str, as_of: DateTime<Utc>) -> Result<()> {
+    validate_login(login)?;
+    write_row(store, VIEWER_KEY, &json!({ "login": login }), as_of)
+}
+
+fn read_search(store: &Store, key: &str) -> Result<Option<(CachedSearch, DateTime<Utc>)>> {
+    read_row(store, key)?
+        .map(|row| {
+            Ok((
+                serde_json::from_value(row.body).context("invalid cached applications")?,
+                row.fetched_at,
+            ))
+        })
+        .transpose()
+}
+
+fn read_row(store: &Store, key: &str) -> Result<Option<CachedRow>> {
+    let row: Option<(String, String)> = store
+        .conn
+        .query_row(
+            "SELECT body,fetched_at FROM github_cache WHERE url=?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(body, fetched_at)| {
+        Ok(CachedRow {
+            body: serde_json::from_str(&body).context("invalid cached GitHub response")?,
+            fetched_at: fetched_at
+                .parse()
+                .context("invalid GitHub cache timestamp")?,
+        })
+    })
+    .transpose()
+}
+
+fn write_row(store: &Store, key: &str, body: &Value, fetched_at: DateTime<Utc>) -> Result<()> {
+    store.conn.execute(
+        "INSERT INTO github_cache(url,etag,body,fetched_at,next) VALUES(?1,NULL,?2,?3,NULL)
+         ON CONFLICT(url) DO UPDATE SET etag=NULL,body=excluded.body,
+         fetched_at=excluded.fetched_at,next=NULL
+         WHERE excluded.fetched_at>=github_cache.fetched_at",
+        params![
+            key,
+            serde_json::to_string(body)?,
+            fetched_at.to_rfc3339_opts(SecondsFormat::Nanos, true)
+        ],
+    )?;
+    Ok(())
+}
+
+fn time(value: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+fn short(message: &str) -> String {
+    message
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(200)
+        .collect()
+}
+
+fn halt_reason_text(what: &str) -> String {
+    format!("GitHub request failed while {what}")
+}
+
+/// Why a request failed, without the token.
+fn halt_reason(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<HttpStatus>() {
+        Some(HttpStatus { status: 401, .. }) => {
+            "GitHub rejected the token (HTTP 401); check GITHUB_TOKEN/GH_TOKEN or run `gh auth login`".into()
+        }
+        Some(HttpStatus {
+            status: status @ (403 | 429),
+            retry_after: Some(delay),
+            ..
+        }) => format!(
+            "GitHub's rate limit is used up (HTTP {status}, retry in {}s)",
+            delay.as_secs_f64().ceil()
+        ),
+        Some(HttpStatus { status: 403, .. }) => {
+            "GitHub refused the request (HTTP 403): the token may lack access, or a rate limit applies".into()
+        }
+        Some(HttpStatus { status, .. }) => format!("GitHub answered HTTP {status}"),
+        None => format!("{error:#}"),
+    }
+}
+
+fn next_url(headers: &header::HeaderMap) -> Option<Url> {
+    headers
+        .get_all(header::LINK)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(','))
+        .find_map(|part| {
+            let (url, parameters) = part.trim().strip_prefix('<')?.split_once('>')?;
+            parameters
+                .split(';')
+                .any(|parameter| {
+                    parameter
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(key, value)| {
+                            key.trim() == "rel"
+                                && value
+                                    .trim()
+                                    .trim_matches('"')
+                                    .split_whitespace()
+                                    .any(|rel| rel == "next")
+                        })
+                })
+                .then_some(url)
+        })
+        .and_then(|url| Url::parse(url).ok())
+        .filter(|url| safe_url(url, "/search/issues") || safe_url(url, "/comments"))
+}
+
+fn safe_url(url: &Url, suffix: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.path().ends_with(suffix)
+}
+
+fn safe_comments_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| safe_url(&url, "/comments"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use reqwest::header::{HeaderMap, LINK};
+
+    use super::*;
+    use crate::gateway::{HostPolicy, HttpResponse, HttpTransport, TransportError};
+
+    const TTL: Duration = Duration::from_secs(1800);
+    const LOGIN: &str = "fixture-user";
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-16T12:00:00Z".parse().unwrap()
+    }
+
+    /// A response to a request whose URL starts with the prefix: status,
+    /// `Link` header, and body.
+    type Response = (String, u16, Option<String>, Value);
+
+    /// Scripted responses by URL prefix, in order.
+    struct Transport {
+        exchanges: Mutex<VecDeque<Response>>,
+        token: Option<&'static str>,
+        posted: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Transport {
+        fn respond(&self, url: &Url) -> HttpResponse {
+            let (prefix, status, link, body) = self
+                .exchanges
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected request to {url}"));
+            assert!(url.as_str().starts_with(&prefix), "{url} vs {prefix}");
+            let mut headers = HeaderMap::new();
+            if let Some(link) = link {
+                headers.insert(LINK, link.parse().unwrap());
+            }
+            HttpResponse {
+                status,
+                headers,
+                body: serde_json::to_vec(&body).unwrap(),
+            }
+        }
+    }
+
+    impl HttpTransport for Transport {
+        fn get(
+            &self,
+            request: &GetRequest,
+            url: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            assert_eq!(request.bearer_token.as_deref(), self.token);
+            Ok(self.respond(url))
+        }
+
+        fn post_graphql(
+            &self,
+            request: &GraphQlRequest,
+            url: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            assert_eq!(Some(request.bearer_token.as_str()), self.token);
+            self.posted
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&request.body).unwrap());
+            Ok(self.respond(url))
+        }
+    }
+
+    type Exchange = (&'static str, u16, Option<&'static str>, Value);
+
+    fn scripted(
+        budget: u32,
+        token: Option<&'static str>,
+        exchanges: Vec<Exchange>,
+    ) -> (AppliedClient, Arc<Mutex<Vec<Value>>>) {
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let transport = Transport {
+            exchanges: Mutex::new(
+                exchanges
+                    .into_iter()
+                    .map(|(url, status, link, body)| {
+                        (url.to_owned(), status, link.map(str::to_owned), body)
+                    })
+                    .collect(),
+            ),
+            token,
+            posted: Arc::clone(&posted),
+        };
+        let gateway =
+            Arc::new(Gateway::with_transport(budget, HostPolicy::default(), transport).unwrap());
+        (
+            AppliedClient::with_token(gateway, TTL, token.map(str::to_owned)),
+            posted,
+        )
+    }
+
+    fn item(repo: &str, number: u64, state: &str, assignees: &[&str]) -> Value {
+        json!({
+            "repository_url": format!("https://api.github.com/repos/{repo}"),
+            "number": number,
+            "title": format!("Issue {number}"),
+            "state": state,
+            "assignees": assignees.iter().map(|login| json!({"login": login})).collect::<Vec<_>>(),
+            "html_url": format!("https://github.com/{repo}/issues/{number}"),
+            "updated_at": "2026-12-10T00:00:00Z",
+        })
+    }
+
+    #[test]
+    fn filters_without_exclude_applied_parse_and_serialize_as_before() {
+        use crate::filter::Filter;
+        let old: Filter = toml::from_str("state = \"open\"\nassigned = false\n").unwrap();
+        assert!(!old.exclude_applied);
+        assert_eq!(
+            old,
+            Filter {
+                assigned: Some(false),
+                ..Filter::default()
+            }
+        );
+        // Omitted when false, so saved presets and discovery names keep their form.
+        let encoded = serde_json::to_value(&old).unwrap();
+        assert!(encoded.get("exclude_applied").is_none());
+        let new: Filter = toml::from_str("exclude_applied = true\n").unwrap();
+        assert!(new.exclude_applied);
+        assert!(toml::to_string(&new)
+            .unwrap()
+            .contains("exclude_applied = true"));
+    }
+
+    #[test]
+    fn search_results_keep_issues_and_drop_pull_requests_and_odd_rows() {
+        let mut pr = item("org/one", 2, "open", &[]);
+        pr["pull_request"] = json!({"url": "https://api.github.com/repos/org/one/pulls/2"});
+        let body = json!({
+            "total_count": 4,
+            "incomplete_results": false,
+            "items": [
+                item("org/one", 1, "OPEN", &["fixture-user"]),
+                pr,
+                {"repository_url": "https://example.com/repos/a/b", "number": 3, "state": "open"},
+                item("Org-Two/repo.rs", 9, "closed", &[]),
+            ],
+        });
+        let apps = parse_search_page(&body).unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!((apps[0].repo.as_str(), apps[0].number), ("org/one", 1));
+        assert_eq!(apps[0].state, "open");
+        assert!(apps[0].assigned_to("Fixture-User"));
+        assert_eq!(apps[1].org(), "Org-Two");
+        assert_eq!(
+            apps[1].url.as_deref(),
+            Some("https://github.com/Org-Two/repo.rs/issues/9")
+        );
+        assert_eq!(
+            apps[1].updated_at,
+            Some("2026-12-10T00:00:00Z".parse().unwrap())
+        );
+        assert!(parse_search_page(&json!({"message": "Validation Failed"})).is_none());
+    }
+
+    #[test]
+    fn statuses_count_per_org_and_pending_applications() {
+        let app = |repo: &str, state: &str, assignees: &[&str]| Application {
+            repo: repo.into(),
+            number: 1,
+            title: String::new(),
+            state: state.into(),
+            assignees: assignees.iter().map(|login| (*login).to_owned()).collect(),
+            url: None,
+            updated_at: None,
+            applied_at: None,
+        };
+        let apps = [
+            app("big/a", "open", &[LOGIN]),
+            app("big/b", "closed", &[LOGIN]),
+            app("big/c", "open", &[]),
+            app("BIG/d", "open", &["someone-else"]),
+            app("big/e", "closed", &[]),
+            app("small/x", "open", &[]),
+        ];
+        let statuses: Vec<_> = apps.iter().map(|app| status(app, LOGIN, None)).collect();
+        use ApplicationStatus::*;
+        assert_eq!(
+            statuses,
+            [Assigned, Assigned, Pending, Pending, Closed, Pending]
+        );
+        // Wave can know of an assignment GitHub does not show.
+        assert_eq!(status(&apps[2], LOGIN, Some("FIXTURE-USER")), Assigned);
+
+        let summary = summarize(
+            LOGIN,
+            apps.iter().zip(&statuses).map(|(app, s)| (app.org(), *s)),
+        );
+        assert_eq!(
+            (
+                summary.applications,
+                summary.pending,
+                summary.assigned,
+                summary.closed
+            ),
+            (6, 3, 2, 1)
+        );
+        assert_eq!(summary.orgs.len(), 2);
+        assert_eq!(
+            summary.orgs[0],
+            OrgCount {
+                org: "big".into(),
+                applications: 5,
+                pending: 2,
+                assigned: 2,
+                closed: 1
+            }
+        );
+        assert_eq!(summary.orgs[1].org, "small");
+        let warnings = limit_warnings(&summary, true);
+        assert_eq!(warnings.len(), 0, "{warnings:?}");
+    }
+
+    #[test]
+    fn limits_warn_at_and_over_the_drips_limits() {
+        let pending = (0..15).map(|_| ("org", ApplicationStatus::Pending));
+        let summary = summarize(LOGIN, pending);
+        assert_eq!(limit_warnings(&summary, false).len(), 1);
+        let warnings = limit_warnings(&summary, true);
+        assert!(
+            warnings[0].starts_with("15 pending applications"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("reach the Drips limit of 15"));
+        // 15 pending in one org also exceed what one org can assign.
+        assert!(warnings[1].contains("at most 4 more can be assigned"));
+
+        let over = summarize(
+            LOGIN,
+            (0..16).map(|i| {
+                (
+                    if i % 2 == 0 { "a" } else { "b" },
+                    ApplicationStatus::Pending,
+                )
+            }),
+        );
+        assert!(limit_warnings(&over, false)[0].contains("exceed the Drips limit of 15"));
+
+        let assigned = summarize(
+            LOGIN,
+            [("a", ApplicationStatus::Assigned); 4]
+                .into_iter()
+                .chain([("b", ApplicationStatus::Assigned); 5])
+                .chain([("c", ApplicationStatus::Assigned); 3])
+                .chain([("c", ApplicationStatus::Pending); 2]),
+        );
+        let warnings = limit_warnings(&assigned, true);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .any(|w| w.starts_with("b: 5 issues assigned to you exceed")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.starts_with("a: 4 issues assigned to you reach")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.starts_with("c: 3 assigned and 2 pending")
+                && w.ends_with("at most 1 more can be assigned")));
+    }
+
+    #[test]
+    fn windows_use_the_comment_time_or_rule_out_older_issues() {
+        let window = Window {
+            since: "2026-12-01T00:00:00Z".parse().unwrap(),
+            until: Some("2026-12-15T00:00:00Z".parse().unwrap()),
+        };
+        let mut app = Application {
+            repo: "o/r".into(),
+            number: 1,
+            title: String::new(),
+            state: "open".into(),
+            assignees: vec![],
+            url: None,
+            updated_at: Some("2026-11-20T00:00:00Z".parse().unwrap()),
+            applied_at: None,
+        };
+        assert_eq!(window.contains(&app), Some(false));
+        app.updated_at = Some("2026-12-16T00:00:00Z".parse().unwrap());
+        assert_eq!(window.contains(&app), None);
+        app.applied_at = Some("2026-12-14T23:59:59Z".parse().unwrap());
+        assert_eq!(window.contains(&app), Some(true));
+        app.applied_at = Some("2026-12-15T00:00:00Z".parse().unwrap());
+        assert_eq!(window.contains(&app), Some(false));
+    }
+
+    #[test]
+    fn since_accepts_durations_dates_and_times() {
+        assert_eq!(
+            parse_since("7d", now()).unwrap(),
+            "2026-12-09T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            parse_since("2026-12-01", now()).unwrap(),
+            "2026-12-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            parse_since("2026-12-01T10:00:00+02:00", now()).unwrap(),
+            "2026-12-01T08:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert!(parse_since("last week", now()).is_err());
+    }
+
+    #[test]
+    fn logins_are_validated_before_they_reach_a_query() {
+        for valid in ["fixture-user", "a", "A1-b2"] {
+            assert!(validate_login(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "-a", "a-", "a b", "a\"", "repo:x", &"a".repeat(40)] {
+            assert!(validate_login(invalid).is_err(), "{invalid}");
+        }
+        let url = search_url("fixture-user").unwrap();
+        let query: Vec<_> = url.query_pairs().collect();
+        assert_eq!(
+            query[0].1,
+            "commenter:fixture-user \"has applied to work on this issue\" in:comments is:issue"
+        );
+    }
+
+    #[test]
+    fn application_comments_are_found_by_author_and_phrase() {
+        let comments = json!([
+            {"user": {"login": "someone-else"}, "body": "@someone-else has applied to work on this issue", "created_at": "2026-12-01T00:00:00Z"},
+            {"user": {"login": "fixture-user"}, "body": "Can I take this?", "created_at": "2026-12-02T00:00:00Z"},
+            {"user": {"login": "Fixture-User"}, "body": "@fixture-user Has Applied to work on this issue as part of the Drips Wave program", "created_at": "2026-12-03T00:00:00Z"},
+        ]);
+        assert_eq!(
+            find_application(&comments, LOGIN),
+            Some(Some("2026-12-03T00:00:00Z".parse().unwrap()))
+        );
+        assert_eq!(find_application(&comments, "nobody"), Some(None));
+        let graphql = json!([{"author": null, "body": "x", "createdAt": "2026-12-03T00:00:00Z"}]);
+        assert_eq!(find_application(&graphql, LOGIN), Some(None));
+        assert_eq!(find_application(&json!({}), LOGIN), None);
+    }
+
+    #[test]
+    fn search_pages_are_followed_cached_and_served_offline() {
+        let store = Store::memory().unwrap();
+        let next = "<https://api.github.com/search/issues?q=x&per_page=100&page=2>; rel=\"next\"";
+        let (client, _) = scripted(
+            5,
+            Some("fixture-token"),
+            vec![
+                (
+                    "https://api.github.com/user",
+                    200,
+                    None,
+                    json!({"login": LOGIN}),
+                ),
+                (
+                    "https://api.github.com/search/issues?q=commenter",
+                    200,
+                    Some(next),
+                    json!({"items": [item("org/one", 1, "open", &[])]}),
+                ),
+                (
+                    "https://api.github.com/search/issues?q=x&per_page=100&page=2",
+                    200,
+                    None,
+                    json!({"items": [item("org/two", 5, "open", &[]), item("org/one", 1, "open", &[])]}),
+                ),
+            ],
+        );
+        let login = client
+            .login(&store, None, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(login, LOGIN);
+        let list = client
+            .applications(&store, &login, Freshness::Default, now())
+            .unwrap();
+        assert!(list.complete && !list.partial, "{:?}", list.warnings);
+        assert_eq!(list.applications.len(), 2);
+        assert!(list.contains("ORG/two", 5));
+        assert_eq!(client.gateway.metrics().requests, 3);
+
+        // Within the TTL, and offline at any age, the cache answers.
+        let (offline, _) = scripted(1, None, vec![]);
+        let later = now() + chrono::TimeDelta::hours(2);
+        assert_eq!(
+            offline
+                .login(&store, None, Freshness::Offline, later)
+                .unwrap(),
+            LOGIN
+        );
+        let cached = offline
+            .applications(&store, LOGIN, Freshness::Offline, later)
+            .unwrap();
+        assert_eq!(cached.applications, list.applications);
+        assert!(!cached.partial);
+        assert!(cached.warnings[0].starts_with("using stale GitHub cache of applications"));
+        let fresh = offline
+            .applications(&store, LOGIN, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(fresh.applications.len(), 2);
+        assert_eq!(offline.gateway.metrics().requests, 0);
+        assert!(
+            offline
+                .applications(&store, "other-user", Freshness::Offline, now())
+                .unwrap()
+                .partial
+        );
+    }
+
+    #[test]
+    fn without_a_token_or_user_there_is_nobody_to_look_for() {
+        let store = Store::memory().unwrap();
+        let (client, _) = scripted(1, None, vec![]);
+        let error = client
+            .login(&store, None, Freshness::Default, now())
+            .unwrap_err();
+        assert!(format!("{error}").contains("--user LOGIN"), "{error}");
+        assert_eq!(
+            client
+                .login(&store, Some(LOGIN), Freshness::Default, now())
+                .unwrap(),
+            LOGIN
+        );
+        assert!(client
+            .login(&store, Some("bad login"), Freshness::Default, now())
+            .is_err());
+        let error = client
+            .login(&store, None, Freshness::Offline, now())
+            .unwrap_err();
+        assert!(format!("{error}").contains("offline"), "{error}");
+    }
+
+    #[test]
+    fn a_spent_budget_keeps_the_search_partial() {
+        let store = Store::memory().unwrap();
+        let (client, _) = scripted(0, None, vec![]);
+        let list = client
+            .applications(&store, LOGIN, Freshness::Default, now())
+            .unwrap();
+        assert!(list.partial && list.applications.is_empty());
+        assert!(
+            list.warnings.iter().any(|warning| warning == BUDGET),
+            "{:?}",
+            list.warnings
+        );
+    }
+
+    #[test]
+    fn comments_are_read_in_one_graphql_batch_and_cached() {
+        let store = Store::memory().unwrap();
+        let data = json!({"data": {
+            "r0": {
+                "i1": {"comments": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                    {"author": {"login": LOGIN}, "body": "@fixture-user has applied to work on this issue", "createdAt": "2026-12-03T00:00:00Z"}
+                ]}},
+                "i2": {"comments": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                    {"author": {"login": LOGIN}, "body": "just a question"}
+                ]}},
+                "i3": {"comments": {"pageInfo": {"hasNextPage": true}, "nodes": []}},
+            },
+            "r1": {"i4": null},
+        }, "errors": [{"type": "NOT_FOUND", "path": ["r1", "i4"], "message": "Could not resolve"}]});
+        let (client, posted) = scripted(
+            2,
+            Some("fixture-token"),
+            vec![("https://api.github.com/graphql", 200, None, data)],
+        );
+        let issues: Vec<(String, u64)> = vec![
+            ("o/r".into(), 1),
+            ("o/r".into(), 2),
+            ("O/R".into(), 3),
+            ("x/y".into(), 4),
+        ];
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert_eq!(
+            batch.results,
+            [
+                CommentCheck::Applied("2026-12-03T00:00:00Z".parse().unwrap()),
+                CommentCheck::NotApplied,
+                CommentCheck::Unknown,
+                CommentCheck::NotApplied,
+            ]
+        );
+        assert!(!batch.partial, "{:?}", batch.warnings);
+        assert_eq!(client.gateway.metrics().requests, 1);
+        let body = &posted.lock().unwrap()[0];
+        assert_eq!(
+            body["variables"],
+            json!({"o0": "o", "n0": "r", "o1": "x", "n1": "y"})
+        );
+        assert!(!body["query"].as_str().unwrap().contains("o/r"));
+
+        // The answers are cached; the unknown one would be read again.
+        let (offline, _) = scripted(1, None, vec![]);
+        let again = offline
+            .comments(&store, LOGIN, &issues, Freshness::Offline, now())
+            .unwrap();
+        assert_eq!(again.results[..2], batch.results[..2]);
+        assert_eq!(again.results[2], CommentCheck::Unknown);
+        assert!(again.partial);
+    }
+
+    #[test]
+    fn without_a_token_comments_are_read_over_rest_until_the_budget_ends() {
+        let store = Store::memory().unwrap();
+        let (client, _) = scripted(
+            1,
+            None,
+            vec![(
+                "https://api.github.com/repos/o/r/issues/1/comments?per_page=100",
+                200,
+                None,
+                json!([{"user": {"login": LOGIN}, "body": "@fixture-user has applied to work on this issue", "created_at": "2026-12-03T00:00:00Z"}]),
+            )],
+        );
+        let issues: Vec<(String, u64)> = vec![("o/r".into(), 1), ("o/r".into(), 2)];
+        let batch = client
+            .comments(&store, LOGIN, &issues, Freshness::Default, now())
+            .unwrap();
+        assert!(matches!(batch.results[0], CommentCheck::Applied(_)));
+        assert_eq!(batch.results[1], CommentCheck::Unknown);
+        assert!(batch.partial);
+        assert!(
+            batch.warnings.iter().any(|warning| warning == BUDGET),
+            "{:?}",
+            batch.warnings
+        );
+    }
+}

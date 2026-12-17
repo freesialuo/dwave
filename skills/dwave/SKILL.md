@@ -24,6 +24,14 @@ Wave data is a snapshot. A missing Wave PR link does not establish that no PR ex
 
 Use `issues --preset unassigned --sort weighted` to find individual candidates by `points × pointsMultiplier` (rounded per issue, default multiplier 1). Read `dwave_weighted_points` in this view. Unknown scores are `null` and sort last. `--min-points` and `--max-points` still filter on unrounded base points. Verify with `--github` before recommending a candidate.
 
+To see which issues the user applied to, run `dwave --json applied` (GitHub search of the comment Drips posts from the applicant's account, plus a read of each issue's comments: about 3 GitHub requests cold with a token (login, search, comments), cached for `github_ttl`; `--user LOGIN` works without a token, slowly). Each record has `status` (`assigned`, `pending`, `closed`), `applied_at`, `org`, and the cached Wave `wave_id`/`points`; `meta.applications` counts `pending` and per-organization `assigned`. Drips allows at most 15 pending applications and 4 assigned issues per organization per wave: check `--wave current` (or `--wave N`, `--since 7d`) before recommending another application, and relay the limit warnings. When suggesting candidates, add `--exclude-applied` to `issues` (or save it in a preset) so issues the user already applied to are left out; read `meta.applied_check` (`excluded`, `confirmed` by comments because search lags a few minutes, `unconfirmed`), and use `--explain` to see the GitHub requests it adds (`next_run.applied`). `watch list --applied` marks watched issues the user applied to. These commands only read GitHub; never apply or comment for the user.
+
+```sh
+dwave --json applied --wave current
+dwave --json issues --preset unassigned --exclude-applied --github --limit 10
+dwave --json watch list --applied
+```
+
 ## Recipes
 
 For repository ranking, zero matches in a complete catalogue skip the issue sync. A single identified match can use a repository-scoped sync. A one-row page of a larger catalogue still requires program-wide ranking.

@@ -40,6 +40,13 @@ pub struct Filter {
     pub search: Option<String>,
     /// Maximum age of an issue's update, in seconds.
     pub updated_since: Option<u64>,
+    /// Leave out issues the GitHub user applied to through Drips Wave
+    /// (`issues --exclude-applied`, see [`crate::applied`]). It is applied
+    /// locally after listing and never narrows the Wave query or its cache
+    /// scope. Omitted when false, so older presets and discovery names keep
+    /// their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_applied: bool,
 }
 
 impl Default for Filter {
@@ -55,6 +62,7 @@ impl Default for Filter {
             labels: Vec::new(),
             search: None,
             updated_since: None,
+            exclude_applied: false,
         }
     }
 }

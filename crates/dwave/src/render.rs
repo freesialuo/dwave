@@ -42,6 +42,8 @@ pub enum View {
     WatchRemoved,
     Changes,
     History,
+    /// `dwave applied`: one row per application.
+    Applied,
 }
 
 #[derive(Default, Serialize)]
@@ -53,6 +55,12 @@ pub struct Meta {
     /// What `issues --github` found, when it checked anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_check: Option<GitHubCheck>,
+    /// `dwave applied`: counts against the Drips limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applications: Option<Value>,
+    /// `issues --exclude-applied`: what was left out as applied to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_check: Option<Value>,
     #[serde(flatten)]
     pub metrics: Metrics,
 }
@@ -390,6 +398,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     writeln!(out, "The estimate covers all matches. A page can stop after one extra confirmed issue.")?;
                 }
             }
+            if let Some(line) = applied_cost(plan) {
+                writeln!(out, "Applied check: {line}")?;
+            }
             if let Some(budget) = plan["max_requests"].as_u64() {
                 writeln!(out, "Request budget: {budget} per run (--max-requests)")?;
             }
@@ -464,7 +475,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     page.next_hint()
                 )?;
             }
-            github_footer(out, report)
+            github_footer(out, report)?;
+            applied_footer(out, report)
         }
         View::RepoRollup { issues } => {
             // Never truncate: the name is what `issues --repo` takes, so the
@@ -518,7 +530,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
                 None => {}
             }
-            github_footer(out, report)
+            github_footer(out, report)?;
+            applied_footer(out, report)
         }
         View::Issue { body } => {
             heading(out, color, &cell(&data["title"]))?;
@@ -665,7 +678,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     "{:<width$} {:<30} {}",
                     report.watch_label(row),
                     cell(&row["added_at"]),
-                    cell(&row["note"])
+                    watch_note(row)
                 )?;
             }
             if rows.is_empty() {
@@ -713,6 +726,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             Ok(())
         }
+        View::Applied => applied(out, report, color),
     }
 }
 
@@ -1350,6 +1364,187 @@ fn github_cost(plan: &Value) -> Option<String> {
         _ => String::new(),
     };
     Some(format!("{amount} ({}){budget}", notes.join("; ")))
+}
+
+/// `dwave applied`: the applications, then the counts per organization.
+fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
+    let rows = report
+        .data
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let summary = report.meta.applications.as_ref().unwrap_or(&Value::Null);
+    let login = cell(&summary["login"]);
+    if rows.is_empty() {
+        writeln!(out, "No applications found for {login}")?;
+    } else {
+        let references: Vec<_> = rows
+            .iter()
+            .map(|row| format!("{}#{}", cell(&row["repo"]), cell(&row["number"])))
+            .collect();
+        let width = references
+            .iter()
+            .map(|reference| reference.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(24);
+        heading(
+            out,
+            color,
+            &format!(
+                "{:<8} {:<width$} {:<6} {:<16} {:<8} {:>6}  TITLE",
+                "STATUS", "REPO#ISSUE", "STATE", "APPLIED (UTC)", "WAVE ID", "POINTS"
+            ),
+        )?;
+        for (row, reference) in rows.iter().zip(references) {
+            let applied = row["applied_at"]
+                .as_str()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .map_or_else(
+                    || "-".to_owned(),
+                    |at| at.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
+                );
+            writeln!(
+                out,
+                "{:<8} {reference:<width$} {:<6} {applied:<16} {:<8} {:>6}  {}",
+                cell(&row["status"]),
+                cell(&row["state"]),
+                fit(&cell(&row["wave_id"]), 8),
+                cell(&row["points"]),
+                fit(&cell(&row["title"]), 80),
+            )?;
+        }
+    }
+    let window = &summary["window"];
+    let span = match (window["since"].as_str(), window["until"].as_str()) {
+        (Some(since), Some(until)) => format!(" from {since} until {until}"),
+        (Some(since), None) => format!(" since {since}"),
+        _ => String::new(),
+    };
+    writeln!(
+        out,
+        "{} by {login}{span} · {} pending (Drips limit {}) · {} assigned · {} closed",
+        count(summary["applications"].as_u64().unwrap_or(0), "application"),
+        cell(&summary["pending"]),
+        cell(&summary["pending_limit"]),
+        cell(&summary["assigned"]),
+        cell(&summary["closed"]),
+    )?;
+    let orgs = summary["orgs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !orgs.is_empty() {
+        let width = name_width(orgs.iter().map(|org| &org["org"]), 24);
+        heading(
+            out,
+            color,
+            &format!(
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
+                "ORGANIZATION", "APPLIED", "PENDING", "ASSIGNED", "CLOSED"
+            ),
+        )?;
+        for org in orgs {
+            writeln!(
+                out,
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
+                cell(&org["org"]),
+                cell(&org["applications"]),
+                cell(&org["pending"]),
+                format!(
+                    "{}/{}",
+                    cell(&org["assigned"]),
+                    cell(&summary["org_assigned_limit"])
+                ),
+                cell(&org["closed"]),
+            )?;
+        }
+        if window.is_null() {
+            writeln!(out, "Counts cover every application; use --wave N or --since to check the per-organization limit of one wave")?;
+        }
+    }
+    Ok(())
+}
+
+/// What `--exclude-applied` left out of an issue listing or rollup.
+fn applied_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    let Some(check) = &report.meta.applied_check else {
+        return Ok(());
+    };
+    let left_out =
+        check["excluded"].as_u64().unwrap_or(0) + check["confirmed"].as_u64().unwrap_or(0);
+    let mut line = format!(
+        "Applied: {left_out} issue(s) you applied to left out ({} known application(s) of {})",
+        cell(&check["applications"]),
+        cell(&check["login"])
+    );
+    if let Some(unconfirmed) = check["unconfirmed"].as_u64().filter(|count| *count > 0) {
+        line.push_str(&format!(
+            " · {unconfirmed} listed issue(s) not checked for an application of the last few minutes"
+        ));
+    }
+    writeln!(out, "{line}")
+}
+
+/// The GitHub requests `--exclude-applied` adds to the run.
+fn applied_cost(plan: &Value) -> Option<String> {
+    let cost = plan["next_run"]
+        .get("applied")
+        .or_else(|| plan.get("applied"))?;
+    let amount = match (cost["requests"].as_u64(), cost["bound"].as_str()) {
+        (Some(requests), Some("exact")) => count(requests, "request"),
+        (Some(requests), Some("at_most")) => format!("at most {}", count(requests, "request")),
+        (Some(requests), _) => format!("~{}", count(requests, "request")),
+        (None, _) => "unknown".into(),
+    };
+    let mut notes = Vec::new();
+    if cost["identity"]
+        .as_u64()
+        .is_some_and(|requests| requests > 0)
+    {
+        notes.push("1 to read the token's login".to_owned());
+    }
+    match cost["search"].as_u64() {
+        Some(0) if cost["cached"].as_bool() == Some(true) => {
+            notes.push("search for applications cached".into())
+        }
+        Some(0) => notes.push("offline: cached applications only".into()),
+        Some(pages) => notes.push(format!("{} of GitHub search", count(pages, "page"))),
+        None => notes.push("1 or more pages of GitHub search".into()),
+    }
+    match cost["comments"].as_u64() {
+        Some(0) => {}
+        Some(requests) => notes.push(format!(
+            "up to {} to read the listed issues' comments",
+            count(requests, "request")
+        )),
+        None => notes.push("comment reads for every listed issue".into()),
+    }
+    if cost["authenticated"].as_bool() != Some(true) {
+        notes.push("no GitHub token: needs one to know your login".into());
+    }
+    Some(format!("{amount} ({})", notes.join("; ")))
+}
+
+/// A watch entry's note, marked when `watch list --applied` checked it.
+fn watch_note(row: &Value) -> String {
+    let note = cell(&row["note"]);
+    let Some(applied) = row.get("applied") else {
+        return note;
+    };
+    let mark = match applied.as_bool() {
+        Some(true) => match row["applied_at"].as_str() {
+            Some(at) => format!("[applied {}]", at.get(..10).unwrap_or(at)),
+            None => "[applied]".into(),
+        },
+        Some(false) => "[not applied]".into(),
+        None => "[applied: unknown]".into(),
+    };
+    if row["note"].is_null() {
+        mark
+    } else {
+        format!("{mark} {note}")
+    }
 }
 
 pub fn clean(value: &str) -> String {

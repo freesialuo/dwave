@@ -1672,7 +1672,7 @@ fn apply_pr_event(event: &Value, links: &mut PrLinks) {
     }
 }
 
-fn github_token() -> Option<String> {
+pub(crate) fn github_token() -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Some(token) = env::var(key).ok().and_then(nonempty) {
             return Some(token);

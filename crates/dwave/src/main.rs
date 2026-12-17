@@ -1,3 +1,4 @@
+mod applied;
 mod args;
 mod render;
 
@@ -249,6 +250,7 @@ impl<'a> App<'a> {
                 body,
             }) => self.issue(program, reference, *github, *body),
             Command::Watch(command) => self.watch(program, command),
+            Command::Applied(args) => self.applied(program, args),
             _ => unreachable!("local commands are handled before opening the engine"),
         }
     }
@@ -328,7 +330,7 @@ impl<'a> App<'a> {
         // the groups, not to the issues.
         let whole = args.all || args.group_by.is_some() || paged_verify;
         let limit = args.limit.unwrap_or(IssuesArgs::DEFAULT_LIMIT);
-        let options = ListingOptions {
+        let mut options = ListingOptions {
             freshness: self.freshness,
             sort: args.sort(),
             limit: if whole {
@@ -345,17 +347,77 @@ impl<'a> App<'a> {
             sync: false,
             all: whole,
         };
+        // --exclude-applied leaves out the issues the user applied to. A
+        // page is read with room for the rows it may leave out, then cut.
+        let mut exclusion = if filter.exclude_applied {
+            let freshness = if args.explain {
+                Freshness::Offline
+            } else {
+                self.freshness
+            };
+            match self.exclusion(freshness) {
+                Ok(exclusion) => Some(exclusion),
+                Err(_) if args.explain => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let lookahead = exclusion
+            .as_ref()
+            .filter(|_| !whole && !args.new_since_last)
+            .map(|exclusion| exclusion.lookahead(&filter));
+        if let Some(extra) = lookahead {
+            options.limit =
+                u32::try_from(u64::from(args.page) * u64::from(limit) + extra).unwrap_or(u32::MAX);
+            options.page = 1;
+        }
         // A paged verification stops once it has the page and one row more.
         let needed = paged_verify.then(|| {
             usize::try_from(u64::from(args.page) * u64::from(limit) + 1).unwrap_or(usize::MAX)
         });
         if args.explain {
             let github = args.github.then_some(needed.is_some());
-            return self.explain(program, &filter, options, github);
+            let mut report = self.explain(program, &filter, options, github)?;
+            if filter.exclude_applied {
+                // The listed issues' comments are read; a rollup reads none.
+                let rows = match (args.group_by, args.all) {
+                    (Some(_), _) => Some(0),
+                    (None, true) => None,
+                    (None, false) => Some(u64::from(limit)),
+                };
+                self.explain_applied(&mut report, rows)?;
+            }
+            return Ok(report);
         }
         let mut listing = self.engine().list(program, &filter, options)?;
         let mut issues = std::mem::take(&mut listing.data);
         let (mut total, mut total_exact) = (listing.total, listing.total_exact);
+        if let Some(exclusion) = &mut exclusion {
+            let read = issues.len() as u64;
+            let (kept, excluded) = exclusion.exclude(issues);
+            issues = kept;
+            total = total.saturating_sub(excluded.len() as u64);
+            if options.hold_new {
+                // Settled: an application is never a new candidate.
+                let settled: Vec<_> = excluded.iter().map(String::as_str).collect();
+                self.engine().acknowledge_new(&listing, &settled)?;
+            }
+            if lookahead.is_some() {
+                // Rows past those read may hold more applications.
+                total_exact &= read >= listing.total || !exclusion.unseen(&filter);
+                let offset = usize::try_from(u64::from(args.page - 1) * u64::from(limit))
+                    .unwrap_or(usize::MAX);
+                issues = issues
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit as usize)
+                    .collect();
+            }
+            let (warnings, partial) = exclusion.warnings();
+            listing.warnings.extend(warnings);
+            listing.partial |= partial;
+        }
         // The rows that paging walks through, when that is not `total`.
         let mut queued = None;
         let mut check = None;
@@ -428,6 +490,14 @@ impl<'a> App<'a> {
                 .take(limit as usize)
                 .collect();
         }
+        if let Some(exclusion) = &mut exclusion {
+            // Search lags behind new comments: read the listed issues' own.
+            if args.group_by.is_none() {
+                let listed = issues.len();
+                issues = self.confirm_listed(exclusion, issues, &mut listing.warnings)?;
+                total = total.saturating_sub((listed - issues.len()) as u64);
+            }
+        }
         let changed = args.new_since_last && !issues.is_empty();
         let mut report = if let Some(GroupByArg::Repo) = args.group_by {
             let mut groups = group_by_repo(&issues);
@@ -480,6 +550,7 @@ impl<'a> App<'a> {
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         report.meta.github_check = check;
+        report.meta.applied_check = exclusion.as_ref().map(applied::Exclusion::meta);
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
         let listed = report
             .data
@@ -828,7 +899,13 @@ impl<'a> App<'a> {
                 }
                 (View::WatchRemoved, Value::Array(removed))
             }
-            WatchCommand::List => (View::WatchList, to_json(self.store.watchlist()?)?),
+            WatchCommand::List { applied } => {
+                let mut entries = to_json(self.store.watchlist()?)?;
+                if *applied {
+                    self.watch_applied(&mut entries, &mut warnings, &mut partial)?;
+                }
+                (View::WatchList, entries)
+            }
             WatchCommand::Check { github } => {
                 let client = github.then(|| self.github()).transpose()?;
                 let mut watcher = Watcher::new(

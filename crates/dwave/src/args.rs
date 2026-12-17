@@ -87,6 +87,10 @@ pub enum Command {
     /// Manage the watchlist and its change history.
     #[command(subcommand)]
     Watch(WatchCommand),
+    /// List the GitHub issues you applied to through Drips Wave, with
+    /// pending and per-organization counts against the Drips limits.
+    #[command(after_help = APPLIED_HELP)]
+    Applied(AppliedArgs),
     /// List, save, or hide named filters.
     #[command(subcommand)]
     Preset(PresetCommand),
@@ -111,6 +115,54 @@ Columns:
 
 JSON keeps each Wave record and adds `dwave_available` ({issues, points,
 weighted_points, as_of}, or null while that scope is not synced).";
+
+const APPLIED_HELP: &str = "\
+Drips posts a comment from your GitHub account (\"... has applied to work on
+this issue\") when you apply, so GitHub search finds every application
+(1 request per 100), and reading each issue's comments dates it (1 GraphQL
+request per 100 issues with a token, 1 REST request per issue without).
+
+Status: assigned (assigned to you on GitHub or Wave), pending (open and not
+assigned to you, including issues GitHub shows assigned to someone else),
+closed. Drips allows 15 pending applications, and assigns at most 4 issues
+per organization per wave; select a wave with --wave or --since to check the
+per-organization limit.";
+
+#[derive(Args)]
+pub struct AppliedArgs {
+    /// GitHub login to look for [default: the login of the GitHub token].
+    /// Without a token the search runs unauthenticated (10 searches/minute).
+    #[arg(long, value_name = "LOGIN")]
+    pub user: Option<String>,
+
+    /// Count only applications made since then: a duration (7d), a date
+    /// (2026-12-01, UTC midnight), or an RFC 3339 time.
+    #[arg(long, value_name = "DURATION|DATE", conflicts_with = "wave")]
+    pub since: Option<String>,
+
+    /// Count only applications made during wave N, or the active wave
+    /// (`current`), from the program's wave schedule.
+    #[arg(long, value_name = "N|current", value_parser = wave_arg)]
+    pub wave: Option<WaveSelector>,
+}
+
+/// A wave chosen by number or as the one active now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveSelector {
+    Current,
+    Number(u32),
+}
+
+fn wave_arg(raw: &str) -> Result<WaveSelector, String> {
+    if raw.eq_ignore_ascii_case("current") {
+        return Ok(WaveSelector::Current);
+    }
+    raw.parse::<u32>()
+        .ok()
+        .filter(|number| *number > 0)
+        .map(WaveSelector::Number)
+        .ok_or_else(|| format!("invalid wave {raw:?}; use a positive wave number or current"))
+}
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
@@ -344,7 +396,12 @@ pub enum WatchCommand {
         refs: Vec<String>,
     },
     /// List watched issues.
-    List,
+    List {
+        /// Mark each issue you applied to, from GitHub search and the
+        /// issue's comments (needs a GitHub token).
+        #[arg(long)]
+        applied: bool,
+    },
     /// Refresh and compare watched issues. Exit 10 when changes are found.
     Check {
         /// Cross-check watched issues with GitHub, 100 issues per request.
@@ -471,6 +528,12 @@ pub struct FilterArgs {
     /// Match issues updated within this duration (for example, 7d).
     #[arg(long, value_parser = duration_arg)]
     updated_since: Option<Duration>,
+
+    /// Leave out issues you applied to, found with GitHub search (cached
+    /// for github_ttl) and confirmed on the listed issues by reading their
+    /// comments. Needs a GitHub token. Ignored by `sync`.
+    #[arg(long)]
+    exclude_applied: bool,
 }
 
 impl FilterArgs {
@@ -510,6 +573,9 @@ impl FilterArgs {
         }
         if let Some(duration) = self.updated_since {
             filter.updated_since = Some(duration.as_secs());
+        }
+        if self.exclude_applied {
+            filter.exclude_applied = true;
         }
         validate_filter(&filter)?;
         Ok(filter)
