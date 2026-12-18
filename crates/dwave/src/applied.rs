@@ -2,19 +2,22 @@
 //! the issues the user applied to, found on GitHub (see
 //! [`wave_core::applied`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::{json, Number, Value};
 use wave_core::{
     applied::{
-        cached_comment_check, limit_warnings, parse_since, status, summarize, validate_login,
-        Application, AppliedClient, AppliedList, CommentCheck, Window, COMMENT_BATCH,
+        applicant_login, cached_comment_check, cancelled, parse_since, slot, status, summarize,
+        summarize_slots, validate_login, Application, AppliedClient, AppliedList, CommentCheck,
+        Slot, Window, COMMENT_BATCH,
     },
     config::parse_duration,
     engine::{Freshness, WaveLookup},
     filter::{Bound, Filter},
     github::issue_reference,
+    rollup::weighted_points,
 };
 
 use crate::{
@@ -143,6 +146,12 @@ impl Exclusion {
     }
 }
 
+struct SelectedWave {
+    program_id: String,
+    wave: Value,
+    fallback: Option<WaveLookup>,
+}
+
 impl App<'_> {
     fn applied_client(&self) -> Result<AppliedClient> {
         let gateway = std::sync::Arc::clone(&self.gateway);
@@ -160,10 +169,22 @@ impl App<'_> {
         }
         let mut warnings = Vec::new();
         let mut partial = false;
-        let window = match (args.wave, &args.since) {
-            (Some(wave), _) => {
-                Some(self.wave_window(program, wave, &mut warnings, &mut partial)?)
-            }
+        let selected = args
+            .wave
+            .map(|wave| self.selected_wave(program, wave, &mut warnings, &mut partial))
+            .transpose()?;
+        let wave = selected.as_ref().map(|selection| &selection.wave);
+        let fallback = selected.as_ref().and_then(|selection| selection.fallback);
+        let freshness = if fallback.is_some() {
+            Freshness::Offline
+        } else {
+            self.freshness
+        };
+        let window = match (wave, &args.since) {
+            (Some(wave), _) => Some(Window {
+                since: wave_time(&wave["startDate"]).context("the wave has no start date")?,
+                until: wave_time(&wave["endDate"]),
+            }),
             (None, Some(since)) => Some(Window {
                 since: parse_since(since, self.now).map_err(usage)?,
                 until: None,
@@ -171,16 +192,18 @@ impl App<'_> {
             (None, None) => None,
         };
         let client = self.applied_client()?;
-        let login = client.login(
-            &self.store,
-            args.user.as_deref(),
-            true,
-            self.freshness,
-            self.now,
-        )?;
-        let list = client.applications(&self.store, &login, self.freshness, self.now)?;
+        let login = client.login(&self.store, args.user.as_deref(), true, freshness, self.now)?;
+        let list = client.applications(&self.store, &login, freshness, self.now)?;
         warnings.extend(list.warnings.iter().cloned());
         partial |= list.partial;
+        if let (Some(_), Some(window), Some(as_of)) = (wave, window, list.as_of) {
+            if as_of < window.since {
+                partial = true;
+                warnings.push(
+                    "the cached GitHub search predates the selected wave, so remaining slots are unknown. Refresh the search online".to_owned(),
+                );
+            }
+        }
         // Reading the comments dates each application and drops issues
         // where the user only commented while someone else applied.
         let references: Vec<_> = list
@@ -188,7 +211,7 @@ impl App<'_> {
             .iter()
             .map(|app| (app.repo.clone(), app.number))
             .collect();
-        let batch = client.comments(&self.store, &login, &references, self.freshness, self.now)?;
+        let batch = client.comments(&self.store, &login, &references, freshness, self.now)?;
         warnings.extend(batch.warnings);
         partial |= batch.partial;
         let mut kept = Vec::new();
@@ -215,28 +238,68 @@ impl App<'_> {
             .iter()
             .map(|app| (app.repo.clone(), app.number))
             .collect();
-        let freshness = self.freshness;
-        let lookup = self
-            .engine()
-            .issues_by_github(program, &references, freshness)?;
+        let program_id = selected
+            .as_ref()
+            .map(|selection| selection.program_id.as_str());
+        let lookup =
+            self.engine()
+                .issues_by_github_detailed(program, program_id, &references, freshness)?;
         warnings.extend(lookup.warnings);
         let mut counts = WaveLookupCounts::default();
+        let mut points = PointTotals::default();
+        let mut org_points = BTreeMap::<String, PointTotals>::new();
         let mut rows = Vec::new();
-        for (app, (how, wave)) in kept.into_iter().zip(lookup.results) {
-            counts.add(how, &app);
-            let wave_assignee = wave.as_ref().and_then(wave_assignee);
-            let state = status(&app, &login, wave_assignee.as_deref());
+        for (app, mut detail) in kept.into_iter().zip(lookup.results) {
+            // A schedule failure forced the lookup offline. Report the
+            // original cause for both cache hits and misses.
+            if let Some(reason) = fallback {
+                match detail.how {
+                    WaveLookup::Cached => detail.fallback = Some(reason),
+                    WaveLookup::SkippedOffline => detail.how = reason,
+                    _ => {}
+                }
+            }
+            counts.add(detail.how, &app);
+            partial |= detail.fallback.is_some();
+            let issue = detail.issue.as_ref().unwrap_or(&Value::Null);
+            let applicant = applicant_login(&issue["assignedApplicant"]);
+            let state = status(&app, &login, applicant);
+            let slot = if detail.how == WaveLookup::NotInWave {
+                Slot::NOT_IN_WAVE
+            } else {
+                slot(&app, &login, issue)
+            };
+            let weighted = weighted_points(issue);
+            let bucket = point_bucket(&app, &login, issue, applicant, wave);
+            points.add(bucket, issue, weighted);
+            org_points
+                .entry(app.org().to_ascii_lowercase())
+                .or_default()
+                .add(bucket, issue, weighted);
             let mut record = to_json(&app)?;
             record["org"] = json!(app.org());
             record["status"] = to_json(state)?;
-            record["wave_id"] = wave
-                .as_ref()
-                .map_or(Value::Null, |issue| issue["id"].clone());
-            record["points"] = wave
-                .as_ref()
-                .map_or(Value::Null, |issue| issue["points"].clone());
-            record["wave_lookup"] = to_json(how)?;
-            rows.push((app, state, record));
+            record["waiting"] = json!(slot.waiting);
+            record["counts_toward_limit"] = json!(slot.counts_toward_limit);
+            record["slot_reason"] = json!(slot.slot_reason);
+            record["wave_id"] = issue["id"].clone();
+            record["points"] = issue["points"].clone();
+            record["points_multiplier"] = match issue["pointsMultiplier"].as_f64() {
+                Some(factor) if factor < 0.0 => json!(0),
+                Some(_) => issue["pointsMultiplier"].clone(),
+                None if weighted.is_some() => json!(1),
+                None => Value::Null,
+            };
+            record["weighted_points"] = json!(weighted);
+            record["points_earned"] = match bucket {
+                Some(PointBucket::Earned) => issue["pointsEarned"].clone(),
+                _ => Value::Null,
+            };
+            record["points_bucket"] = to_json(bucket)?;
+            record["wave_lookup"] = to_json(detail.how)?;
+            record["wave_fetched_at"] = to_json(detail.fetched_at)?;
+            record["wave_refresh_fallback"] = to_json(detail.fallback)?;
+            rows.push((app, state, slot, record));
         }
         partial |= counts.skipped_budget + counts.error > 0;
         warnings.extend(counts.warnings());
@@ -261,10 +324,35 @@ impl App<'_> {
         });
         let summary = summarize(
             &login,
-            rows.iter().map(|(app, state, _)| (app.org(), *state)),
+            rows.iter().map(|(app, state, ..)| (app.org(), *state)),
         );
-        warnings.extend(limit_warnings(&summary, window.is_some()));
+        let scope = match wave {
+            Some(wave) if active_wave(wave, self.now) => "active_wave",
+            Some(_) => "other_wave",
+            None if args.since.is_some() => "since",
+            None => "all",
+        };
+        let slots = summarize_slots(
+            rows.iter().map(|(app, _, slot, _)| (app.org(), *slot)),
+            wave.is_some(),
+            scope == "active_wave"
+                && !partial
+                && list.complete
+                && undated == 0
+                && counts.skipped_offline == 0,
+        );
+        warnings.extend(slots.warnings());
         let mut summary = to_json(&summary)?;
+        summary["slots"] = to_json(&slots)?;
+        summary["slots"]["scope"] = json!(scope);
+        summary["points"] = to_json(points)?;
+        for org in summary["orgs"].as_array_mut().into_iter().flatten() {
+            let key = org["org"].as_str().unwrap_or_default().to_ascii_lowercase();
+            org["points"] = to_json(org_points.get(&key))?;
+            if wave.is_some() {
+                org["wave_assigned"] = json!(slots.org_assigned(&key));
+            }
+        }
         summary["window"] = to_json(window)?;
         summary["wave_lookup"] = counts.meta();
         let records = rows.into_iter().map(|(.., record)| record).collect();
@@ -276,42 +364,70 @@ impl App<'_> {
         Ok(report)
     }
 
-    /// The start and end of the selected wave, from the program's schedule.
-    fn wave_window(
+    /// The selected wave supplies both the application window and the reward identity.
+    fn selected_wave(
         &mut self,
         program: &str,
         wave: WaveSelector,
         warnings: &mut Vec<String>,
         partial: &mut bool,
-    ) -> Result<Window> {
+    ) -> Result<SelectedWave> {
         let freshness = self.freshness;
         let now = self.now;
         let mut engine = self.engine();
-        let resolved = engine.program(program, freshness)?;
-        let id = issue_id(&resolved.data).context("program response missing its ID")?;
-        let waves = engine.waves(id, freshness)?;
+        let mut schedule = |policy| -> Result<_> {
+            let resolved = engine.program(program, policy)?;
+            let id = issue_id(&resolved.data).context("program response missing its ID")?;
+            let waves = engine.waves(id, policy)?;
+            Ok((id.to_owned(), resolved, waves))
+        };
+        // If the forced read failed before issue lookup, only a cached
+        // schedule can select the wave. Serve this run from cache as well.
+        let mut fallback = None;
+        let (program_id, resolved, waves) = match schedule(freshness) {
+            Ok(data) => data,
+            Err(error) if freshness == Freshness::Fresh => {
+                let Ok((id, program, waves)) = schedule(Freshness::Offline) else {
+                    return Err(error);
+                };
+                if waves.as_of.is_none() {
+                    return Err(error);
+                }
+                warnings.push(format!(
+                    "Wave schedule refresh failed ({error:#}). Showing cached applications only"
+                ));
+                fallback = Some(WaveLookup::Error);
+                *partial = true;
+                (id, program, waves)
+            }
+            Err(error) => return Err(error),
+        };
+        if freshness == Freshness::Fresh && (resolved.partial || waves.partial) {
+            fallback = Some(WaveLookup::SkippedBudget);
+        }
         warnings.extend(resolved.warnings);
         warnings.extend(waves.warnings);
         *partial |= resolved.partial || waves.partial;
         let selected = match wave {
             WaveSelector::Current => waves
                 .data
-                .iter()
+                .into_iter()
                 .find(|wave| active_wave(wave, now))
-                .ok_or_else(|| usage(anyhow!("no wave is active now; see `dwave waves`")))?,
+                .ok_or_else(|| usage(anyhow!("no wave is active now; see `dwave waves`"))),
             WaveSelector::Number(number) => waves
                 .data
-                .iter()
+                .into_iter()
                 .find(|wave| wave["waveNumber"] == number)
                 .ok_or_else(|| {
                     usage(anyhow!(
                         "wave {number} is not in the program's schedule; see `dwave waves`"
                     ))
-                })?,
-        };
-        Ok(Window {
-            since: wave_time(&selected["startDate"]).context("the wave has no start date")?,
-            until: wave_time(&selected["endDate"]),
+                }),
+        }?;
+        Ok(SelectedWave {
+            program_id,
+            wave: selected,
+            fallback,
         })
     }
 
@@ -601,6 +717,131 @@ impl App<'_> {
     }
 }
 
+/// Point ownership is stricter than the assignment count used for limits.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PointBucket {
+    Earned,
+    Assigned,
+    Pending,
+}
+
+fn point_bucket(
+    app: &Application,
+    login: &str,
+    issue: &Value,
+    applicant: Option<&str>,
+    selected: Option<&Value>,
+) -> Option<PointBucket> {
+    // A Wave applicant takes precedence over possibly stale GitHub assignments.
+    // Without one, require a sole GitHub assignee and no conflicting Wave mirror.
+    let mine = if !issue["assignedApplicant"].is_null() {
+        if !applicant.is_some_and(|name| name.eq_ignore_ascii_case(login)) {
+            return None;
+        }
+        true
+    } else {
+        let mirror = issue["assignees"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if app.assignees.is_empty() && mirror.is_empty() {
+            false
+        } else if app.assignees.len() == 1
+            && app.assigned_to(login)
+            && mirror.iter().all(|user| {
+                applicant_login(user).is_some_and(|name| name.eq_ignore_ascii_case(login))
+            })
+        {
+            true
+        } else {
+            return None;
+        }
+    };
+    if !issue["pointsEarned"].is_null() {
+        if selected.is_some_and(|wave| resolved_elsewhere(&issue["resolvedInWave"], wave)) {
+            return None;
+        }
+        return (mine && issue["pointsEarned"].is_number()).then_some(PointBucket::Earned);
+    }
+    if (!mine && app.applied_at.is_none())
+        || !app.state.eq_ignore_ascii_case("open")
+        || cancelled(issue)
+        || issue["state"]
+            .as_str()
+            .is_some_and(|state| state.eq_ignore_ascii_case("closed"))
+        || !issue["completedAt"].is_null()
+        || !matches!(issue["resolvedInWave"], Value::Null | Value::Bool(false))
+        || !issue["points"].is_number()
+    {
+        return None;
+    }
+    Some(if mine {
+        PointBucket::Assigned
+    } else {
+        PointBucket::Pending
+    })
+}
+
+// Some cached records lack resolution details. Only an explicit conflict
+// disqualifies an award from the selected wave.
+fn resolved_elsewhere(resolved: &Value, selected: &Value) -> bool {
+    let number = resolved["waveNumber"]
+        .as_u64()
+        .or_else(|| resolved.as_u64());
+    let id = resolved["id"].as_str().filter(|id| !id.is_empty());
+    number
+        .zip(selected["waveNumber"].as_u64())
+        .is_some_and(|(a, b)| a != b)
+        || id
+            .zip(selected["id"].as_str())
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+}
+
+#[derive(Default, Serialize)]
+struct PointTotals {
+    earned: Option<Number>,
+    assigned: Estimate,
+    pending: Estimate,
+}
+
+#[derive(Default, Serialize)]
+struct Estimate {
+    points: Option<Number>,
+    weighted_points: Option<u64>,
+}
+
+impl PointTotals {
+    fn add(&mut self, bucket: Option<PointBucket>, issue: &Value, weighted: Option<u64>) {
+        let estimate = match bucket {
+            Some(PointBucket::Earned) => {
+                return add_points(&mut self.earned, &issue["pointsEarned"])
+            }
+            Some(PointBucket::Assigned) => &mut self.assigned,
+            Some(PointBucket::Pending) => &mut self.pending,
+            None => return,
+        };
+        add_points(&mut estimate.points, &issue["points"]);
+        if let Some(score) = weighted {
+            let total = estimate.weighted_points.get_or_insert(0);
+            *total = total.saturating_add(score);
+        }
+    }
+}
+
+// Keep unknown totals distinct from zero and preserve fractional awards.
+fn add_points(total: &mut Option<Number>, value: &Value) {
+    let Value::Number(value) = value else { return };
+    let Some(previous) = total else {
+        *total = Some(value.clone());
+        return;
+    };
+    *total = match (previous.as_u64(), value.as_u64()) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b).into()),
+        _ => Number::from_f64(previous.as_f64().unwrap() + value.as_f64().unwrap()),
+    };
+}
+
 /// How the Wave issues of `dwave applied`'s rows were found.
 #[derive(Default)]
 struct WaveLookupCounts {
@@ -687,19 +928,4 @@ fn checked_applicant(issue: &Value, login: &str) -> Option<bool> {
         return Some(true);
     }
     (applications["truncated"].as_bool() != Some(true)).then_some(false)
-}
-
-/// The GitHub login Wave shows as the issue's assigned applicant.
-fn wave_assignee(issue: &Value) -> Option<String> {
-    let applicant = &issue["assignedApplicant"];
-    applicant.as_str().map(str::to_owned).or_else(|| {
-        ["gitHubUsername", "githubUsername", "username", "login"]
-            .into_iter()
-            .find_map(|key| {
-                applicant[key]
-                    .as_str()
-                    .or_else(|| applicant["user"][key].as_str())
-                    .map(str::to_owned)
-            })
-    })
 }

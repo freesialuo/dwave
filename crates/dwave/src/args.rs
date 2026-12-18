@@ -88,7 +88,7 @@ pub enum Command {
     #[command(subcommand)]
     Watch(WatchCommand),
     /// List the GitHub issues you applied to through Drips Wave, with
-    /// pending and per-organization counts against the Drips limits.
+    /// estimated slot usage, assignments and points.
     #[command(after_help = APPLIED_HELP)]
     Applied(AppliedArgs),
     /// List, save, or hide named filters.
@@ -148,9 +148,19 @@ request per 100 issues with a token, 1 REST request per issue without).
 
 Status: assigned (assigned to you on GitHub or Wave), pending (open and not
 assigned to you, including issues GitHub shows assigned to someone else),
-closed. Drips allows 15 pending applications, and assigns at most 4 issues
-per organization per wave; select a wave with --wave or --since to check the
-per-organization limit.";
+closed. Pending is a status count. SLOT and REASON estimate which waiting
+applications and unreleased assignments use the 15 slots. A question mark
+means unknown. Only a complete active --wave can show estimated remaining
+slots. Check the Drips dashboard for withdrawals, rejections and actual usage.
+Only --wave checks the cumulative 4 assignments per organization.
+
+WAVE READ (UTC) dates each issue. SOURCE distinguishes cached and fetched
+records. cached/budget or cached/error means --fresh kept an older record.
+
+POINTS is the base score. MULT and WEIGHTED show the multiplier and the
+estimated score. EARNED shows only known awards for this login, including
+zero. With --wave, awards explicitly resolved in another wave are excluded.
+Assigned work and pending applications have separate base/weighted totals.";
 
 #[derive(Args)]
 pub struct AppliedArgs {

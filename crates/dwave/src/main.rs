@@ -1896,6 +1896,98 @@ mod tests {
     }
 
     #[test]
+    fn fresh_applied_shares_program_and_repository_reads_within_eight_requests() {
+        let config = Config::default();
+        let mut app = app_without_budget(&config, Some("fixture-token"));
+        app.now = "2026-12-17T00:00:00Z".parse().unwrap();
+        let old = app.now - TimeDelta::days(2);
+        let mut items = Vec::new();
+        let mut comments = Vec::new();
+        for number in 1..=28 {
+            let mut issue = wave_issue(number);
+            issue["points"] = json!(25);
+            app.store.upsert_issue(&issue, old).unwrap();
+            items.push(json!({
+                "repository_url": "https://api.github.com/repos/o/r", "number": number,
+                "title": "t", "state": "open", "assignees": [],
+            }));
+            comments.push((number, true));
+        }
+        // Five calls for the program, schedule, viewer, search and a single
+        // comment batch. The cached repo ID leaves three pages for all 28.
+        let mut gets = vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                wave_page(vec![
+                    json!({"id":"wave-12", "waveNumber":12, "status":"active",
+                 "startDate":"2026-12-10T00:00:00Z", "endDate":"2026-12-30T00:00:00Z"}),
+                ]),
+            ),
+            ("https://api.github.com/user", json!({"login": APPLICANT})),
+            (
+                "https://api.github.com/search/issues",
+                json!({"items":items}),
+            ),
+        ];
+        for (cursor, numbers) in [("a", 1..=2), ("b", 3..=3), ("c", 4..=4)] {
+            let issues: Vec<_> = numbers.map(wave_issue).collect();
+            gets.push((
+                WAVE_ISSUES,
+                json!({"data":issues, "pagination":{
+                    "hasNextPage":true, "nextCursor":cursor, "total":28
+                }}),
+            ));
+        }
+        let fake = FakeGitHub::new(gets, vec![graphql_comments(&comments)]);
+        app.gateway = Arc::new(Gateway::with_transport(8, HostPolicy::default(), fake).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.engine_config.max_requests = 8;
+        app.freshness = Freshness::Fresh;
+        let args = args::AppliedArgs {
+            user: None,
+            since: None,
+            wave: Some(args::WaveSelector::Current),
+        };
+        let report = app.applied("stellar", &args).unwrap();
+        assert_eq!(app.gateway.metrics().requests, 8);
+        assert!(report.meta.partial);
+        let summary = report.meta.applications.as_ref().unwrap();
+        assert_eq!(summary["wave_lookup"]["fetched"], 4);
+        assert_eq!(summary["wave_lookup"]["cached"], 24);
+        assert_eq!(summary["slots"]["remaining"], Value::Null);
+        let rows = report.data.as_array().unwrap();
+        assert_eq!(rows.len(), 28);
+        assert_eq!(rows[3]["points"], 200);
+        assert_eq!(rows[3]["wave_refresh_fallback"], Value::Null);
+        for row in &rows[4..] {
+            assert_eq!(row["wave_lookup"], "cached");
+            assert_eq!(row["wave_refresh_fallback"], "skipped_budget");
+            assert_eq!(row["wave_fetched_at"], json!(old));
+            assert_eq!(row["points"], 25);
+        }
+        app.freshness = Freshness::Offline;
+        let replay = app.applied("stellar", &args).unwrap();
+        assert_eq!(app.gateway.metrics().requests, 8);
+        assert_eq!(replay.data[4]["wave_fetched_at"], json!(old));
+        assert_eq!(replay.data[4]["wave_refresh_fallback"], Value::Null);
+
+        // A broken program response must not lose the warm board or
+        // cause another online request for the program or its schedule.
+        let broken = FakeGitHub::new(vec![(WAVE_PROGRAM, json!({}))], vec![]);
+        app.gateway = Arc::new(Gateway::with_transport(8, HostPolicy::default(), broken).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.freshness = Freshness::Fresh;
+        let fallback = app.applied("stellar", &args).unwrap();
+        assert_eq!(app.gateway.metrics().requests, 1);
+        assert!(fallback.meta.partial);
+        assert_eq!(fallback.data.as_array().unwrap().len(), 28);
+        assert_eq!(fallback.data[4]["wave_lookup"], "cached");
+        assert_eq!(fallback.data[4]["wave_fetched_at"], json!(old));
+        assert_eq!(fallback.data[4]["wave_refresh_fallback"], "error");
+    }
+
+    #[test]
     fn applied_fills_wave_details_per_repository_and_marks_the_rest() {
         let config = Config::default();
         let (report, requests) =
