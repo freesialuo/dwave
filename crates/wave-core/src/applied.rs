@@ -35,6 +35,9 @@ use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpS
 use crate::github::github_token;
 use crate::store::Store;
 
+mod slots;
+pub use slots::{applicant_login, cancelled, slot, summarize_slots, Slot, SlotSummary};
+
 /// The text of the comment Drips posts from the applicant's account.
 pub use crate::applications::APPLICATION_PHRASE as APPLIED_PHRASE;
 /// Drips assigns at most this many issues per organization to one
@@ -101,8 +104,7 @@ pub enum ApplicationStatus {
     /// per-organization limit, whatever the issue's state.
     Assigned,
     /// The issue is open and not assigned to the user, including one that
-    /// GitHub shows as assigned to somebody else: Drips may still count
-    /// the application as pending, so the count errs on the high side.
+    /// GitHub shows as assigned to somebody else. Use [`slot`] for occupancy.
     Pending,
     /// The issue is closed and was not assigned to the user.
     Closed,
@@ -190,7 +192,8 @@ pub fn summarize<'a>(
     summary
 }
 
-/// Warnings for counts at or over the Drips limits. The per-organization
+/// Legacy status-based warnings. Use [`SlotSummary::warnings`] for slot estimates.
+/// The per-organization
 /// limit applies within one wave, so it is checked only when `per_wave`
 /// says the summary covers a single wave's window.
 pub fn limit_warnings(summary: &Summary, per_wave: bool) -> Vec<String> {

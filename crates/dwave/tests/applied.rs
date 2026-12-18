@@ -79,12 +79,15 @@ fn time(text: &str) -> DateTime<Utc> {
 
 /// Wave issues `org/project#1..=5`, open, unassigned and without a PR,
 /// and waves 1 (2026-11) and 2 (2026-12).
-struct Source;
+#[derive(Default)]
+struct Source {
+    active: Option<Wave>,
+}
 
 fn wave_row(number: u64) -> Value {
     json!({
         "id": format!("wave-issue-{number}"), "state": "open", "title": format!("Issue {number}"),
-        "waveProgramId": "stellar-id", "updatedAt": format!("2026-12-0{number}T00:00:00Z"),
+        "waveProgramId": "stellar-id", "updatedAt": format!("2026-12-{number:02}T00:00:00Z"),
         "points": 100 * number, "prLink": null, "assignedApplicant": null, "assignees": [],
         "gitHubIssueNumber": number,
         "repo": { "id": "project-id", "gitHubRepoFullName": "org/project" },
@@ -97,6 +100,9 @@ impl WaveSource for Source {
     }
 
     fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
+        if let Some(active) = &self.active {
+            return Ok(vec![active.clone()]);
+        }
         Ok(vec![
             json!({"waveNumber": 1, "status": "ended",
                    "startDate": "2026-11-01T00:00:00Z", "endDate": "2026-11-30T00:00:00Z"}),
@@ -165,7 +171,8 @@ fn seeded(name: &str) -> Fixture {
 fn seeded_with_check_at(name: &str, checked: DateTime<Utc>) -> Fixture {
     let fixture = Fixture::new(name);
     let mut store = fixture.store();
-    let mut engine = Engine::new(&mut store, &Source, EngineConfig::default());
+    let source = Source::default();
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
     engine
         .list(
             "stellar",
@@ -224,12 +231,17 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
     assert_eq!(first["org"], "org");
     assert_eq!(first["wave_id"], "wave-issue-2");
     assert_eq!(first["points"], 200);
+    assert_eq!(first["points_multiplier"], 1);
+    assert_eq!(first["weighted_points"], 200);
     assert_eq!(first["applied_at"], "2026-12-05T10:00:00Z");
     assert_eq!(rows[1]["status"], "assigned");
     assert_eq!(rows[2]["status"], "closed");
     assert_eq!(rows[2]["wave_id"], Value::Null);
     assert_eq!(first["wave_lookup"], "cached");
     assert_eq!(rows[2]["wave_lookup"], "skipped_offline");
+    for key in ["points_multiplier", "weighted_points", "points_earned"] {
+        assert_eq!(rows[2].get(key), Some(&Value::Null));
+    }
 
     let summary = &out["meta"]["applications"];
     assert_eq!(summary["login"], LOGIN);
@@ -248,7 +260,10 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
     );
     assert_eq!(
         summary["orgs"][0],
-        json!({"org": "org", "applications": 2, "pending": 1, "assigned": 1, "closed": 0})
+        json!({"org": "org", "applications": 2, "pending": 1, "assigned": 1, "closed": 0,
+               "points": {"earned": null,
+                          "assigned": {"points": 400, "weighted_points": 400},
+                          "pending": {"points": 200, "weighted_points": 200}}})
     );
     assert_eq!(summary["window"], Value::Null);
     assert_eq!(out["meta"]["partial"], false);
@@ -278,7 +293,7 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
         stdout.contains("2 applications by fixture-user from 2026-12-01T00:00:00Z"),
         "{stdout}"
     );
-    assert!(stdout.contains("1 pending (Drips limit 15)"), "{stdout}");
+    assert!(stdout.contains("1 pending"), "{stdout}");
     assert!(stdout.contains("1/4"), "{stdout}");
 
     // Usage errors exit 2.
@@ -306,19 +321,380 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
 }
 
 #[test]
-fn applied_warns_at_the_drips_limits() {
-    let fixture = Fixture::new("applied-limits");
-    let store = fixture.store();
+fn applied_separates_earned_points_from_open_work_and_pending_applications() {
+    let fixture = seeded("applied-points");
     let now = Utc::now();
-    let mut apps: Vec<_> = (1..=15)
-        .map(|n| application("busy/repo", n, "open", &[]))
+    let mut store = fixture.store();
+    let mut apps = Vec::new();
+    // GitHub still lists us on #5, but Wave awarded it to someone else.
+    for (number, state, assignees, applicant, earned) in [
+        (1, "open", vec![], Value::Null, Value::Null),
+        (2, "open", vec![LOGIN], Value::Null, Value::Null),
+        (
+            3,
+            "closed",
+            vec![],
+            json!({"user": {"gitHubUsername": "Fixture-User"}}),
+            json!(121.5),
+        ),
+        (4, "closed", vec![LOGIN], Value::Null, json!(0)),
+        (5, "closed", vec![LOGIN], json!("someone-else"), json!(999)),
+        (6, "closed", vec!["another"], json!("another"), json!(600)),
+        (7, "closed", vec![LOGIN], json!(LOGIN), Value::Null),
+        (8, "open", vec![LOGIN], json!(LOGIN), Value::Null),
+    ] {
+        let mut issue = wave_row(number);
+        issue["state"] = json!(state);
+        issue["assignedApplicant"] = applicant;
+        issue["pointsMultiplier"] = if number == 2 { json!(1.25) } else { json!(4) };
+        issue["pointsEarned"] = earned;
+        if number == 8 {
+            issue["completedAt"] = json!("2026-12-09T00:00:00Z");
+        }
+        store.upsert_issue(&issue, now).unwrap();
+        apps.push(application("org/project", number, state, &assignees));
+        cache_comment_check(&store, LOGIN, "org/project", number, Some(now), now).unwrap();
+    }
+    cache_applications(&store, LOGIN, &apps, now).unwrap();
+    drop(store);
+
+    let out = envelope(&fixture.run(&["--offline", "--json", "applied"]), 0);
+    let rows = out["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0]["points"], 100);
+    assert_eq!(rows[0]["points_multiplier"], 4);
+    assert_eq!(rows[0]["weighted_points"], 400);
+    assert_eq!(rows[0]["points_bucket"], "pending");
+    assert_eq!(rows[1]["points_bucket"], "assigned");
+    assert_eq!(rows[2]["points_bucket"], "earned");
+    assert_eq!(rows[0].get("points_earned"), Some(&Value::Null));
+    assert_eq!(rows[2]["weighted_points"], 1200);
+    assert_eq!(rows[2]["points_earned"], 121.5);
+    assert_eq!(rows[3]["points_earned"], 0);
+    assert_eq!(rows[4]["status"], "assigned");
+    assert_eq!(rows[5]["status"], "closed");
+    for row in &rows[4..] {
+        assert_eq!(row["points_earned"], Value::Null);
+        assert_eq!(row["points_bucket"], Value::Null);
+    }
+    let summary = &out["meta"]["applications"];
+    assert_eq!(summary["assigned"], 6);
+    assert_eq!(
+        summary["points"],
+        json!({
+            "earned": 121.5,
+            "assigned": {"points": 200, "weighted_points": 250},
+            "pending": {"points": 100, "weighted_points": 400}
+        })
+    );
+    assert_eq!(summary["orgs"][0]["points"], summary["points"]);
+
+    let stream = fixture.run(&["--offline", "--ndjson", "applied"]);
+    assert!(stream.status.success());
+    let lines: Vec<Value> = String::from_utf8(stream.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    apps.extend((16..=19).map(|n| application("full/repo", n, "open", &[LOGIN])));
+    assert_eq!(lines.len(), rows.len());
+    for (line, row) in lines.iter().zip(rows) {
+        assert_eq!(line["data"][0], *row);
+        assert_eq!(line["meta"]["applications"], *summary);
+        assert_eq!(line["meta"]["requests"], 0);
+    }
+
+    let human = fixture.run(&["--offline", "applied"]);
+    assert!(human.status.success());
+    let table = String::from_utf8(human.stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(table.contains("POINTS MULT WEIGHTED EARNED"), "{table}");
+    assert!(table.contains("100 4x 400 - Application 1"), "{table}");
+    assert!(table.contains("300 4x 1200 121.5 Application 3"), "{table}");
+    assert!(table.contains("400 4x 1600 0 Application 4"), "{table}");
+    assert!(table.contains("500 4x 2000 - Application 5"), "{table}");
+    assert!(
+        table.contains("121.5 earned · 200/250 assigned · 100/400 pending"),
+        "{table}"
+    );
+}
+
+#[test]
+fn applied_keeps_zero_awards_distinct_from_unknown_ownership() {
+    let fixture = seeded("applied-zero");
+    let now = Utc::now();
+    let mut store = fixture.store();
+    let mut apps = Vec::new();
+    for (number, repo, assignees, applicant, mirror, earned) in [
+        (1, "org/project", vec![], json!(LOGIN), json!([]), json!(0)),
+        (
+            2,
+            "other/project",
+            vec![LOGIN],
+            json!({"id": "opaque"}),
+            json!([]),
+            json!(250),
+        ),
+        (
+            3,
+            "other/project",
+            vec![LOGIN, "other"],
+            Value::Null,
+            json!([]),
+            json!(100),
+        ),
+        (
+            4,
+            "other/project",
+            vec![LOGIN],
+            Value::Null,
+            json!([{"login": "other"}]),
+            json!(150),
+        ),
+    ] {
+        let mut issue = wave_row(number);
+        issue["repo"]["gitHubRepoFullName"] = json!(repo);
+        issue["state"] = json!("closed");
+        issue["points"] = Value::Null;
+        issue["assignedApplicant"] = applicant;
+        issue["assignees"] = mirror;
+        issue["pointsEarned"] = earned;
+        store.upsert_issue(&issue, now).unwrap();
+        apps.push(application(repo, number, "closed", &assignees));
+        cache_comment_check(&store, LOGIN, repo, number, Some(now), now).unwrap();
+    }
+    cache_applications(&store, LOGIN, &apps, now).unwrap();
+    drop(store);
+    let out = envelope(&fixture.run(&["--offline", "--json", "applied"]), 0);
+    let summary = &out["meta"]["applications"];
+    assert_eq!(summary["wave_lookup"]["cached"], 4);
+    assert_eq!(summary["points"]["earned"], 0);
+    assert_eq!(summary["orgs"][0]["org"], "other");
+    assert_eq!(summary["orgs"][0]["points"]["earned"], Value::Null);
+    assert_eq!(summary["orgs"][1]["points"]["earned"], 0);
+}
+
+fn cache_current_wave(store: &mut Store, now: DateTime<Utc>) {
+    let source = Source {
+        active: Some(json!({
+            "id": "wave-12", "waveNumber": 12, "status": "active",
+            "startDate": now - TimeDelta::days(1), "endDate": now + TimeDelta::days(1),
+        })),
+    };
+    Engine::new(store, &source, EngineConfig::default())
+        .waves("stellar-id", Freshness::Fresh)
+        .unwrap();
+}
+
+#[test]
+fn applied_wave_keeps_applications_but_excludes_rewards_resolved_elsewhere() {
+    let fixture = seeded("applied-resolution-wave");
+    let now = Utc::now();
+    let mut store = fixture.store();
+    cache_current_wave(&mut store, now);
+    let mut apps = Vec::new();
+    for (number, resolved, earned) in [
+        (1, json!({"waveNumber": 11, "id": "wave-11"}), 725),
+        (2, json!({"waveNumber": 13}), 100),
+        (3, json!({"id": "wave-11"}), 200),
+        (4, json!({"waveNumber": 12, "id": "wave-12"}), 300),
+        (5, Value::Null, 50),
+    ] {
+        let mut issue = wave_row(number);
+        issue["state"] = json!("closed");
+        issue["assignedApplicant"] = json!(LOGIN);
+        issue["pointsEarned"] = json!(earned);
+        issue["resolvedInWave"] = resolved;
+        store.upsert_issue(&issue, now).unwrap();
+        apps.push(application("org/project", number, "closed", &[LOGIN]));
+        cache_comment_check(&store, LOGIN, "org/project", number, Some(now), now).unwrap();
+    }
+    cache_applications(&store, LOGIN, &apps, now).unwrap();
+    drop(store);
+    for wave in ["12", "current"] {
+        let out = envelope(
+            &fixture.run(&["--offline", "--json", "applied", "--wave", wave]),
+            0,
+        );
+        let summary = &out["meta"]["applications"];
+        assert_eq!(out["data"].as_array().unwrap().len(), 5);
+        assert_eq!(summary["assigned"], 5);
+        assert_eq!(summary["points"]["earned"], 350);
+        assert_eq!(summary["orgs"][0]["points"]["earned"], 350);
+        assert_eq!(out["data"][0]["points_earned"], Value::Null);
+        assert_eq!(out["data"][0]["points_bucket"], Value::Null);
+    }
+    for args in [
+        vec!["--offline", "--json", "applied"],
+        vec!["--offline", "--json", "applied", "--since", "7d"],
+    ] {
+        let out = envelope(&fixture.run(&args), 0);
+        assert_eq!(out["meta"]["applications"]["points"]["earned"], 1375);
+        assert_eq!(out["data"][0]["points_earned"], 725);
+    }
+}
+
+#[test]
+fn applied_counts_slots_separately_from_status_and_scopes_limit_warnings() {
+    let fixture = seeded("applied-limits");
+    let mut store = fixture.store();
+    let now = Utc::now();
+    cache_current_wave(&mut store, now);
+    let mut apps = Vec::new();
+    for number in 1..=28 {
+        let (repo, state, assignees) = match number {
+            1..=5 => ("waiting/r", "open", vec![]),
+            6..=8 => ("one/r", "open", vec![LOGIN]),
+            9..=11 => ("two/r", "open", vec![LOGIN]),
+            12..=19 => ("other/r", "open", vec!["someone"]),
+            20..=23 => ("full/r", "closed", vec![LOGIN]),
+            _ => ("other/r", "closed", vec![]),
+        };
+        let mut issue = wave_row(number);
+        issue["repo"]["gitHubRepoFullName"] = json!(repo);
+        issue["state"] = json!(state);
+        issue["assignedApplicant"] = json!(assignees.first());
+        issue["excludedFromPendingApplicationLimit"] = json!(false);
+        if (20..=23).contains(&number) {
+            issue["pointsEarned"] = json!(150);
+        }
+        store.upsert_issue(&issue, now).unwrap();
+        apps.push(application(repo, number, state, &assignees));
+        cache_comment_check(&store, LOGIN, repo, number, Some(now), now).unwrap();
+    }
+    cache_applications(&store, LOGIN, &apps, now).unwrap();
+    drop(store);
+    let run = |scope, value| {
+        envelope(
+            &fixture.run(&["--offline", "--json", "applied", scope, value]),
+            0,
+        )
+    };
+    let out = run("--wave", "current");
+    let summary = &out["meta"]["applications"];
+    assert_eq!(summary["pending"], 13);
+    assert_eq!(summary["assigned"], 10);
+    assert_eq!(summary["closed"], 5);
+    let slots = &summary["slots"];
+    assert_eq!(slots["waiting"], 5);
+    assert_eq!(slots["assigned"], 6);
+    assert_eq!(slots["occupied"], 11);
+    assert_eq!(slots["unknown"], 0);
+    assert_eq!(slots["remaining"], 4);
+    assert!(out["meta"]["warnings"].to_string().contains("full: 4"));
+    let rows = out["data"].as_array().unwrap();
+    for row in rows {
+        let n = row["number"].as_u64().unwrap();
+        assert_eq!(row["waiting"], n <= 5);
+        assert_eq!(row["counts_toward_limit"], n <= 11);
+        if (12..=19).contains(&n) {
+            assert_eq!(row["slot_reason"], "assigned_elsewhere");
+        }
+        assert_eq!(row["wave_lookup"], "cached");
+        assert_eq!(row["wave_refresh_fallback"], Value::Null);
+        assert_eq!(
+            row["wave_fetched_at"]
+                .as_str()
+                .map(time)
+                .unwrap()
+                .timestamp_millis(),
+            now.timestamp_millis()
+        );
+    }
+    let since = run("--since", "7d");
+    assert_eq!(
+        since["meta"]["applications"]["slots"]["remaining"],
+        Value::Null
+    );
+    assert!(!since["meta"]["warnings"].to_string().contains("full:"));
+    let human = fixture.run(&["--offline", "applied", "--wave", "12"]);
+    let table = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        table.contains("11/15") && table.contains("4 remaining"),
+        "{table}"
+    );
+    assert!(
+        table.contains("assigned_elsewhere") && table.contains("cached"),
+        "{table}"
+    );
+
+    // The same search with one uncertain release can't establish remaining capacity.
+    let mut issue = wave_row(6);
+    issue["repo"]["gitHubRepoFullName"] = json!("one/r");
+    issue["assignedApplicant"] = json!(LOGIN);
+    fixture.store().upsert_issue(&issue, Utc::now()).unwrap();
+    let uncertain = run("--wave", "12");
+    let slots = &uncertain["meta"]["applications"]["slots"];
+    assert_eq!(slots["unknown"], 1);
+    assert_eq!(slots["remaining"], Value::Null);
+}
+
+#[test]
+fn applied_distinguishes_other_programs_from_missing_wave_data() {
+    let fixture = seeded("applied-other-program");
+    let now = Utc::now();
+    let mut store = fixture.store();
+    cache_current_wave(&mut store, now);
+    let mut issue = wave_row(1);
+    issue["excludedFromPendingApplicationLimit"] = json!(false);
+    store.upsert_issue(&issue, now).unwrap();
+    let mut apps = vec![application("org/project", 1, "open", &[])];
+    apps.extend((6..=9).map(|n| application("other/repo", n, "open", &[LOGIN])));
     cache_applications(&store, LOGIN, &apps, now).unwrap();
     for app in &apps {
-        let at = now - TimeDelta::days(1);
-        cache_comment_check(&store, LOGIN, &app.repo, app.number, Some(at), now).unwrap();
+        cache_comment_check(&store, LOGIN, &app.repo, app.number, Some(now), now).unwrap();
     }
+    drop(store);
+    let run = || {
+        envelope(
+            &fixture.run(&["--offline", "--json", "applied", "--wave", "current"]),
+            0,
+        )
+    };
+    let missing = run();
+    assert_eq!(
+        missing["meta"]["applications"]["orgs"][0]["wave_assigned"],
+        0
+    );
+    assert_eq!(missing["meta"]["applications"]["slots"]["unknown"], 4);
+    assert_eq!(
+        missing["meta"]["applications"]["slots"]["remaining"],
+        Value::Null
+    );
+    let mut store = fixture.store();
+    let refs = (6..=9)
+        .map(|n| ("other/repo".to_owned(), n))
+        .collect::<Vec<_>>();
+    Engine::new(&mut store, &Source::default(), EngineConfig::default())
+        .issues_by_github("stellar", &refs, Freshness::Default)
+        .unwrap();
+    drop(store);
+    let out = run();
+    let summary = &out["meta"]["applications"];
+    assert_eq!(summary["wave_lookup"]["not_in_wave"], 4);
+    assert_eq!(summary["assigned"], 4);
+    assert_eq!(summary["orgs"][0]["wave_assigned"], 0);
+    assert_eq!(summary["slots"]["occupied"], 1);
+    assert_eq!(summary["slots"]["remaining"], 14);
+    assert!(!out["meta"]["warnings"].to_string().contains("other:"));
+    let row = &out["data"][1];
+    assert_eq!(row["status"], "assigned");
+    assert_eq!(row["counts_toward_limit"], false);
+    assert_eq!(row["slot_reason"], "not_in_wave");
+}
+
+#[test]
+fn applied_search_predating_the_wave_cannot_estimate_free_slots() {
+    let fixture = Fixture::new("applied-old-search");
+    let now = Utc::now();
+    let mut store = fixture.store();
+    Engine::new(&mut store, &Source::default(), EngineConfig::default())
+        .program("stellar", Freshness::Default)
+        .unwrap();
+    cache_current_wave(&mut store, now);
+    cache_applications(&store, LOGIN, &[], now - TimeDelta::days(2)).unwrap();
     drop(store);
     let out = envelope(
         &fixture.run(&[
@@ -327,35 +703,19 @@ fn applied_warns_at_the_drips_limits() {
             "applied",
             "--user",
             LOGIN,
-            "--since",
-            "7d",
+            "--wave",
+            "current",
         ]),
         0,
     );
-    let warnings: Vec<_> = out["meta"]["warnings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|warning| warning.as_str().unwrap())
-        .collect();
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("15 pending applications") && w.contains("limit of 15")),
-        "{warnings:?}"
+    assert_eq!(
+        out["meta"]["applications"]["slots"]["remaining"],
+        Value::Null
     );
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("full: 4 issues assigned to you reach")),
-        "{warnings:?}"
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.starts_with("busy: 0 assigned and 15 pending")),
-        "{warnings:?}"
-    );
+    assert_eq!(out["meta"]["partial"], true);
+    assert!(out["meta"]["warnings"]
+        .to_string()
+        .contains("predates the selected wave"));
 }
 
 #[test]
@@ -723,6 +1083,15 @@ fn an_old_read_without_an_application_no_longer_keeps_a_search_hit_listed() {
         .find(|row| row["number"] == 5)
         .expect("org/project#5 is listed");
     assert_eq!(row["applied_at"], Value::Null);
+    assert_eq!(row["slot_reason"], "unverified");
+    assert_eq!(row["points_bucket"], Value::Null);
+    assert_eq!(row["weighted_points"], 500);
+    let summary = &applied["meta"]["applications"];
+    assert_eq!(summary["points"]["pending"]["weighted_points"], 200);
+    assert_eq!(
+        summary["orgs"][0]["points"]["pending"]["weighted_points"],
+        200
+    );
     assert_eq!(applied["meta"]["partial"], true);
 }
 
@@ -757,7 +1126,7 @@ fn applied_says_why_a_row_has_no_wave_details() {
     // other/repo#7: the row says so, in JSON and in the WAVE ID column, and
     // nothing is left to warn.
     let mut store = fixture.store();
-    let lookup = Engine::new(&mut store, &Source, EngineConfig::default())
+    let lookup = Engine::new(&mut store, &Source::default(), EngineConfig::default())
         .issues_by_github("stellar", &[("other/repo".into(), 7)], Freshness::Default)
         .unwrap();
     assert_eq!(lookup.results[0].0, WaveLookup::NotInWave);

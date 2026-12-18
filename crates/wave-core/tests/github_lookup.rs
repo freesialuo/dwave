@@ -25,6 +25,8 @@ struct Source {
     removed: Vec<u64>,
     /// The program has more issues than one page holds.
     big: bool,
+    /// The title search for this issue would need another page.
+    paged_title: Option<String>,
     /// The repository search gives `org/alpha` an outdated UUID, whose
     /// listing is empty.
     stale: bool,
@@ -101,7 +103,8 @@ impl WaveSource for Source {
                 return Ok(Page {
                     data,
                     total: None,
-                    next_cursor: None,
+                    next_cursor: (self.paged_title.as_ref() == Some(title) && cursor.is_none())
+                        .then(|| "next".to_owned()),
                 });
             }
             self.requests
@@ -118,6 +121,9 @@ impl WaveSource for Source {
         self.requests
             .borrow_mut()
             .push(format!("issues {repo_id} {cursor:?}"));
+        if repo_id.starts_with("unavailable-") {
+            bail!("network failure for {repo_id}");
+        }
         // Wave counts the issues of org/alpha that it still has.
         let alpha_total = (!self.uncounted).then(|| {
             self.kept(vec![
@@ -209,6 +215,115 @@ fn kinds(lookup: &wave_core::engine::GitHubLookup) -> Vec<WaveLookup> {
 }
 
 #[test]
+fn fresh_reuses_the_program_and_keeps_each_failed_rows_timestamp_and_reason() -> Result<()> {
+    use WaveLookup::*;
+    let mut store = Store::memory()?;
+    let source = Source::default();
+    let old = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let mut wanted = references(&[
+        ("org/alpha", 1),
+        ("org/hidden", 4),
+        ("org/alpha", 2),
+        ("org/hidden", 5),
+    ]);
+    for issue in source.program_issues() {
+        store.upsert_issue(&issue, old)?;
+    }
+    for n in 10..34 {
+        let repo = format!("org/unavailable-{n}");
+        let issue = wave_issue(&repo, &format!("unavailable-{n}"), n);
+        store.upsert_issue(&issue, old)?;
+        wanted.push((repo, n));
+    }
+
+    // One program read for wave selection. Two pages for alpha and one
+    // for both hidden issues leave four attempted requests before the cap.
+    let mut engine = Engine::new(&mut store, &source, config(8));
+    let program = engine.program("stellar", Freshness::Fresh)?;
+    let lookup = engine.issues_by_github_detailed(
+        "stellar",
+        program.data["id"].as_str(),
+        &wanted,
+        Freshness::Fresh,
+    )?;
+    assert_eq!(
+        source.requests(),
+        [
+            "program stellar",
+            "issues alpha-id None",
+            "issues alpha-id Some(\"2\")",
+            "issues hidden-id None",
+            "issues unavailable-10 None",
+            "issues unavailable-11 None",
+            "issues unavailable-12 None",
+            "issues unavailable-13 None",
+        ]
+    );
+    assert_eq!(lookup.results.len(), 28);
+    assert!(lookup.warnings.join(" ").contains("network failure"));
+    for (index, row) in lookup.results.iter().enumerate() {
+        assert_eq!(row.issue.as_ref().unwrap()["points"], 10 * wanted[index].1);
+        if index < 4 {
+            assert_eq!(row.how, Fetched);
+            assert!(row.fetched_at.unwrap() > old);
+            assert_eq!(row.fallback, None);
+        } else {
+            assert_eq!(row.how, Cached);
+            assert_eq!(row.fetched_at, Some(old));
+            assert_eq!(
+                row.fallback,
+                Some(if index < 8 { Error } else { SkippedBudget })
+            );
+        }
+    }
+    for freshness in [Freshness::Offline, Freshness::Default] {
+        let again = Engine::new(&mut store, &source, config(8))
+            .issues_by_github_detailed("stellar", None, &wanted, freshness)?;
+        for (row, previous) in again.results.iter().zip(&lookup.results) {
+            assert_eq!(row.how, Cached);
+            assert_eq!(row.issue, previous.issue);
+            assert_eq!(row.fetched_at, previous.fetched_at);
+            assert_eq!(row.fallback, None);
+        }
+    }
+    assert_eq!(source.count(), 8);
+    Ok(())
+}
+
+#[test]
+fn reference_searches_report_the_served_time_only_for_real_records() -> Result<()> {
+    for by_title in [false, true] {
+        let mut store = Store::memory()?;
+        let source = Source::default();
+        let wanted = if by_title {
+            references(&[("org/hidden", 4)])
+        } else {
+            // A miss loads the complete program page, which also answers #4.
+            references(&[("org/hidden", 99), ("org/hidden", 4)])
+        };
+        let lookup = Engine::new(&mut store, &source, config(8)).issues_by_github_detailed(
+            "stellar",
+            Some(PROGRAM),
+            &wanted,
+            Freshness::Fresh,
+        )?;
+        if !by_title {
+            let absent = &lookup.results[0];
+            assert_eq!(absent.how, WaveLookup::NotInWave);
+            assert_eq!(absent.fetched_at, None);
+            assert_eq!(absent.fallback, None);
+        }
+        let found = lookup.results.last().unwrap();
+        let cached = store.cached_issue_by_github("org/hidden", 4)?.unwrap();
+        assert_eq!(found.how, WaveLookup::Fetched);
+        assert_eq!(found.fetched_at, Some(cached.fetched_at));
+        assert_eq!(found.fallback, None);
+        assert_eq!(source.count(), if by_title { 3 } else { 4 });
+    }
+    Ok(())
+}
+
+#[test]
 fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<()> {
     let mut store = Store::memory()?;
     let source = Source::default();
@@ -236,7 +351,7 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
     // repository: org/alpha's two pages serve #1, #2 and the absent #99.
     // The search misses elsewhere/repo, which proves nothing: its issue is
     // looked up by title, then in the program's only page of issues, which
-    // lacks it.
+    // lacks it but answers org/beta#7 too.
     assert_eq!(
         source.requests(),
         [
@@ -248,8 +363,6 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
             "title elsewhere/repo#3",
             "search Issue 3",
             "program issues None",
-            // The first search also listed org/beta, so its UUID is known.
-            "issues beta-id None",
         ]
     );
 
@@ -263,7 +376,7 @@ fn issues_are_found_per_repository_cached_and_absences_are_definite() -> Result<
         );
         assert_eq!(again.results[0].1, lookup.results[0].1);
     }
-    assert_eq!(source.count(), 9);
+    assert_eq!(source.count(), 8);
     assert!(store.cached_issue_by_github("org/alpha", 1)?.is_some());
     Ok(())
 }
@@ -291,10 +404,8 @@ fn a_repository_the_search_misses_is_resolved_by_reference() -> Result<()> {
             // The title search returns org/beta#7, which is not org/hidden#7.
             "title org/hidden#7",
             "search Issue 7",
+            // The same program page finds both #4 and #5.
             "program issues None",
-            // That page is all of the program, so it alone finds #4, which
-            // carries its repository's UUID: #5 comes from the listing.
-            "issues hidden-id None",
         ]
     );
     assert!(store.cached_issue_by_github("org/hidden", 4)?.is_some());
@@ -314,7 +425,7 @@ fn a_repository_the_search_misses_is_resolved_by_reference() -> Result<()> {
         big: true,
         ..Source::default()
     };
-    let wanted = references(&[("org/hidden", 7), ("org/hidden", 8), ("org/hidden", 4)]);
+    let wanted = references(&[("org/hidden", 7), ("org/hidden", 8), ("org/alpha", 1)]);
     let lookup = Engine::new(&mut store, &source, config(50)).issues_by_github(
         "stellar",
         &wanted,
@@ -337,7 +448,7 @@ fn a_repository_the_search_misses_is_resolved_by_reference() -> Result<()> {
             .count(),
         1
     );
-    assert!(store.cached_issue_by_github("org/hidden", 4)?.is_some());
+    assert!(store.cached_issue_by_github("org/alpha", 1)?.is_some());
 
     // Out of budget, the reference lookup is skipped, not an error.
     let mut store = Store::memory()?;
@@ -349,6 +460,80 @@ fn a_repository_the_search_misses_is_resolved_by_reference() -> Result<()> {
     )?;
     assert_eq!(kinds(&lookup), [SkippedBudget, SkippedBudget]);
     assert_eq!(source.requests(), ["program stellar", "repos org/hidden"]);
+    Ok(())
+}
+
+#[test]
+fn program_page_hits_survive_exhaustion_in_this_and_later_repositories() -> Result<()> {
+    use WaveLookup::*;
+    for big in [true, false] {
+        let mut store = Store::memory()?;
+        let source = Source {
+            big,
+            ..Source::default()
+        };
+        let wanted = references(&[
+            ("org/hidden", 99),
+            ("org/hidden", 98),
+            ("org/hidden", 4),
+            ("org/alpha", 1),
+            ("elsewhere/repo", 2),
+        ]);
+        let lookup = Engine::new(&mut store, &source, config(5)).issues_by_github(
+            "stellar",
+            &wanted,
+            Freshness::Fresh,
+        )?;
+        assert_eq!(source.count(), 5);
+        assert_eq!(
+            kinds(&lookup),
+            if big {
+                [Error, SkippedBudget, Fetched, Fetched, SkippedBudget]
+            } else {
+                [NotInWave, NotInWave, Fetched, Fetched, NotInWave]
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn title_pagination_denied_after_partial_program_page_keeps_budget_reason() -> Result<()> {
+    let mut store = Store::memory()?;
+    let source = Source {
+        big: true,
+        paged_title: Some("Issue 98".into()),
+        ..Source::default()
+    };
+    let old = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let mut cached = wave_issue("org/hidden", "hidden-id", 98);
+    cached["repo"]["id"] = Value::Null;
+    store.upsert_issue(&cached, old)?;
+    let wanted = references(&[("org/hidden", 99), ("org/hidden", 98), ("org/beta", 7)]);
+    let lookup = Engine::new(&mut store, &source, config(6)).issues_by_github_detailed(
+        "stellar",
+        Some(PROGRAM),
+        &wanted,
+        Freshness::Fresh,
+    )?;
+    assert_eq!(
+        source.requests(),
+        [
+            "repos org/hidden",
+            "title org/hidden#99",
+            "search Issue 99",
+            "program issues None",
+            "title org/hidden#98",
+            "search Issue 98",
+        ]
+    );
+    assert_eq!(lookup.results[0].how, WaveLookup::Error);
+    let kept = &lookup.results[1];
+    assert_eq!(kept.how, WaveLookup::Cached);
+    assert_eq!(kept.fallback, Some(WaveLookup::SkippedBudget));
+    assert_eq!(kept.fetched_at, Some(old));
+    assert_eq!(kept.issue.as_ref(), Some(&cached));
+    assert_eq!(lookup.results[2].how, WaveLookup::Fetched);
     Ok(())
 }
 

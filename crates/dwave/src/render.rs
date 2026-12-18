@@ -1512,18 +1512,43 @@ fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()>
             out,
             color,
             &format!(
-                "{:<8} {:<width$} {:<6} {:<16} {:<11} {:>6}  TITLE",
-                "STATUS", "REPO#ISSUE", "STATE", "APPLIED (UTC)", "WAVE ID", "POINTS"
+                "{:<8} {:<width$} {:<6} {:<4} {:<18} {:<16} {:<11} {:<16} {:<14} {:>6} {:>5} {:>8} {:>7}  TITLE",
+                "STATUS",
+                "REPO#ISSUE",
+                "STATE",
+                "SLOT",
+                "REASON",
+                "APPLIED (UTC)",
+                "WAVE ID",
+                "WAVE READ (UTC)",
+                "SOURCE",
+                "POINTS",
+                "MULT",
+                "WEIGHTED",
+                "EARNED"
             ),
         )?;
         for (row, reference) in rows.iter().zip(references) {
-            let applied = row["applied_at"]
-                .as_str()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map_or_else(
-                    || "-".to_owned(),
-                    |at| at.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
-                );
+            let utc = |date: &Value| {
+                date.as_str()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .map_or_else(
+                        || "-".to_owned(),
+                        |at| at.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
+                    )
+            };
+            let applied = utc(&row["applied_at"]);
+            let fetched = utc(&row["wave_fetched_at"]);
+            let source = match row["wave_refresh_fallback"].as_str() {
+                Some("skipped_budget") => "cached/budget".to_owned(),
+                Some("error") => "cached/error".to_owned(),
+                _ => cell(&row["wave_lookup"]),
+            };
+            let slot = match row["counts_toward_limit"].as_bool() {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "?",
+            };
             // An issue Wave does not have is marked; one not looked up is
             // blank, and a warning says why.
             let wave_id = if row["wave_lookup"] == "not_in_wave" {
@@ -1533,10 +1558,14 @@ fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()>
             };
             writeln!(
                 out,
-                "{:<8} {reference:<width$} {:<6} {applied:<16} {wave_id:<11} {:>6}  {}",
+                "{:<8} {reference:<width$} {:<6} {slot:<4} {:<18} {applied:<16} {wave_id:<11} {fetched:<16} {source:<14} {:>6} {:>5} {:>8} {:>7}  {}",
                 cell(&row["status"]),
                 cell(&row["state"]),
+                cell(&row["slot_reason"]),
                 cell(&row["points"]),
+                multiplier(&row["points_multiplier"]),
+                cell(&row["weighted_points"]),
+                cell(&row["points_earned"]),
                 fit(&cell(&row["title"]), 80),
             )?;
         }
@@ -1549,44 +1578,91 @@ fn applied(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()>
     };
     writeln!(
         out,
-        "{} by {login}{span} · {} pending (Drips limit {}) · {} assigned · {} closed",
+        "{} by {login}{span} · {} pending · {} assigned · {} closed",
         count(summary["applications"].as_u64().unwrap_or(0), "application"),
         cell(&summary["pending"]),
-        cell(&summary["pending_limit"]),
         cell(&summary["assigned"]),
         cell(&summary["closed"]),
     )?;
+    let slots = &summary["slots"];
+    let mut occupied = cell(&slots["occupied"]);
+    if slots["scope"] == "active_wave" {
+        occupied.push_str(&format!("/{}", cell(&slots["limit"])));
+    }
+    let capacity = slots["remaining"].as_u64().map_or_else(
+        || "remaining unknown".to_owned(),
+        |free| format!("{free} remaining"),
+    );
+    writeln!(
+        out,
+        "Estimated slots in view: {occupied} occupied ({} waiting + {} assigned) · {} unknown · {capacity}",
+        cell(&slots["waiting"]),
+        cell(&slots["assigned"]), cell(&slots["unknown"]),
+    )?;
+    writeln!(out, "Check the Drips dashboard for actual limits. Only a complete view of the active wave can estimate remaining slots.")?;
     let orgs = summary["orgs"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     if !orgs.is_empty() {
+        let estimate = |value: &Value| {
+            format!(
+                "{}/{}",
+                cell(&value["points"]),
+                cell(&value["weighted_points"])
+            )
+        };
+        let points = &summary["points"];
+        writeln!(
+            out,
+            "Known points: {} earned · {} assigned · {} pending (base/weighted)",
+            cell(&points["earned"]),
+            estimate(&points["assigned"]),
+            estimate(&points["pending"]),
+        )?;
         let width = name_width(orgs.iter().map(|org| &org["org"]), 24);
+        let per_wave = matches!(slots["scope"].as_str(), Some("active_wave" | "other_wave"));
+        let cap = if per_wave { "  WAVE CAP" } else { "" };
         heading(
             out,
             color,
             &format!(
-                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
-                "ORGANIZATION", "APPLIED", "PENDING", "ASSIGNED", "CLOSED"
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}{cap} {:>7} {:>13} {:>13}",
+                "ORGANIZATION",
+                "APPLIED",
+                "PENDING",
+                "ASSIGNED",
+                "CLOSED",
+                "EARNED",
+                "ASSIGNED PTS",
+                "PENDING PTS"
             ),
         )?;
         for org in orgs {
+            let cap = if per_wave {
+                format!(
+                    "  {:>6}/{}",
+                    cell(&org["wave_assigned"]),
+                    cell(&summary["org_assigned_limit"])
+                )
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "{:<width$} {:>7} {:>7} {:>8} {:>6}",
+                "{:<width$} {:>7} {:>7} {:>8} {:>6}{cap} {:>7} {:>13} {:>13}",
                 cell(&org["org"]),
                 cell(&org["applications"]),
                 cell(&org["pending"]),
-                format!(
-                    "{}/{}",
-                    cell(&org["assigned"]),
-                    cell(&summary["org_assigned_limit"])
-                ),
+                cell(&org["assigned"]),
                 cell(&org["closed"]),
+                cell(&org["points"]["earned"]),
+                estimate(&org["points"]["assigned"]),
+                estimate(&org["points"]["pending"]),
             )?;
         }
-        if window.is_null() {
-            writeln!(out, "Counts cover every application; use --wave N or --since to check the per-organization limit of one wave")?;
+        if !per_wave {
+            writeln!(out, "Use --wave current or --wave N to check the per-organization limit for a single wave.")?;
         }
     }
     Ok(())
