@@ -1,0 +1,79 @@
+# JSON output and exit codes
+
+Use `--json` or `--ndjson` when a script or another program reads `dwave`'s output, and check the exit code as described [below](#exit-codes).
+
+## The `dwave/v1` envelope
+
+Passing `--json` outputs a single JSON document. `--ndjson` emits one envelope per record for array views, each with that record alone in a one-element `data` array; an empty array view emits a single envelope with `data: []`, and other views emit one envelope as with `--json`:
+
+```json
+{
+  "schema": "dwave/v1",
+  "meta": {
+    "program": "stellar",
+    "as_of": "2026-11-24T21:00:00Z",
+    "partial": false,
+    "warnings": [],
+    "requests": 2,
+    "retries": 0,
+    "not_modified": 0,
+    "bytes": 18432
+  },
+  "data": [],
+  "page": {
+    "page": 1,
+    "limit": 20,
+    "total": 42,
+    "pages": 3,
+    "next_page": 2
+  }
+}
+```
+
+The CLI omits `page.total_exact` when the total is exact. A value of `false` means the count may change. An unfinished title search counts confirmed matches so far and advertises `next_page` only after finding a match on that page. An incomplete scoped sync or `repos` catalogue counts the rows read so far. A passthrough listing can show Wave's reported total even when only a prefix was read. If `meta.partial` is true and `next_page` is null, check the warnings before concluding there are no more matches. With `--group-by repo`, `data` holds one `{"repo", "repo_id", "issues", "points", "weighted_points"}` record per repository and `page` counts repositories.
+
+Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
+
+## Repository records
+
+`dwave repos` records are Wave's program-repository records with added fields. `dwave_available` is `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
+
+`dwave repos` records also carry `dwave_authorship`: `{"issues", "top_author", "top_author_issues", "top_author_share", "authors", "similar_titles", "similar_share", "sample_title", "farm"}` over the same available issues (shares are fractions rounded to 3 decimals; `farm` is the [issue farm](repositories.md#issue-farms) flag), or `null` while that scope is not completely synced.
+
+With `--health` or `--sort merge-speed`, `dwave repos` records also gain `dwave_health`, or `null` while health is unknown: `{"as_of", "window_days", "merged_prs", "merged_prs_capped", "median_merge_hours", "p75_merge_hours", "outside_authors", "closed_unmerged_prs", "closed_unmerged_capped", "closed_unmerged_share", "open_prs", "last_merged_at", "primary_language", "archived", "owner", "healthy"}`. Hours have one decimal place, the share three, and `median_merge_hours`, `p75_merge_hours`, `closed_unmerged_share`, and `last_merged_at` are `null` when nothing in the sample supplies them. `healthy` is evaluated when the command runs. `meta.health_check` is `{"repos", "cached", "fetched", "stale", "unavailable", "requests", "batch_size", "authenticated"}` (`authenticated` is `null` when the cache answered everything), plus `candidates: {"order", "limit", "ranked", "matching"}` for `--sort merge-speed`.
+
+## Explain plans
+
+With `--explain`, `data` is the plan. `estimated_requests` is the page requests of a full sync of the scope (or of an uncached passthrough listing), not the cost of the next run. Explain-only fields, omitted when they do not apply:
+
+- `estimate_basis`: where the size comes from: `probe` (a stored probe within `listing_ttl` that the next full sync reuses), `scope` (the probe of this scope's last full sync, or an expired one), `listing` (a cached page listing with the same filters), or `upper_bound` (a broader cached scope, so the size is an upper bound).
+- `estimated_issues`: the issue total behind the size.
+- `next_run`: `{"requests", "bound", "program", "repo_lookup", "probe", "pages"}`, the requests the next run would make in all and by kind; `bound` is `exact`, `about`, `at_most`, `at_least`, or `unknown` (then `requests` and `pages` are `null`).
+- `measured`: `{"requests", "program", "repo_lookup", "probe"}`, what this explain itself fetched and stored (`program` and `probe` are booleans).
+- `suggested_max_requests`: a `--max-requests` value that lets the next run finish its sync when the current budget does not.
+- `auto_max_requests`: the budget the next run raises itself to for a first (or resumed) full sync that does not fit the default one (only without `--max-requests`).
+- `next_run.github` (with `--github`): `{"requests", "bound", "issues", "cached", "authenticated", "batch_size"}`, the GitHub requests the run would make (`bound` as above; `issues` is `null` when the matching issues are not cached yet), the issues whose status is already cached, whether a token is available, and the issues per request.
+
+## GitHub fields
+
+With `--github`, each issue gains `github` and `github_as_of`. `github` is `null` when the check failed (see the warnings) or when there is definitively nothing to check, which `github_missing: true` (omitted otherwise) marks; otherwise it holds `state`, `assignees`, `linked_prs` (the 0.3.1 list built from timeline events alone, excluding PRs since unlinked), and the fields below. Use `prs` to include PRs that appear only in GitHub's list of closing PRs.
+
+- `prs`: `[{"url", "state", "draft", "closes", "claims"}]`, with `state` one of `open`, `closed`, `merged`, or `unknown`, `closes` `true`, `false`, or `null` (unknown), and `claims` true when the PR takes the issue. This field is `null` in older records and when REST confirms an issue is closed or assigned but cannot read its PRs (`truncated: true`).
+- `available`: `true`, `false`, or `null` when GitHub did not settle it (the check of this issue is incomplete, see the warnings; never read `null` as available) or for a record stored before availability was derived.
+- `taken_by`: `closed`, `assignee`, `closing_pr`, `referencing_pr`, or `null`.
+- `truncated` is `true` when the GraphQL check finds more than 100 timeline link events or more than 25 closing PRs (the REST fallback reads the whole timeline). Older cache entries at the closing-link limit also have uncertain coverage. `truncated` is also `true` when REST could not read the PRs (`prs: null`). Otherwise the field is omitted.
+
+`issues --github` also adds `meta.github_check` when it checked at least one issue: `filtered` (GitHub decided which rows stay), `scope` (`matching`, `listed`, or `new`), `issues` (handed to the check), `verified`, `taken`, `taken_by` (`{"closed", "assignee", "closing_pr", "referencing_pr"}`), `removed`, `missing` (GitHub definitively has no such issue, see [verify mode](github.md)), `unverified` (status unknown this time, or not reached by the budget), and `unchecked` (left for later pages); `issues` is always `verified + missing + unverified + unchecked`. In verify mode `page.total` counts confirmed issues, or repositories containing them with `--group-by repo`. For a multi-page discovery queue it includes candidates from other pages.
+
+Fields for applicant history (`github.applications`), Wave drift (`github_drift`), and applications (`dwave applied`) are described with those features in [GitHub cross-checking](github.md) and [Applications](applications.md).
+
+## Exit codes
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | Success (for `applied --changes`, `watch check` and `issues --new-since-last`: complete check with no changes) |
+| `10` | Confirmed changes found (`applied --changes`, `watch check` or `issues --new-since-last`, even when `meta.partial` is `true`) |
+| `1` | Runtime error, unhealthy doctor status, partial rebuild, or a partial `applied --changes` / `watch check` / `--new-since-last` run with no confirmed changes |
+| `2` | CLI usage or validation error |
+
+Handle exit code `10` before treating a nonzero exit as an error. [Watching issues](watching.md#scheduled-jobs) shows a scheduled job that does this.

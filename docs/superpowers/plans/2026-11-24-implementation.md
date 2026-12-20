@@ -1,5 +1,7 @@
 # dwave implementation and acceptance plan
 
+> Note (2026-12-20): This is the original plan for 0.1.0, kept for history. The [README](../../../README.md), the [user guide](../../README.md) and `dwave --help` describe the behavior of 0.8.0.
+
 The repository starts with the design document alone. Target the first CLI and npm package at version 0.1.0. Use a synchronous library interface for this on-demand CLI so retries and the invocation-wide request budget have a single owner.
 
 | Local branch | Responsibility | Review gate |
