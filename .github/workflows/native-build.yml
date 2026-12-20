@@ -6,10 +6,6 @@ on:
       release:
         type: boolean
         default: false
-      skip-rust:
-        description: Skip Rust and npm steps for a docs-only change. Ignored when release is true.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -46,8 +42,6 @@ jobs:
           - target: win32-x64
             runner: windows-2025
     env:
-      # Release builds never skip the native work.
-      RUN_RUST: ${{ inputs.release || !inputs.skip-rust }}
       # Only non-release runs touch the cache, and only pushes to main save it,
       # so tag builds can never consume a cache written by a pull request.
       USE_CACHE: ${{ !inputs.release }}
@@ -72,7 +66,6 @@ jobs:
           if ($target -ne $env:EXPECTED_TARGET) { throw "Expected $env:EXPECTED_TARGET, got $target" }
       - name: Install Rust
         id: rust
-        if: ${{ env.RUN_RUST == 'true' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install stable --profile minimal --no-self-update
@@ -81,7 +74,7 @@ jobs:
           "rustc=$rustc" >> $env:GITHUB_OUTPUT
       - name: Restore Cargo cache
         id: cache
-        if: ${{ env.RUN_RUST == 'true' && env.USE_CACHE == 'true' }}
+        if: ${{ env.USE_CACHE == 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -93,13 +86,12 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-
       - name: Run fixture-based tests
-        if: ${{ env.RUN_RUST == 'true' }}
         run: cargo +stable test --locked --workspace --no-fail-fast
       - name: Build binary
-        if: ${{ env.RUN_RUST == 'true' && !inputs.release }}
+        if: ${{ !inputs.release }}
         run: cargo +stable build --locked -p dwave --bin dwave
       - name: Save Cargo cache
-        if: ${{ env.RUN_RUST == 'true' && env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -112,7 +104,6 @@ jobs:
         if: ${{ inputs.release }}
         run: cargo +stable build --locked --release -p dwave --bin dwave
       - name: Stage native npm smoke package
-        if: ${{ env.RUN_RUST == 'true' }}
         env:
           PROFILE: ${{ inputs.release && 'release' || 'debug' }}
         run: |
@@ -120,7 +111,6 @@ jobs:
           $source = Join-Path 'target' $env:PROFILE $binary
           node scripts/stage-npm.mjs (Join-Path $env:RUNNER_TEMP 'npm-stage') $source --host-only
       - name: Pack and install offline
-        if: ${{ env.RUN_RUST == 'true' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $stage = Join-Path $env:RUNNER_TEMP 'npm-stage'
@@ -129,7 +119,6 @@ jobs:
           $prefix = Join-Path $env:RUNNER_TEMP 'npm-install'
           npm install --global --prefix $prefix --ignore-scripts --offline --no-audit --no-fund $archive
       - name: Run the installed dwave command
-        if: ${{ env.RUN_RUST == 'true' }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $prefix = Join-Path $env:RUNNER_TEMP 'npm-install'
@@ -151,6 +140,3 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
-      - name: Skip native checks for a docs-only change
-        if: ${{ env.RUN_RUST != 'true' }}
-        run: "'Docs-only change; skipped Rust tests and the npm smoke test.' >> $env:GITHUB_STEP_SUMMARY"

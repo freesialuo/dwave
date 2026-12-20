@@ -42,8 +42,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         # Any doubt (other events, API errors, truncated or unexpected lists)
-        # means a full run. This step must never fail: the required checks
-        # depend on it.
+        # means a full run.
         run: |
           rust=true
           classify() { # <path> <status>
@@ -78,13 +77,11 @@ jobs:
   quality:
     name: Format, lint, and release checks
     needs: changes
-    # Run even if `changes` failed (its empty output means a full run), so
-    # the required check always reports.
-    if: ${{ !cancelled() }}
+    # Skipped for docs-only changes. If `changes` failed, its empty output
+    # means a full run.
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      RUN_RUST: ${{ needs.changes.outputs.rust != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,20 +94,33 @@ jobs:
       - name: Test release decisions offline
         run: node --test scripts/npm-release.test.mjs
       - name: Install Rust tools
-        if: ${{ env.RUN_RUST == 'true' }}
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
-      - if: ${{ env.RUN_RUST == 'true' }}
-        run: cargo +stable fmt --all --check
-      - if: ${{ env.RUN_RUST == 'true' }}
-        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-      - name: Skip Rust checks for a docs-only change
-        if: ${{ env.RUN_RUST != 'true' }}
-        run: echo 'Docs-only change; skipped rustfmt and clippy.' >> "$GITHUB_STEP_SUMMARY"
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 
   native:
     name: Native tests and npm smoke
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     uses: ./.github/workflows/native-build.yml
-    with:
-      skip-rust: ${{ needs.changes.outputs.rust == 'false' }}
+
+  # The single required status check. Skipped jobs (docs-only changes) pass;
+  # a failed or cancelled job fails it.
+  result:
+    name: CI result
+    needs: [changes, quality, native]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::A CI job ended as $result."; exit 1 ;;
+            esac
+          done
