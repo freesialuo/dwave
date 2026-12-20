@@ -47,6 +47,10 @@ pub struct Filter {
     /// their form.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_applied: bool,
+    /// Maximum distinct visible GitHub applicants. The CLI applies this
+    /// after GitHub verification; only discovery identity uses it in core.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_applicants: Option<u64>,
 }
 
 impl Default for Filter {
@@ -63,6 +67,7 @@ impl Default for Filter {
             search: None,
             updated_since: None,
             exclude_applied: false,
+            max_applicants: None,
         }
     }
 }

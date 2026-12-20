@@ -164,6 +164,19 @@ Assigned work and pending applications have separate base/weighted totals.";
 
 #[derive(Args)]
 pub struct AppliedArgs {
+    /// Compare reliable observations with the last check for this account and wave.
+    /// The first complete check seeds the baseline. Exit 10 for changes.
+    #[arg(long, requires = "wave")]
+    pub changes: bool,
+
+    /// Also track linked pull requests for applied issues. Requires --changes.
+    #[arg(long, requires = "changes")]
+    pub github: bool,
+
+    /// Group a wave's applications by confirmed award, completion, open work or ambiguity.
+    #[arg(long, requires = "wave", conflicts_with = "changes")]
+    pub reconcile: bool,
+
     /// GitHub login to look for [default: the login of the GitHub token].
     /// Without a token the search runs unauthenticated (10 searches/minute).
     #[arg(long, value_name = "LOGIN")]
@@ -251,9 +264,8 @@ pub struct IssuesArgs {
 
     /// Count matches per group over the whole matching set (synced like
     /// `dwave sync`), one row per group, ordered by issue count, weighted
-    /// points, then name unless --sort is given. With --github, which then
-    /// needs --no-pr or --unassigned, counts only issues GitHub shows as
-    /// available.
+    /// points, then name unless --sort is given. With --github, requires
+    /// an availability filter or --max-applicants and counts confirmed matches.
     #[arg(
         long,
         value_enum,
@@ -285,10 +297,16 @@ pub struct IssuesArgs {
     /// and mentions it. Issues GitHub could not check are left out and the
     /// result is partial. With --new-since-last they remain queued for retry.
     /// Definitively missing issues are dropped without making the result
-    /// partial. Other filters keep every row and add its GitHub status.
+    /// partial. Without availability or --max-applicants filters, every
+    /// row stays and gets its GitHub status.
     /// Without a token a check typically takes 2 requests per issue.
     #[arg(long)]
     pub github: bool,
+
+    /// Require at most N distinct visible GitHub applicants, including zero.
+    /// Missing or truncated history cannot establish an upper bound.
+    #[arg(long, requires = "github", value_name = "N")]
+    pub max_applicants: Option<u64>,
 
     /// Start a full scoped sync instead of an incremental refresh.
     #[arg(long, conflicts_with = "offline")]
@@ -321,6 +339,20 @@ pub enum GroupByArg {
 
 #[derive(Args)]
 pub struct ReposArgs {
+    /// Inspect assignment events for one repository during a wave. Online reads need a GitHub token.
+    #[arg(long, requires_all = ["repo", "wave"], conflicts_with_all = [
+        "search", "languages", "sort", "limit", "page", "hide_farms", "health", "candidates", "candidates_by"
+    ])]
+    pub activity: bool,
+
+    /// Exact repository for --activity.
+    #[arg(long, requires = "activity", value_name = "OWNER/REPO")]
+    pub repo: Option<String>,
+
+    /// Wave window for --activity.
+    #[arg(long, requires = "activity", value_name = "N|current", value_parser = wave_arg)]
+    pub wave: Option<WaveSelector>,
+
     /// Fuzzy-match repository names and descriptions (for example, owner/repo).
     /// Without --sort, exact and closest name matches are listed first, ranked
     /// locally over every match.
@@ -523,6 +555,14 @@ pub enum PresetCommand {
 
 #[derive(Subcommand)]
 pub enum CacheCommand {
+    /// Check the SQLite cache read-only, without creating or migrating it.
+    Doctor,
+    /// Recover into a new file and validate it. Never switch databases automatically.
+    Rebuild {
+        /// New destination path in an existing private directory.
+        #[arg(long, value_name = "PATH")]
+        to: PathBuf,
+    },
     /// Show counts for the local cache.
     Stats,
     /// Prune cached data older than a cutoff.
@@ -569,7 +609,8 @@ pub struct FilterArgs {
     #[arg(long, value_name = "COUNT_OR_RANGE", value_parser = pending_arg)]
     pending: Option<Bounds>,
 
-    /// Match issues that have never had an application.
+    /// Match Wave records showing no application history. For visible
+    /// GitHub comments use issues --github --max-applicants 0.
     #[arg(long, conflicts_with = "has_applications")]
     never_applied: bool,
 

@@ -1,10 +1,13 @@
 //! Drips Wave applications as GitHub shows them.
 //!
 //! The public Wave API reports no applications (`pendingApplicationsCount`
-//! is always 0). When someone applies through Drips, Drips posts a comment
+//! can stay at 0). When someone applies through Drips, Drips posts a comment
 //! on the GitHub issue from the applicant's own account saying that they
 //! "have applied to work on this issue". Those comments are the only signal
-//! of competing applicants, and these helpers read them.
+//! of visible application history, and these helpers read them. They do
+//! not establish whether an application is still pending.
+
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,12 +22,27 @@ pub struct GhApplications {
     pub count: u64,
     /// Their GitHub logins, earliest application first.
     pub applicants: Vec<String>,
+    /// When the earliest visible application comment was posted.
+    /// Absent in older cached summaries and when no timestamp is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<DateTime<Utc>>,
     /// When the most recent application comment was posted.
     pub latest_at: Option<DateTime<Utc>>,
-    /// Only the most recent comments were read, so older applications may
-    /// be missing.
+    /// Some comments or their applicant details could not be read.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+}
+
+impl GhApplications {
+    /// Whether this issue has at most `max` distinct visible applicants.
+    /// A lower bound can rule out a match; confirming one needs a full read.
+    pub fn at_most(&self, max: u64) -> Option<bool> {
+        if self.count > max {
+            Some(false)
+        } else {
+            (!self.truncated).then_some(true)
+        }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -64,24 +82,34 @@ pub fn is_application_comment(body: &str) -> bool {
 /// and deleted accounts never count as applicants.
 pub fn applicant<'a>(comment: &Comment<'a>) -> Option<&'a str> {
     let login = comment.author.filter(|login| !login.trim().is_empty())?;
-    if comment.bot || login.ends_with("[bot]") {
+    if comment.bot || login.to_ascii_lowercase().ends_with("[bot]") {
         return None;
     }
     is_application_comment(comment.body).then_some(login)
+}
+
+/// A visible application from an account GitHub cannot identify.
+pub(crate) fn unidentified_applicant(comment: &Comment<'_>) -> bool {
+    !comment.bot
+        && comment.author.is_none_or(|login| login.trim().is_empty())
+        && is_application_comment(comment.body)
 }
 
 /// Collects the applications among an issue's comments, in any order.
 /// `truncated` says that only the most recent comments were given.
 pub fn scan<'a>(
     comments: impl IntoIterator<Item = Comment<'a>>,
-    truncated: bool,
+    mut truncated: bool,
 ) -> GhApplications {
-    summarize(
-        comments.into_iter().filter_map(|comment| {
-            applicant(&comment).map(|login| (comment.created_at, login.to_owned()))
-        }),
-        truncated,
-    )
+    let mut found = Vec::new();
+    for comment in comments {
+        if let Some(login) = applicant(&comment) {
+            found.push((comment.created_at, login.to_owned()));
+        } else {
+            truncated |= unidentified_applicant(&comment);
+        }
+    }
+    summarize(found, truncated)
 }
 
 /// The applications from `(posted at, applicant)` pairs already found by
@@ -93,19 +121,18 @@ pub fn summarize(
     let mut found: Vec<_> = found.into_iter().collect();
     // Earliest first; a comment without a time sorts before the rest.
     found.sort();
-    let mut applicants: Vec<String> = Vec::new();
+    let mut known = BTreeSet::new();
+    let mut applicants = Vec::new();
     for (_, login) in &found {
-        if !applicants
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(login))
-        {
+        if known.insert(login.to_ascii_lowercase()) {
             applicants.push(login.clone());
         }
     }
     GhApplications {
         count: applicants.len() as u64,
         applicants,
-        latest_at: found.iter().filter_map(|(at, _)| *at).max(),
+        first_at: found.first().and_then(|(at, _)| *at),
+        latest_at: found.last().and_then(|(at, _)| *at),
         truncated,
     }
 }
@@ -183,11 +210,36 @@ mod tests {
             GhApplications {
                 count: 2,
                 applicants: vec!["alice".into(), "carol".into()],
+                first_at: at("2026-12-15T09:00:00Z"),
                 latest_at: at("2026-12-16T10:00:00Z"),
                 truncated: true,
             }
         );
         assert_eq!(scan([], false), GhApplications::default());
+    }
+
+    #[test]
+    fn the_bound_requires_complete_evidence_to_confirm_a_match() {
+        let complete = GhApplications {
+            count: 2,
+            ..GhApplications::default()
+        };
+        assert_eq!(complete.at_most(1), Some(false));
+        assert_eq!(complete.at_most(2), Some(true));
+        let truncated = GhApplications {
+            truncated: true,
+            ..complete
+        };
+        assert_eq!(truncated.at_most(1), Some(false));
+        assert_eq!(truncated.at_most(2), None);
+        let deleted = Comment {
+            author: None,
+            bot: false,
+            created_at: at("2026-12-16T10:00:00Z"),
+            body: APPLICATION_PHRASE,
+        };
+        assert_eq!(scan([deleted], false).at_most(0), None);
+        assert_eq!(scan([], false).at_most(0), Some(true));
     }
 
     #[test]

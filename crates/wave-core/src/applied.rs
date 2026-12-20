@@ -16,7 +16,7 @@
 //! Everything is read-only and drawn from the [`Gateway`] request budget.
 //! Results are cached in the GitHub cache table under `applied:` keys.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -35,7 +35,10 @@ use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpS
 use crate::github::github_token;
 use crate::store::Store;
 
+mod changes;
 mod slots;
+pub(crate) use changes::valid_baseline;
+pub use changes::{ApplicationChanges, ChangeScan};
 pub use slots::{applicant_login, cancelled, slot, summarize_slots, Slot, SlotSummary};
 
 /// The text of the comment Drips posts from the applicant's account.
@@ -81,6 +84,10 @@ pub struct Application {
 }
 
 impl Application {
+    fn key(&self) -> String {
+        format!("{}#{}", self.repo.to_ascii_lowercase(), self.number)
+    }
+
     /// The organization or user that owns the repository.
     pub fn org(&self) -> &str {
         self.repo
@@ -306,9 +313,15 @@ pub struct AppliedList {
     pub complete: bool,
     pub partial: bool,
     pub warnings: Vec<String>,
+    verified_assignees: BTreeSet<String>,
 }
 
 impl AppliedList {
+    /// Older searches cannot distinguish a missing array from an empty one.
+    pub fn assignees_verified(&self, app: &Application) -> bool {
+        self.verified_assignees.contains(&app.key())
+    }
+
     pub fn contains(&self, repo: &str, number: u64) -> bool {
         self.applications
             .iter()
@@ -363,7 +376,7 @@ pub struct AppliedClient {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CachedSearch {
+pub(crate) struct CachedSearch {
     login: String,
     applications: Vec<Application>,
     complete: bool,
@@ -371,6 +384,8 @@ struct CachedSearch {
     /// some applications may be missing even though no page is left.
     #[serde(default)]
     truncated: bool,
+    #[serde(default)]
+    verified_assignees: BTreeSet<String>,
 }
 
 struct CachedRow {
@@ -565,6 +580,8 @@ impl AppliedClient {
         };
         if let Some((search, at)) = &cached {
             list.applications.clone_from(&search.applications);
+            list.verified_assignees
+                .clone_from(&search.verified_assignees);
             list.complete = search.complete && !search.truncated;
             list.as_of = Some(*at);
             if !search.complete {
@@ -600,10 +617,12 @@ impl AppliedClient {
             list.warnings.push(UNAUTHENTICATED.into());
         }
         let mut found: Vec<Application> = Vec::new();
+        let mut verified_assignees = BTreeSet::new();
         let mut next = Some(search_url(login)?);
         let mut pages = 0;
         let mut complete = false;
         let mut truncated = false;
+        let mut total = 0;
         let mut failure = None;
         while let Some(url) = next.take() {
             if pages == SEARCH_PAGES {
@@ -639,7 +658,7 @@ impl AppliedClient {
                 failure = Some("GitHub search returned no content".into());
                 break;
             };
-            let Some(items) = parse_search_page(&body) else {
+            let Some(items) = body["items"].as_array() else {
                 failure = Some("GitHub search returned unexpected content".into());
                 break;
             };
@@ -650,10 +669,24 @@ impl AppliedClient {
                     "GitHub search timed out and returned incomplete results; rerun later".into(),
                 );
             }
-            for item in items {
-                if !found.iter().any(|known| {
+            total = total.max(body["total_count"].as_u64().unwrap_or(0));
+            for raw in items {
+                let Some(item) = parse_search_item(raw) else {
+                    continue;
+                };
+                if let Some(known) = found.iter().find(|known| {
                     known.number == item.number && known.repo.eq_ignore_ascii_case(&item.repo)
                 }) {
+                    if known.assignees != item.assignees
+                        || known.state != item.state
+                        || !assignees_verified(raw)
+                    {
+                        verified_assignees.remove(&item.key());
+                    }
+                } else {
+                    if assignees_verified(raw) {
+                        verified_assignees.insert(item.key());
+                    }
                     found.push(item);
                 }
             }
@@ -664,6 +697,7 @@ impl AppliedClient {
         }
         if let Some(failure) = failure {
             list.partial = true;
+            list.verified_assignees.clear();
             list.warnings.push(failure);
             // Keep the cached list, and add what this run found.
             for item in found {
@@ -677,14 +711,25 @@ impl AppliedClient {
             }
             return Ok(list);
         }
+        // Search can omit the next link or repeat issues across pages.
+        // A last page by itself does not establish complete coverage.
+        if total > found.len() as u64 {
+            truncated = true;
+            list.warnings.push(format!(
+                "GitHub search counted {total} issues but returned only {} distinct issues; some applications may be missing",
+                found.len()
+            ));
+        }
         let search = CachedSearch {
             login: login.to_owned(),
             applications: found,
+            verified_assignees,
             complete,
             truncated,
         };
         write_row(store, &key, &serde_json::to_value(&search)?, now)?;
         list.applications = search.applications;
+        list.verified_assignees = search.verified_assignees;
         list.complete = complete && !truncated;
         list.as_of = Some(now);
         list.partial = truncated;
@@ -1054,6 +1099,21 @@ pub fn parse_search_page(body: &Value) -> Option<Vec<Application>> {
     )
 }
 
+fn assignees_verified(item: &Value) -> bool {
+    let named = |user: &Value| {
+        user["login"]
+            .as_str()
+            .is_some_and(|name| !name.trim().is_empty())
+    };
+    item["assignees"].as_array().is_some_and(|users| {
+        users.iter().all(named)
+            && (item["assignee"].is_null()
+                || users
+                    .iter()
+                    .any(|user| user["login"] == item["assignee"]["login"]))
+    })
+}
+
 fn parse_search_item(item: &Value) -> Option<Application> {
     if item.get("pull_request").is_some_and(|pr| !pr.is_null()) {
         return None;
@@ -1271,6 +1331,7 @@ pub fn cache_applications(
     let search = CachedSearch {
         login: login.to_owned(),
         applications: applications.to_vec(),
+        verified_assignees: applications.iter().map(Application::key).collect(),
         complete: true,
         truncated: false,
     };
@@ -2040,6 +2101,74 @@ mod tests {
             "account-b"
         );
         assert_eq!(again.gateway.metrics().requests, 0);
+    }
+
+    #[test]
+    fn missing_or_malformed_search_assignees_are_not_confirmed_empty() {
+        let store = Store::memory().unwrap();
+        let mut absent = item("org/one", 2, "open", &[]);
+        absent.as_object_mut().unwrap().remove("assignees");
+        let mut opaque = item("org/one", 3, "open", &[]);
+        opaque["assignees"] = json!([{"id":1}]);
+        let mut inconsistent = item("org/one", 4, "open", &[]);
+        inconsistent["assignee"] = json!({"login":"another"});
+        let (client, _) = scripted(
+            1,
+            Some("fixture-token"),
+            vec![(
+                "https://api.github.com/search/issues",
+                200,
+                None,
+                json!({"items":[item("org/one", 1, "open", &[]), absent, opaque, inconsistent,
+                item("org/one", 5, "open", &[]), item("org/one", 5, "open", &["another"])]}),
+            )],
+        );
+        for policy in [Freshness::Default, Freshness::Offline] {
+            let list = client.applications(&store, LOGIN, policy, now()).unwrap();
+            assert_eq!(list.applications.len(), 5);
+            for app in &list.applications {
+                assert_eq!(list.assignees_verified(app), app.number == 1);
+            }
+        }
+        let key = search_key(LOGIN);
+        let mut legacy = read_row(&store, &key).unwrap().unwrap().body;
+        legacy.as_object_mut().unwrap().remove("verified_assignees");
+        write_row(&store, &key, &legacy, now()).unwrap();
+        let list = client
+            .applications(&store, LOGIN, Freshness::Offline, now())
+            .unwrap();
+        assert!(!list.assignees_verified(&list.applications[0]));
+    }
+
+    #[test]
+    fn a_short_or_duplicate_search_stays_incomplete_in_the_cache() {
+        let next = "<https://api.github.com/search/issues?q=x&page=2>; rel=\"next\"";
+        let url = "https://api.github.com/search/issues";
+        for link in [None, Some(next)] {
+            let store = Store::memory().unwrap();
+            let mut requests = vec![(
+                url,
+                200,
+                link,
+                json!({"total_count": 2, "items": [item("org/one", 1, "open", &[])]}),
+            )];
+            if link.is_some() {
+                requests.push((
+                    url,
+                    200,
+                    None,
+                    json!({
+                        "total_count": 1, "items": [item("Org/One", 1, "open", &[])]
+                    }),
+                ));
+            }
+            let (client, _) = scripted(2, Some("fixture-token"), requests);
+            for policy in [Freshness::Default, Freshness::Offline] {
+                let list = client.applications(&store, LOGIN, policy, now()).unwrap();
+                assert_eq!(list.applications.len(), 1);
+                assert!(list.partial && !list.complete, "{:?}", list.warnings);
+            }
+        }
     }
 
     #[test]

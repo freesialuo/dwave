@@ -1,3 +1,6 @@
+mod activity;
+#[cfg(test)]
+mod applicant_tests;
 mod applied;
 mod args;
 mod render;
@@ -28,7 +31,7 @@ use wave_core::{
     github::{issue_reference, GitHubClient, GitHubResult, TakenBy, BATCH_SIZE},
     rollup::{group_by_repo, sort_groups, weighted_points},
     source::HttpWaveSource,
-    store::Store,
+    store::{doctor, rebuild, CacheStatus, Store},
     watch::{WatchEntry, Watcher},
 };
 
@@ -177,12 +180,34 @@ fn cache_command(
     db: Option<&std::path::Path>,
     now: DateTime<Utc>,
 ) -> Result<Report> {
-    let mut store = Store::open(db.map_or_else(default_db_path, |db| Ok(db.to_owned()))?)?;
-    let data = match command {
-        CacheCommand::Stats => to_json(store.stats()?)?,
-        CacheCommand::Prune { older_than } => to_json(store.prune(cutoff(now, *older_than)?)?)?,
-    };
-    Ok(Report::new(View::Fields, data, Some(now)))
+    let path = db.map_or_else(default_db_path, |db| Ok(db.to_owned()))?;
+    let report = |data| Report::new(View::Fields, data, Some(now));
+    Ok(match command {
+        CacheCommand::Doctor => {
+            let diagnosis = doctor(&path);
+            let mut result = report(to_json(&diagnosis)?);
+            result.failed_check = diagnosis.status != CacheStatus::Healthy;
+            result
+        }
+        CacheCommand::Rebuild { to } => {
+            let recovery = rebuild(&path, to)?;
+            let mut result = report(to_json(&recovery)?);
+            result.data["destination"] = json!(to.display().to_string());
+            result.meta.partial = recovery.partial;
+            result.failed_check = recovery.partial;
+            result
+        }
+        CacheCommand::Stats => report(to_json(Store::open(path)?.stats()?)?),
+        CacheCommand::Prune { older_than } => report(to_json(
+            Store::open(path)?.prune(cutoff(now, *older_than)?)?,
+        )?),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ApplicantFilter {
+    max: u64,
+    available: bool,
 }
 
 struct App<'a> {
@@ -247,6 +272,7 @@ impl<'a> App<'a> {
                 Ok(report_for(View::Fields, refresh)?.program(program))
             }
             Command::Waves(args) => self.waves(program, args),
+            Command::Repos(args) if args.activity => self.activity(program, args),
             Command::Repos(args) => self.repos(program, args),
             Command::Issues(args) => self.issues(program, args),
             Command::Sync(args) => self.sync(program, args),
@@ -324,13 +350,14 @@ impl<'a> App<'a> {
                 "--page with --group-by needs --limit; without it every group is on page 1"
             )));
         }
-        let filter = self.filter(args.preset.as_deref(), &args.filter)?;
-        // With a filter that asks for issues nobody has taken, GitHub decides
-        // which rows stay; otherwise --github only annotates them.
-        let verify = args.github && asks_for_availability(&filter);
+        let mut filter = self.filter(args.preset.as_deref(), &args.filter)?;
+        // The bound participates in the discovery key, never the Wave query.
+        filter.max_applicants = args.max_applicants;
+        let available = args.github && asks_for_availability(&filter);
+        let verify = available || args.max_applicants.is_some();
         if args.github && args.group_by.is_some() && !verify {
             return Err(usage(anyhow!(
-                "--group-by with --github counts the issues GitHub shows as available, so it needs a filter for open issues nobody has taken: --no-pr or --unassigned (or a preset such as unassigned), without --has-pr, --assigned, or another --state"
+                "--group-by with --github needs --max-applicants or a filter for open issues nobody has taken: --no-pr or --unassigned (or a preset such as unassigned), without --has-pr, --assigned, or another --state"
             )));
         }
         // The pages of a verified listing are cut from the issues GitHub
@@ -466,8 +493,14 @@ impl<'a> App<'a> {
                 .filter(|_| options.hold_new)
                 .filter_map(|issue| issue["id"].as_str().map(str::to_owned))
                 .collect();
-            let (kept, summary, waiting) =
-                self.github_check(issues, scope, needed, &mut listing.warnings)?;
+            let (kept, summary, waiting) = self.github_check(
+                issues,
+                scope,
+                needed,
+                args.max_applicants
+                    .map(|max| ApplicantFilter { max, available }),
+                &mut listing.warnings,
+            )?;
             issues = kept;
             listing.partial |= summary.unverified > 0;
             if verify && args.new_since_last {
@@ -592,9 +625,8 @@ impl<'a> App<'a> {
     /// time, and records each status in the issue's `github` field.
     ///
     /// [`CheckScope::Listed`] returns every issue, with a null status where
-    /// GitHub gave none. The other scopes leave out the issues GitHub shows
-    /// as taken, those it has no record of, and those whose status could
-    /// not be read, so every issue they return is confirmed available.
+    /// GitHub gave none. Other scopes require confirmed matches for the
+    /// requested availability and/or applicant predicates.
     /// [`CheckScope::Matching`] stops early once `needed` issues are kept.
     ///
     /// Also returns the ids of the issues that were left out because they
@@ -606,11 +638,18 @@ impl<'a> App<'a> {
         issues: Vec<Value>,
         scope: CheckScope,
         needed: Option<usize>,
+        applicants: Option<ApplicantFilter>,
         warnings: &mut Vec<String>,
     ) -> Result<(Vec<Value>, GitHubCheck, Vec<String>)> {
         let client = self.github()?;
         let filtered = scope != CheckScope::Listed;
+        let available = filtered && applicants.is_none_or(|a| a.available);
         let mut check = GitHubCheck {
+            applicants: applicants.map(|a| render::ApplicantCheck {
+                max: a.max,
+                requires_available: a.available,
+                ..Default::default()
+            }),
             filtered,
             scope,
             issues: issues.len() as u64,
@@ -629,13 +668,26 @@ impl<'a> App<'a> {
             }
             let chunk: Vec<_> = issues.by_ref().take(BATCH_SIZE).collect();
             let references: Vec<_> = chunk.iter().map(issue_reference).collect();
-            let results = match client.statuses_for_page(
-                &self.store,
-                &references,
-                self.freshness,
-                self.now,
-                needed.map(|n| n - kept.len()),
-            ) {
+            let remaining = needed.map(|n| n - kept.len());
+            let batch = if let Some(bound) = applicants {
+                let page = remaining.map(|n| (n, bound.max, bound.available));
+                client.statuses_for_applicants(
+                    &self.store,
+                    &references,
+                    self.freshness,
+                    self.now,
+                    page,
+                )
+            } else {
+                client.statuses_for_page(
+                    &self.store,
+                    &references,
+                    self.freshness,
+                    self.now,
+                    remaining,
+                )
+            };
+            let results = match batch {
                 Ok(batch) => {
                     budget_exhausted |= batch.budget_exhausted;
                     batch.results
@@ -643,12 +695,37 @@ impl<'a> App<'a> {
                 Err(error) => chunk.iter().map(|_| failed_enrichment(&error)).collect(),
             };
             for (mut issue, result) in chunk.into_iter().zip(results) {
-                let verified = result.verified();
                 let taken = result
                     .status
                     .as_ref()
-                    .filter(|_| verified)
+                    .filter(|_| result.verified())
                     .and_then(|status| status.taken_by);
+                // A definite exclusion settles a discovery even if the other
+                // predicate is unknown. Never infer zero from missing comments.
+                let mut verified = result.verified();
+                let mut excluded = available && taken.is_some();
+                if let Some(bound) = check
+                    .applicants
+                    .as_mut()
+                    .filter(|_| !excluded && !result.missing)
+                {
+                    match result
+                        .observed()
+                        .and_then(|s| s.applications.as_deref())
+                        .and_then(|history| history.at_most(bound.max))
+                    {
+                        Some(false) => {
+                            bound.over_limit += 1;
+                            excluded = true;
+                            verified = true;
+                        }
+                        Some(true) => verified = !available || verified,
+                        None => {
+                            bound.unknown += 1;
+                            verified = false;
+                        }
+                    }
+                }
                 check.count_drift(&drift(&issue, &result).unwrap_or_default());
                 attach(&mut issue, &result)?;
                 warnings.extend(result.warnings);
@@ -668,8 +745,10 @@ impl<'a> App<'a> {
                         }
                     }
                 }
-                if !filtered || (verified && taken.is_none()) {
+                if !filtered || (verified && !excluded) {
                     kept.push(issue);
+                } else if excluded {
+                    check.removed += 1;
                 } else if !verified && !result.missing {
                     waiting.extend(issue["id"].as_str().map(str::to_owned));
                 }
@@ -677,7 +756,11 @@ impl<'a> App<'a> {
         }
         // A page can finish partway through the last chunk.
         check.unchecked = check.issues - check.verified - check.missing - check.unverified;
-        check.removed = if filtered { check.taken } else { 0 };
+        if let Some(bound) = &check.applicants {
+            if bound.unknown > 0 {
+                warnings.push(format!("Applicant history missing or incomplete for {} issue(s); cannot confirm at most {} distinct visible applicants", bound.unknown, bound.max));
+            }
+        }
         let (of, outcome) = match scope {
             CheckScope::New => ("new", "are not listed and wait for the next run"),
             _ => ("matching", "are not listed"),
@@ -804,10 +887,17 @@ impl<'a> App<'a> {
         let references: Vec<_> = rows.iter().flatten().map(issue_reference).collect();
         // The run checks the listing a batch at a time, and a batch with
         // any status to fetch is one request.
-        let mut pending = client.pending(&self.store, &[], self.freshness, self.now)?;
+        let pending_for = |batch: &[_]| {
+            if filter.max_applicants.is_some() {
+                client.pending_applicants(&self.store, batch, self.freshness, self.now)
+            } else {
+                client.pending(&self.store, batch, self.freshness, self.now)
+            }
+        };
+        let mut pending = pending_for(&[])?;
         let mut requests = 0;
         for batch in references.chunks(BATCH_SIZE) {
-            let batch = client.pending(&self.store, batch, self.freshness, self.now)?;
+            let batch = pending_for(batch)?;
             requests += batch.requests();
             pending.fetch += batch.fetch;
             pending.cached += batch.cached;
@@ -1229,7 +1319,13 @@ mod tests {
                 // answer is free, but #5 would require another request.
                 let mut warnings = Vec::new();
                 let (kept, check, waiting) = app
-                    .github_check(rows(1..=128), CheckScope::Matching, Some(2), &mut warnings)
+                    .github_check(
+                        rows(1..=128),
+                        CheckScope::Matching,
+                        Some(2),
+                        None,
+                        &mut warnings,
+                    )
                     .unwrap();
                 assert_eq!(kept.len(), 3);
                 assert_eq!((check.verified, check.taken), (4, 1));
@@ -1250,7 +1346,13 @@ mod tests {
         }
         let mut warnings = Vec::new();
         let (kept, check, waiting) = app
-            .github_check(rows(1..=5), CheckScope::Matching, Some(2), &mut warnings)
+            .github_check(
+                rows(1..=5),
+                CheckScope::Matching,
+                Some(2),
+                None,
+                &mut warnings,
+            )
             .unwrap();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[1]["id"], "issue-3");
@@ -1275,7 +1377,7 @@ mod tests {
         }
         let mut warnings = Vec::new();
         let (kept, check, waiting) = app
-            .github_check(rows(1..=130), scope, None, &mut warnings)
+            .github_check(rows(1..=130), scope, None, None, &mut warnings)
             .unwrap();
         assert_eq!(app.gateway.metrics().requests, 0);
         assert_eq!(
@@ -1392,7 +1494,7 @@ mod tests {
             let check = |scope| {
                 let mut warnings = Vec::new();
                 let (kept, check, waiting) = app
-                    .github_check(rows(1..=2), scope, None, &mut warnings)
+                    .github_check(rows(1..=2), scope, None, None, &mut warnings)
                     .unwrap();
                 (kept, check, waiting, warnings)
             };
@@ -1462,7 +1564,7 @@ mod tests {
             }
             let mut warnings = Vec::new();
             let (kept, check, waiting) = app
-                .github_check(rows(1..=3), CheckScope::Matching, None, &mut warnings)
+                .github_check(rows(1..=3), CheckScope::Matching, None, None, &mut warnings)
                 .unwrap();
             // The cached statuses answer, dated as they are.
             assert_eq!((check.verified, check.unverified), (3, 0));
@@ -1501,7 +1603,7 @@ mod tests {
             for scope in [CheckScope::Matching, CheckScope::New] {
                 let mut warnings = Vec::new();
                 let (kept, check, waiting) = app
-                    .github_check(issues(), scope, None, &mut warnings)
+                    .github_check(issues(), scope, None, None, &mut warnings)
                     .unwrap();
                 let ids: Vec<_> = kept.iter().map(|issue| &issue["id"]).collect();
                 assert_eq!(ids, ["issue-1"], "{scope:?}");
@@ -1541,7 +1643,7 @@ mod tests {
             let mut warnings = Vec::new();
             let gone = vec![rows(2..=2).remove(0), json!({ "id": "unlinked" })];
             let (kept, check, waiting) = app
-                .github_check(gone, CheckScope::New, None, &mut warnings)
+                .github_check(gone, CheckScope::New, None, None, &mut warnings)
                 .unwrap();
             assert!(kept.is_empty() && waiting.is_empty());
             assert_eq!((check.missing, check.unverified), (2, 0));
@@ -1557,7 +1659,7 @@ mod tests {
             // An annotated listing keeps the rows and marks them.
             let mut warnings = Vec::new();
             let (kept, check, waiting) = app
-                .github_check(issues(), CheckScope::Listed, None, &mut warnings)
+                .github_check(issues(), CheckScope::Listed, None, None, &mut warnings)
                 .unwrap();
             assert!(waiting.is_empty());
             assert_eq!((check.missing, check.unverified), (2, 1));
@@ -1585,13 +1687,13 @@ mod tests {
 
     /// Answers GitHub requests from a script: GETs by URL prefix, and
     /// GraphQL queries in order. Anything else panics.
-    struct FakeGitHub {
+    pub(super) struct FakeGitHub {
         gets: std::sync::Mutex<Vec<(&'static str, Value)>>,
         graphql: std::sync::Mutex<Vec<Value>>,
     }
 
     impl FakeGitHub {
-        fn new(gets: Vec<(&'static str, Value)>, graphql: Vec<Value>) -> Self {
+        pub(super) fn new(gets: Vec<(&'static str, Value)>, graphql: Vec<Value>) -> Self {
             Self {
                 gets: std::sync::Mutex::new(gets),
                 graphql: std::sync::Mutex::new(graphql),
@@ -1841,6 +1943,9 @@ mod tests {
             .unwrap();
         }
         let args = args::AppliedArgs {
+            changes: false,
+            github: false,
+            reconcile: false,
             user: None,
             since: None,
             wave: None,
@@ -1945,6 +2050,9 @@ mod tests {
         app.engine_config.max_requests = 8;
         app.freshness = Freshness::Fresh;
         let args = args::AppliedArgs {
+            changes: false,
+            github: false,
+            reconcile: false,
             user: None,
             since: None,
             wave: Some(args::WaveSelector::Current),
@@ -2181,7 +2289,7 @@ mod tests {
             .collect();
         let mut warnings = Vec::new();
         let (kept, check, _) = app
-            .github_check(rows, CheckScope::Listed, None, &mut warnings)
+            .github_check(rows, CheckScope::Listed, None, None, &mut warnings)
             .unwrap();
         assert_eq!(app.gateway.metrics().requests, 1);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -2189,7 +2297,7 @@ mod tests {
         assert_eq!(kept[0]["github"]["available"], true);
         assert_eq!(
             kept[0]["github"]["applications"],
-            json!({"count": 2, "applicants": ["alice", "bob"], "latest_at": "2026-12-16T07:00:00Z"})
+            json!({"count": 2, "applicants": ["alice", "bob"], "first_at": "2026-12-15T08:00:00Z", "latest_at": "2026-12-16T07:00:00Z"})
         );
         assert_eq!(kept[0]["github_drift"], json!(["applications"]));
         assert_eq!(kept[1]["github_drift"], json!(["assignee", "pr"]));

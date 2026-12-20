@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Application, ORG_ASSIGNED_LIMIT, PENDING_LIMIT};
@@ -50,8 +50,9 @@ impl Slot {
     };
 }
 
-#[derive(PartialEq, Eq)]
-enum Owner {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Owner {
     Unassigned,
     Mine,
     Other,
@@ -59,7 +60,7 @@ enum Owner {
     Unknown,
 }
 
-fn owner(app: &Application, login: &str, issue: &Value) -> Owner {
+pub(super) fn owner(app: &Application, login: &str, issue: &Value) -> Owner {
     let applicant = &issue["assignedApplicant"];
     let mirror = &issue["assignees"];
     let names = app

@@ -330,6 +330,40 @@ struct RepoCatalogue {
     generation: u64,
 }
 
+/// Match the readers of the shared repo_listings table during recovery.
+/// Older pages lack has_next and older catalogues lack generation.
+pub(crate) fn valid_repo_listing(key: &str, text: &str) -> bool {
+    if let Ok((kind, _, _, _)) =
+        serde_json::from_str::<(String, String, Option<String>, Vec<String>)>(key)
+    {
+        match kind.as_str() {
+            "catalogue" | "unfinished-catalogue" => {
+                return serde_json::from_str::<RepoCatalogue>(text).is_ok_and(|row| {
+                    row.generation < i64::MAX as u64
+                        && (kind == "catalogue" || row.pages < u32::MAX)
+                });
+            }
+            "catalogue-generation" => {
+                // next_repo_generation increments a signed SQLite integer.
+                return serde_json::from_str::<u64>(text).is_ok_and(|n| n < i64::MAX as u64);
+            }
+            _ => {}
+        }
+    } else if serde_json::from_str::<(String, RepoQuery)>(key).is_ok() {
+        return serde_json::from_str::<RepoPage>(text).is_ok();
+    }
+    let Ok(body) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    if key.starts_with("wave-absent-v2:") {
+        body["repo"].is_string() && body["number"].is_u64()
+    } else if key.starts_with("repo-recheck-v1:") {
+        body["repo"].is_string() && body["id"].is_string()
+    } else {
+        true
+    }
+}
+
 /// Why a catalogue fetch ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogueEnd {
@@ -379,7 +413,8 @@ pub struct WaveIssueLookup {
     pub issue: Option<Value>,
     /// When Wave served this issue, independent of GitHub's search and comments.
     pub fetched_at: Option<DateTime<Utc>>,
-    /// Why a forced refresh kept an older record: `SkippedBudget` or `Error`.
+    /// Why a refresh kept an older record: `SkippedBudget`, `Error`, or
+    /// `SkippedOffline` when a change check needs newer evidence.
     pub fallback: Option<WaveLookup>,
 }
 
@@ -981,7 +1016,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 catalogue.data.iter().filter_map(repo_identity).collect();
             let mut idle_pages = 0;
             let end = loop {
-                query.page = catalogue.pages + 1;
+                query.page = catalogue
+                    .pages
+                    .checked_add(1)
+                    .context("repository catalogue page limit reached")?;
                 let Some(result) = self.request(|source| source.program_repos(program_id, &query))
                 else {
                     break Ok(CatalogueEnd::Budget);
@@ -1000,7 +1038,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     }
                 }
                 catalogue.total = page.total.or(catalogue.total);
-                catalogue.pages += 1;
+                catalogue.pages = query.page;
                 let short = catalogue
                     .total
                     .is_some_and(|total| (catalogue.data.len() as u64) < total);
@@ -1530,6 +1568,36 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         references: &[(String, u64)],
         freshness: Freshness,
     ) -> Result<DetailedGitHubLookup> {
+        self.lookup_by_github(
+            program_slug,
+            resolved_program_id,
+            references,
+            freshness,
+            false,
+        )
+    }
+
+    /// Change tracking needs recent Wave records. Refresh expired entries
+    /// in the same repository batches as misses, preserving the ordinary
+    /// application's cache policy for callers of `issues_by_github_detailed`.
+    pub fn issues_by_github_recent(
+        &mut self,
+        program_slug: &str,
+        program_id: &str,
+        references: &[(String, u64)],
+        freshness: Freshness,
+    ) -> Result<DetailedGitHubLookup> {
+        self.lookup_by_github(program_slug, Some(program_id), references, freshness, true)
+    }
+
+    fn lookup_by_github(
+        &mut self,
+        program_slug: &str,
+        resolved_program_id: Option<&str>,
+        references: &[(String, u64)],
+        freshness: Freshness,
+        recent: bool,
+    ) -> Result<DetailedGitHubLookup> {
         let slug = program_slug.trim().to_ascii_lowercase();
         let now = Utc::now();
         let mut lookup = DetailedGitHubLookup {
@@ -1545,6 +1613,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         let mut pending = Vec::new();
         let mut fallback = vec![None; references.len()];
+        // In a change check an offline cache miss is preferable to an
+        // expired absence establishing that a row occupies no slot.
+        let absence_policy = if recent && freshness == Freshness::Offline {
+            Freshness::Default
+        } else {
+            freshness
+        };
         for (index, (repo, number)) in references.iter().enumerate() {
             let absent = match &cached_program {
                 Some(program_id) => self
@@ -1567,15 +1642,23 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .is_none_or(|absent| absent.fetched_at < cached.fetched_at)
             });
             if let Some(cached) = cached {
-                if freshness != Freshness::Fresh {
+                if freshness != Freshness::Fresh
+                    && !(recent && is_stale(Some(cached.fetched_at), self.config.issue_ttl, now))
+                {
                     lookup.results[index] = WaveIssueLookup::record(WaveLookup::Cached, cached);
                     continue;
                 }
                 fallback[index] = Some(cached);
             }
-            if absent.is_some_and(|absent| {
-                !freshness.allows_fetch(Some(absent.fetched_at), self.config.listing_ttl, now)
-            }) {
+            if fallback[index].is_none()
+                && absent.is_some_and(|absent| {
+                    !absence_policy.allows_fetch(
+                        Some(absent.fetched_at),
+                        self.config.listing_ttl,
+                        now,
+                    )
+                })
+            {
                 lookup.results[index] = WaveIssueLookup::missing(WaveLookup::NotInWave);
                 continue;
             }
@@ -1594,10 +1677,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 &mut lookup,
             )?;
         }
-        // A --fresh run that could not refresh a cached record still shows it.
+        // A run that could not refresh a cached record still shows it.
         let mut kept = 0;
         for (row, cached) in lookup.results.iter_mut().zip(fallback) {
-            if let (WaveLookup::SkippedBudget | WaveLookup::Error, Some(cached)) = (row.how, cached)
+            if let (
+                WaveLookup::SkippedBudget | WaveLookup::Error | WaveLookup::SkippedOffline,
+                Some(cached),
+            ) = (row.how, cached)
             {
                 *row = WaveIssueLookup {
                     fallback: Some(row.how),
@@ -2640,6 +2726,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     ) -> Result<Listing> {
         options.validate()?;
         let program = self.program(program_slug, options.freshness)?;
+        self.list_with_program(program_slug, program, filter, options, None)
+    }
+
+    /// List issues using the result of [`Self::program`] for this slug.
+    /// A caller that just selected a wave can reuse the same program even
+    /// on a forced refresh, without spending another request.
+    pub fn list_for_program(
+        &mut self,
+        program_slug: &str,
+        program: Refresh<Value>,
+        filter: &Filter,
+        options: ListingOptions,
+    ) -> Result<Listing> {
+        options.validate()?;
         self.list_with_program(program_slug, program, filter, options, None)
     }
 

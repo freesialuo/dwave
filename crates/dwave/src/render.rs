@@ -11,7 +11,7 @@ use wave_core::{
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
     gateway::Metrics,
-    github::{GhIssueStatus, GhPr, COMMENTS, TIMELINE_EVENTS},
+    github::{GhIssueStatus, GhPr, CLOSING_PRS, COMMENTS, TIMELINE_EVENTS},
     health::{HealthCheck, HEALTH_FIELD},
     repos::AVAILABLE_FIELD,
     rollup::weighted_points,
@@ -50,6 +50,9 @@ pub enum View {
     History,
     /// `dwave applied`: one row per application.
     Applied,
+    ApplicationChanges,
+    Activity,
+    Reconcile,
 }
 
 #[derive(Default, Serialize)]
@@ -77,8 +80,10 @@ pub struct Meta {
 /// The outcome of checking a listing's issues against GitHub.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GitHubCheck {
-    /// GitHub decided the result (the filter asked for available issues):
-    /// issues it shows as taken are left out.
+    /// Applied an availability or applicant filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applicants: Option<ApplicantCheck>,
+    /// GitHub decided which issues stayed in the result.
     pub filtered: bool,
     /// Which issues were handed to the check.
     pub scope: CheckScope,
@@ -89,7 +94,7 @@ pub struct GitHubCheck {
     /// Verified issues GitHub shows as taken.
     pub taken: u64,
     pub taken_by: TakenCounts,
-    /// Taken issues left out of the result; 0 unless `filtered`.
+    /// Confirmed exclusions due to availability or the applicant bound.
     pub removed: u64,
     /// Issues GitHub definitively has no record of: deleted, really a pull
     /// request, in a repository that is gone or out of reach, or without a
@@ -109,6 +114,14 @@ pub struct GitHubCheck {
     /// `github_drift`), including taken issues that were left out.
     pub drift: u64,
     pub drift_by: DriftCounts,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ApplicantCheck {
+    pub max: u64,
+    pub requires_available: bool,
+    pub over_limit: u64,
+    pub unknown: u64,
 }
 
 /// Issues where GitHub disagrees with Wave, by reason; an issue counts
@@ -500,6 +513,21 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     fit(&cell(&row["title"]), 80),
                     github_label(row),
                 )?;
+                if report
+                    .meta
+                    .github_check
+                    .as_ref()
+                    .is_some_and(|check| check.applicants.is_some())
+                {
+                    let history = &row["github"]["applications"];
+                    writeln!(
+                        out,
+                        "  Visible applicants: {} · first {} · latest {}",
+                        cell(&history["count"]),
+                        cell(&history["first_at"]),
+                        cell(&history["latest_at"])
+                    )?;
+                }
             }
             if let Some(page) = &report.page {
                 let (kind, qualifier) = match (page.total_exact, page.counted) {
@@ -777,7 +805,193 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
         View::Applied => applied(out, report, color),
+        View::Activity => activity(out, report),
+        View::Reconcile => reconcile(out, report, rows),
+        View::ApplicationChanges => {
+            let info = &report.meta.applications.as_ref().unwrap_or(&Value::Null)["changes"];
+            writeln!(
+                out,
+                "Wave {} · application changes",
+                cell(&info["wave_number"])
+            )?;
+            if let Some(github) = info.get("github") {
+                writeln!(
+                    out,
+                    "Linked PRs: {} issue(s) checked · {} unknown · {} truncated{}",
+                    cell(&github["checked"]),
+                    cell(&github["unknown"]),
+                    cell(&github["truncated"]),
+                    if github["seeded"] == true {
+                        " · baseline saved"
+                    } else {
+                        ""
+                    }
+                )?;
+            }
+            if rows.is_empty() {
+                let message = if report.meta.partial || info["complete"] != true {
+                    "No confirmed changes. Incomplete evidence."
+                } else if info["seeded"] == true {
+                    "Baseline saved."
+                } else {
+                    "No changes."
+                };
+                writeln!(out, "{message}")?;
+            }
+            for row in rows {
+                if row["type"] == "remaining_changed" {
+                    writeln!(
+                        out,
+                        "Estimated slots remaining: {} → {}",
+                        cell(&row["from"]),
+                        cell(&row["to"])
+                    )?;
+                } else if row["type"] == "first_observed_occupied" {
+                    writeln!(
+                        out,
+                        "{}#{}  Newly observed waiting application using a slot  {}",
+                        cell(&row["repo"]),
+                        cell(&row["number"]),
+                        cell(&row["url"])
+                    )?;
+                } else if row["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("pr_"))
+                {
+                    writeln!(
+                        out,
+                        "{}#{}  {}  {} → {}  ({} · {})  {}",
+                        cell(&row["repo"]),
+                        cell(&row["number"]),
+                        cell(&row["type"]).replace('_', " "),
+                        cell(&row["from"]),
+                        cell(&row["to"]),
+                        cell(&row["relation"]),
+                        cell(&row["state"]),
+                        cell(&row["url"])
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}#{}  {}  {} → {}  ({})  {}",
+                        cell(&row["repo"]),
+                        cell(&row["number"]),
+                        cell(&row["type"]).replace('_', " "),
+                        cell(&row["from"]),
+                        cell(&row["to"]),
+                        cell(&row["slot_reason"]).replace('_', " "),
+                        cell(&row["url"])
+                    )?;
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn activity(out: &mut impl Write, report: &Report) -> io::Result<()> {
+    let data = &report.data;
+    writeln!(
+        out,
+        "{} · Wave {}  [{} to {})",
+        cell(&data["repo"]),
+        cell(&data["wave_number"]),
+        cell(&data["start_date"]),
+        cell(&data["end_date"])
+    )?;
+    if report.meta.partial && data["observed_issues"] == 0 {
+        writeln!(out, "No assignment history observed. Activity unknown.")?;
+    } else {
+        writeln!(
+            out,
+            "{} distinct issues assigned · last assignment {}{}",
+            cell(&data["assigned_issues"]),
+            cell(&data["last_assignment_at"]),
+            if report.meta.partial {
+                " (observed sample only)"
+            } else {
+                ""
+            }
+        )?;
+        writeln!(
+            out,
+            "{} with unassignments · {} reassigned · {} carried over",
+            cell(&data["unassigned_issues"]),
+            cell(&data["reassigned_issues"]),
+            cell(&data["carryover_issues"])
+        )?;
+        let duration = data["median_seconds"]
+            .as_f64()
+            .map(|n| format!("{:.1} min", n / 60.0))
+            .unwrap_or_else(|| "unknown".into());
+        writeln!(
+            out,
+            "Median first visible application to assignment: {duration} ({} of {} assigned issues)",
+            cell(&data["timing_samples"]),
+            cell(&data["assigned_issues"])
+        )?;
+    }
+    writeln!(
+        out,
+        "Coverage: {} listed · {} verified · {} observed · {} complete · {} cached",
+        cell(&data["listed_issues"]),
+        cell(&data["verified_issues"]),
+        cell(&data["observed_issues"]),
+        cell(&data["complete_issues"]),
+        cell(&data["cached_issues"])
+    )?;
+    writeln!(
+        out,
+        "Complete timelines: {} · complete comments: {} · GitHub requests: {}",
+        cell(&data["timelines_complete"]),
+        cell(&data["comments_complete"]),
+        cell(&data["requests"])
+    )?;
+    writeln!(
+        out,
+        "GitHub observations: {} to {}",
+        cell(&data["oldest_observation_at"]),
+        cell(&data["observed_at"])
+    )
+}
+
+fn reconcile(out: &mut impl Write, report: &Report, rows: &[Value]) -> io::Result<()> {
+    let summary = &report.meta.applications.as_ref().unwrap_or(&Value::Null)["reconciliation"];
+    writeln!(
+        out,
+        "Wave {} · confirmed points {}",
+        cell(&summary["wave_number"]),
+        cell(&summary["points_earned"])
+    )?;
+    for (key, label) in [
+        ("awarded", "Confirmed awards"),
+        (
+            "completed_unconfirmed",
+            "Completed without a confirmed award",
+        ),
+        ("open", "Open work"),
+        ("ambiguous", "Ambiguous records"),
+    ] {
+        writeln!(out, "{label} ({})", cell(&summary[key]))?;
+        for row in rows.iter().filter(|row| row["reconciliation"] == key) {
+            write!(out, "  {}#{}  ", cell(&row["repo"]), cell(&row["number"]))?;
+            if key == "awarded" {
+                write!(out, "{} points  ", cell(&row["points_earned"]))?;
+            }
+            write!(
+                out,
+                "{}",
+                cell(&row["reconciliation_reason"]).replace('_', " ")
+            )?;
+            for url in [&row["evidence_url"], &row["pr_url"]] {
+                if let Some(url) = url.as_str() {
+                    write!(out, "  {}", clean(url))?;
+                }
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
 }
 
 fn fields(out: &mut impl Write, data: &Value) -> io::Result<()> {
@@ -1209,12 +1423,19 @@ fn applicants_note(status: &GhIssueStatus) -> String {
 fn applicants_line(status: &GhIssueStatus) -> Option<String> {
     let found = status.applications.as_ref()?;
     let window = if found.truncated {
-        format!(" (only the last {COMMENTS} comments were read)")
+        format!(" (incomplete history, up to {COMMENTS} recent comments via GraphQL)")
     } else {
         String::new()
     };
-    Some(match &found.latest_at {
-        Some(latest) if !found.applicants.is_empty() => format!(
+    Some(match (&found.first_at, &found.latest_at) {
+        (Some(first), Some(latest)) => format!(
+            "GitHub applicants: {} distinct ({}) · first {} · latest {}{window}",
+            found.count,
+            clean(&found.applicants.join(", ")),
+            first.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        (_, Some(latest)) if !found.applicants.is_empty() => format!(
             "GitHub applicants: {} (latest {}){window}",
             clean(&found.applicants.join(", ")),
             latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -1223,7 +1444,8 @@ fn applicants_line(status: &GhIssueStatus) -> Option<String> {
             "GitHub applicants: {}{window}",
             clean(&found.applicants.join(", "))
         ),
-        _ => format!("GitHub applicants: none{window}"),
+        _ if found.truncated => format!("GitHub applicants: none visible{window}"),
+        _ => "GitHub applicants: none".into(),
     })
 }
 
@@ -1306,9 +1528,7 @@ fn github_lines(github: &Value, repo: Option<&str>) -> Vec<String> {
 /// What a list of pull requests may lack when the issue's timeline is
 /// longer than one check reads.
 fn timeline_note() -> String {
-    format!(
-        "only the last {TIMELINE_EVENTS} timeline link events were read, so older mentions may be missing"
-    )
+    format!("incomplete PR history (up to {TIMELINE_EVENTS} timeline events and {CLOSING_PRS} closing PRs)")
 }
 
 /// A GitHub status on one line, for change and history rows:
@@ -1374,6 +1594,12 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
         "{} of {} {scope} issue(s) checked",
         check.verified, check.issues
     )];
+    if let Some(bound) = &check.applicants {
+        parts.push(format!(
+            "{} over {} visible applicant(s), {} with unresolved applicant limits",
+            bound.over_limit, bound.max, bound.unknown
+        ));
+    }
     if check.taken > 0 {
         let reasons: Vec<_> = [
             (check.taken_by.closing_pr, "open PR"),
@@ -1388,10 +1614,19 @@ fn github_footer(out: &mut impl Write, report: &Report) -> io::Result<()> {
         parts.push(format!(
             "{} taken{} ({})",
             check.taken,
-            if check.filtered { " and left out" } else { "" },
+            if check.filtered
+                && check
+                    .applicants
+                    .as_ref()
+                    .is_none_or(|a| a.requires_available)
+            {
+                " and left out"
+            } else {
+                ""
+            },
             reasons.join(", ")
         ));
-    } else {
+    } else if check.applicants.is_none() {
         parts.push("none taken".into());
     }
     if check.missing > 0 {
@@ -2111,6 +2346,42 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    #[test]
+    fn missing_history_cannot_establish_zero_assignments() {
+        let mut report = Report::new(
+            View::Activity,
+            json!({
+                "verified_issues": 3, "observed_issues": 0, "assigned_issues": 0
+            }),
+            None,
+        );
+        report.meta.partial = true;
+        let output = rendered(&report);
+        assert!(output.contains("Activity unknown"));
+        assert!(!output.contains("0 distinct issues assigned"));
+    }
+
+    #[test]
+    fn incomplete_pr_checks_never_look_like_quiet_scans() {
+        let mut report = Report::new(View::ApplicationChanges, json!([]), None);
+        report.meta.applications = Some(json!({"changes":{
+            "wave_number": 3, "complete": true, "seeded": false,
+            "github": {"checked": 2, "unknown": 1, "truncated": 0}
+        }}));
+        report.meta.partial = true;
+        let output = rendered(&report);
+        assert!(output.contains("1 unknown"));
+        assert!(output.contains("Incomplete evidence"));
+        assert!(!output.contains("No changes."));
+        report.data = json!([{"type":"pr_state_changed","repo":"org/project","number":2,
+            "from":"open","to":"merged","relation":"mention","state":"merged",
+            "url":"https://github.com/org/project/pull/8"}]);
+        let output = rendered(&report);
+        assert!(output.contains("mention"));
+        assert!(output.contains("open → merged"));
+        assert!(output.contains("https://github.com/org/project/pull/8"));
+    }
+
     fn pull(number: u64, state: &str, draft: bool, closes: Option<bool>) -> GhPr {
         let url = format!("https://github.com/org/project/pull/{number}");
         GhPr::new(url, state, draft, closes)
@@ -2221,7 +2492,7 @@ mod tests {
                 "GitHub: unknown: more linked activity than one check reads",
                 "GitHub state: open",
                 "GitHub assignees: none",
-                "GitHub PRs: none found (only the last 100 timeline link events were read, so older mentions may be missing)",
+                "GitHub PRs: none found (incomplete PR history (up to 100 timeline events and 25 closing PRs))",
             ]
         );
         let some = busy(&[], vec![pull(9, "merged", false, Some(true))]);
@@ -2232,7 +2503,7 @@ mod tests {
                 // The pull request closes the issue, which GitHub reports
                 // apart from the timeline: the note is about what was read,
                 // not about where each line came from.
-                "GitHub PRs: only the last 100 timeline link events were read, so older mentions may be missing",
+                "GitHub PRs: incomplete PR history (up to 100 timeline events and 25 closing PRs)",
             ]
         );
         for line in github_part(&free).iter().chain(&github_part(&closed)) {
@@ -2498,15 +2769,15 @@ mod tests {
         assert_eq!(
             busy(vec![]),
             concat!(
-                "open; assigned to al; no PR found (only the last 100 timeline link events ",
-                "were read, so older mentions may be missing); taken: assigned to al"
+                "open; assigned to al; no PR found (incomplete PR history ",
+                "(up to 100 timeline events and 25 closing PRs)); taken: assigned to al"
             )
         );
         assert_eq!(
             busy(vec![pull(9, "merged", false, Some(false))]),
             concat!(
-                "open; assigned to al; PR org/project#9 merged (only the last 100 timeline link ",
-                "events were read, so older mentions may be missing); taken: assigned to al"
+                "open; assigned to al; PR org/project#9 merged (incomplete PR history ",
+                "(up to 100 timeline events and 25 closing PRs)); taken: assigned to al"
             )
         );
     }
@@ -2887,6 +3158,7 @@ mod tests {
                         .iter()
                         .map(|login| (*login).to_owned())
                         .collect(),
+                    first_at: None,
                     latest_at: (count > 0).then(|| "2026-12-16T07:00:00Z".parse().unwrap()),
                     truncated,
                 })),
@@ -2930,7 +3202,7 @@ mod tests {
                 "GitHub: available on GitHub",
                 "GitHub state: open",
                 "GitHub assignees: none",
-                "GitHub applicants: alice, bob (latest 2026-12-16T07:00:00Z) (only the last 20 comments were read)",
+                "GitHub applicants: alice, bob (latest 2026-12-16T07:00:00Z) (incomplete history, up to 20 recent comments via GraphQL)",
                 "GitHub PRs: none",
                 "GitHub disagrees with Wave: applicants on GitHub, none pending on Wave",
                 "GitHub as of: 2026-12-16T08:00:00Z",

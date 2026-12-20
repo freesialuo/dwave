@@ -2,6 +2,8 @@
 //! the issues the user applied to, found on GitHub (see
 //! [`wave_core::applied`]).
 
+mod reconcile;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Context, Result};
@@ -10,11 +12,11 @@ use serde_json::{json, Number, Value};
 use wave_core::{
     applied::{
         applicant_login, cached_comment_check, cancelled, parse_since, slot, status, summarize,
-        summarize_slots, validate_login, Application, AppliedClient, AppliedList, CommentCheck,
-        Slot, Window, COMMENT_BATCH,
+        summarize_slots, validate_login, Application, AppliedClient, AppliedList, ChangeScan,
+        CommentCheck, Slot, Window, COMMENT_BATCH,
     },
     config::parse_duration,
-    engine::{Freshness, WaveLookup},
+    engine::{Freshness, Refresh, WaveLookup},
     filter::{Bound, Filter},
     github::issue_reference,
     rollup::weighted_points,
@@ -146,10 +148,11 @@ impl Exclusion {
     }
 }
 
-struct SelectedWave {
-    program_id: String,
-    wave: Value,
-    fallback: Option<WaveLookup>,
+pub(crate) struct SelectedWave {
+    pub(crate) resolved: Refresh<Value>,
+    pub(crate) program_id: String,
+    pub(crate) wave: Value,
+    pub(crate) fallback: Option<WaveLookup>,
 }
 
 impl App<'_> {
@@ -169,9 +172,10 @@ impl App<'_> {
         }
         let mut warnings = Vec::new();
         let mut partial = false;
+        let recent = args.changes || args.reconcile;
         let selected = args
             .wave
-            .map(|wave| self.selected_wave(program, wave, &mut warnings, &mut partial))
+            .map(|wave| self.selected_wave(program, wave, recent, &mut warnings, &mut partial))
             .transpose()?;
         let wave = selected.as_ref().map(|selection| &selection.wave);
         let fallback = selected.as_ref().and_then(|selection| selection.fallback);
@@ -204,6 +208,18 @@ impl App<'_> {
                 );
             }
         }
+        let mut search_as_of = list.as_of.filter(|_| !partial && list.complete);
+        if recent
+            && freshness == Freshness::Offline
+            && Freshness::Default.allows_fetch(
+                search_as_of,
+                parse_duration(&self.config.github_ttl)?,
+                self.now,
+            )
+        {
+            search_as_of = None;
+            partial = true;
+        }
         // Reading the comments dates each application and drops issues
         // where the user only commented while someone else applied.
         let references: Vec<_> = list
@@ -221,6 +237,7 @@ impl App<'_> {
             match check {
                 CommentCheck::Applied(at) => app.applied_at = Some(at),
                 CommentCheck::NotApplied => continue,
+                CommentCheck::Unknown if recent => app.applied_at = None,
                 CommentCheck::Unknown => {}
             }
             if let Some(window) = &window {
@@ -241,9 +258,23 @@ impl App<'_> {
         let program_id = selected
             .as_ref()
             .map(|selection| selection.program_id.as_str());
-        let lookup =
+        let mut changes = args
+            .changes
+            .then(|| ChangeScan::new(!partial && undated == 0, search_as_of));
+        let mut reconciliation = wave
+            .filter(|_| args.reconcile)
+            .map(|wave| reconcile::Reconciliation::new(wave, &login, search_as_of.is_some()));
+        let lookup = if recent {
+            self.engine().issues_by_github_recent(
+                program,
+                program_id.context("application checks require --wave")?,
+                &references,
+                freshness,
+            )?
+        } else {
             self.engine()
-                .issues_by_github_detailed(program, program_id, &references, freshness)?;
+                .issues_by_github_detailed(program, program_id, &references, freshness)?
+        };
         warnings.extend(lookup.warnings);
         let mut counts = WaveLookupCounts::default();
         let mut points = PointTotals::default();
@@ -269,8 +300,20 @@ impl App<'_> {
             } else {
                 slot(&app, &login, issue)
             };
+            if let Some(scan) = &mut changes {
+                scan.observe(&app, &login, &detail, slot, list.assignees_verified(&app));
+            }
             let weighted = weighted_points(issue);
-            let bucket = point_bucket(&app, &login, issue, applicant, wave);
+            let bucket = if args.reconcile
+                && (search_as_of.is_none()
+                    || app.applied_at.is_none()
+                    || detail.fallback.is_some()
+                    || (issue["assignedApplicant"].is_null() && !list.assignees_verified(&app)))
+            {
+                None
+            } else {
+                point_bucket(&app, &login, issue, applicant, wave)
+            };
             points.add(bucket, issue, weighted);
             org_points
                 .entry(app.org().to_ascii_lowercase())
@@ -299,9 +342,19 @@ impl App<'_> {
             record["wave_lookup"] = to_json(detail.how)?;
             record["wave_fetched_at"] = to_json(detail.fetched_at)?;
             record["wave_refresh_fallback"] = to_json(detail.fallback)?;
+            if let Some(check) = &mut reconciliation {
+                check.observe(
+                    &app,
+                    issue,
+                    bucket,
+                    &mut record,
+                    list.assignees_verified(&app),
+                );
+            }
             rows.push((app, state, slot, record));
         }
         partial |= counts.skipped_budget + counts.error > 0;
+        partial |= args.reconcile && (counts.skipped_offline > 0 || undated > 0);
         warnings.extend(counts.warnings());
         if undated > 0 {
             warnings.push(format!(
@@ -355,20 +408,78 @@ impl App<'_> {
         }
         summary["window"] = to_json(window)?;
         summary["wave_lookup"] = counts.meta();
-        let records = rows.into_iter().map(|(.., record)| record).collect();
-        let mut report =
-            Report::new(View::Applied, Value::Array(records), list.as_of).program(program);
+        let mut report = if let Some(mut scan) = changes {
+            if args.github && search_as_of.is_some() {
+                scan.check_prs(
+                    &self.store,
+                    &self.github()?,
+                    freshness,
+                    parse_duration(&self.config.github_ttl)?,
+                    self.now,
+                    &mut warnings,
+                );
+            } else if search_as_of.is_some() {
+                scan.check_cached_statuses(&self.store, &self.github()?, self.now, &mut warnings);
+            }
+            let wave_number = wave
+                .and_then(|wave| wave["waveNumber"].as_u64())
+                .context("the selected wave has no wave number")?;
+            let check = scan.record(
+                &mut self.store,
+                program_id.context("--changes requires --wave")?,
+                wave_number,
+                &login,
+                slots.remaining,
+            )?;
+            summary["changes"] = json!({
+                "wave_number": wave_number, "seeded": check.seeded, "complete": check.complete,
+            });
+            if args.github {
+                let coverage = check.github.unwrap_or_default();
+                partial |= !coverage.complete;
+                summary["changes"]["complete"] = json!(check.complete && coverage.complete);
+                summary["changes"]["github"] = to_json(coverage)?;
+            }
+            if check.missing > 0 {
+                warnings.push(format!(
+                    "{} previously observed application(s) are missing. Their last observations are retained. Retry with --fresh. If they remain missing, use --db with a new path to start an independent baseline without changing this one",
+                    check.missing
+                ));
+            }
+            if !check.complete {
+                partial = true;
+                summary["slots"]["remaining"] = Value::Null;
+                warnings.push("Application changes are incomplete. Missing, stale or uncertain evidence cannot establish a release. Retry with --fresh to check again".into());
+            }
+            let changed = !check.events.is_empty();
+            let mut report = Report::new(
+                View::ApplicationChanges,
+                Value::Array(check.events),
+                list.as_of,
+            );
+            report.changed = changed;
+            report.failed_check = partial;
+            report
+        } else if let Some(check) = reconciliation {
+            summary["reconciliation"] = check.summary();
+            let records = rows.into_iter().map(|(.., record)| record).collect();
+            Report::new(View::Reconcile, Value::Array(records), list.as_of)
+        } else {
+            let records = rows.into_iter().map(|(.., record)| record).collect();
+            Report::new(View::Applied, Value::Array(records), list.as_of)
+        };
         report.meta.applications = Some(summary);
         report.meta.warnings = warnings;
         report.meta.partial = partial;
-        Ok(report)
+        Ok(report.program(program))
     }
 
     /// The selected wave supplies both the application window and the reward identity.
-    fn selected_wave(
+    pub(crate) fn selected_wave(
         &mut self,
         program: &str,
         wave: WaveSelector,
+        require_recent: bool,
         warnings: &mut Vec<String>,
         partial: &mut bool,
     ) -> Result<SelectedWave> {
@@ -394,7 +505,7 @@ impl App<'_> {
                     return Err(error);
                 }
                 warnings.push(format!(
-                    "Wave schedule refresh failed ({error:#}). Showing cached applications only"
+                    "Wave schedule refresh failed ({error:#}). Using the cached schedule"
                 ));
                 fallback = Some(WaveLookup::Error);
                 *partial = true;
@@ -405,7 +516,22 @@ impl App<'_> {
         if freshness == Freshness::Fresh && (resolved.partial || waves.partial) {
             fallback = Some(WaveLookup::SkippedBudget);
         }
-        warnings.extend(resolved.warnings);
+        if require_recent
+            && freshness == Freshness::Offline
+            && (Freshness::Default.allows_fetch(
+                resolved.as_of,
+                self.engine_config.program_ttl,
+                now,
+            ) || Freshness::Default.allows_fetch(
+                waves.as_of,
+                self.engine_config.waves_ttl,
+                now,
+            ))
+        {
+            *partial = true;
+            fallback = Some(WaveLookup::SkippedOffline);
+        }
+        warnings.extend(resolved.warnings.iter().cloned());
         warnings.extend(waves.warnings);
         *partial |= resolved.partial || waves.partial;
         let selected = match wave {
@@ -425,6 +551,7 @@ impl App<'_> {
                 }),
         }?;
         Ok(SelectedWave {
+            resolved,
             program_id,
             wave: selected,
             fallback,
@@ -726,13 +853,12 @@ enum PointBucket {
     Pending,
 }
 
-fn point_bucket(
+fn point_owner(
     app: &Application,
     login: &str,
     issue: &Value,
     applicant: Option<&str>,
-    selected: Option<&Value>,
-) -> Option<PointBucket> {
+) -> Option<bool> {
     // A Wave applicant takes precedence over possibly stale GitHub assignments.
     // Without one, require a sole GitHub assignee and no conflicting Wave mirror.
     let mine = if !issue["assignedApplicant"].is_null() {
@@ -758,6 +884,17 @@ fn point_bucket(
             return None;
         }
     };
+    Some(mine)
+}
+
+fn point_bucket(
+    app: &Application,
+    login: &str,
+    issue: &Value,
+    applicant: Option<&str>,
+    selected: Option<&Value>,
+) -> Option<PointBucket> {
+    let mine = point_owner(app, login, issue, applicant)?;
     if !issue["pointsEarned"].is_null() {
         if selected.is_some_and(|wave| resolved_elsewhere(&issue["resolvedInWave"], wave)) {
             return None;

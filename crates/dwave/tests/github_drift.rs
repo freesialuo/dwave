@@ -120,6 +120,7 @@ fn applied(applicants: &[&str], latest: &str) -> GhIssueStatus {
         applications: Some(Box::new(GhApplications {
             count: applicants.len() as u64,
             applicants: applicants.iter().map(|login| (*login).to_owned()).collect(),
+            first_at: None,
             latest_at: Some(latest.parse::<DateTime<Utc>>().unwrap()),
             truncated: false,
         })),
