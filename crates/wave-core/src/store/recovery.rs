@@ -4,7 +4,7 @@ use super::{ScopeState, Store, MIGRATIONS};
 use crate::watch::Snapshot;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::types::ValueRef;
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -312,7 +312,7 @@ fn valid_text(table: &str, name: &str, text: &str, row: &Row<'_>) -> bool {
 
 // Borrow cells only after checking their storage class and text encoding.
 // SQLite integrity_check alone does not catch invalid JSON or timestamps.
-fn values<'a>(table: &str, columns: &[Column], row: &'a Row<'_>) -> Option<Vec<ToSqlOutput<'a>>> {
+fn values<'a>(table: &str, columns: &[Column], row: &'a Row<'_>) -> Option<Vec<ValueRef<'a>>> {
     columns
         .iter()
         .enumerate()
@@ -332,7 +332,7 @@ fn values<'a>(table: &str, columns: &[Column], row: &'a Row<'_>) -> Option<Vec<T
                 }
                 _ => false,
             };
-            valid.then_some(ToSqlOutput::Borrowed(value))
+            valid.then_some(value)
         })
         .collect()
 }
