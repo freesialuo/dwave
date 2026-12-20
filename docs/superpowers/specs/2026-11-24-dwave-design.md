@@ -1,5 +1,7 @@
 # dwave — Drips Wave issue tracker CLI (design)
 
+> Note (2026-12-20): This is the original design snapshot, kept for history. The implementation differs in places (for example, the library interface is synchronous, not `async`). The [README](../../../README.md), the [user guide](../../README.md) and `dwave --help` describe the behavior of 0.8.0.
+
 Status: draft for approval · 2026-11-24
 
 ## 1. Intent
