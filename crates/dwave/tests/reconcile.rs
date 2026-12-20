@@ -45,8 +45,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "reconcile-{}-{}",
+            "reconcile-{}-{:?}-{}",
             std::process::id(),
+            std::thread::current().id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
         fs::create_dir_all(&root).unwrap();
