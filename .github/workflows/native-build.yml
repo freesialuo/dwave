@@ -82,24 +82,18 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-
+          # Bump the version prefix when a change alters what target/ holds.
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}
+          # Pull requests fall back to the newest cache for this compiler. Runs
+          # that save take an exact match only, so a Cargo.lock change saves a
+          # fresh target/ instead of piling new dependency builds onto old ones.
+          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('cargo-v2-{0}-{1}-{2}-', runner.os, runner.arch, steps.rust.outputs.rustc) || '' }}
+      # Integration tests use CARGO_BIN_EXE_dwave, so this also builds the debug
+      # target/debug/dwave binary that the npm smoke test below packs. A separate
+      # `cargo build` would recompile rusqlite, wave-core, and dwave without the
+      # dev-only rusqlite `hooks` feature, costing 6-15 s per platform.
       - name: Run fixture-based tests
         run: cargo +stable test --locked --workspace --no-fail-fast
-      - name: Build binary
-        if: ${{ !inputs.release }}
-        run: cargo +stable build --locked -p dwave --bin dwave
-      - name: Save Cargo cache
-        if: ${{ env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo +stable build --locked --release -p dwave --bin dwave
@@ -131,6 +125,32 @@ jobs:
           & $command unknown-command 2>$null
           if ($LASTEXITCODE -ne 2) { throw "Expected CLI usage exit 2, got $LASTEXITCODE" }
           exit 0
+      # Workspace crates rebuild on every run (checkout gives their sources new
+      # timestamps), so caching their test binaries only slows the restore.
+      - name: Drop workspace build output before caching
+        if: ${{ env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          $paths = @(
+            'target/debug/build/dwave', 'target/debug/build/wave-core',
+            'target/debug/deps/dwave-*', 'target/debug/deps/libdwave-*',
+            'target/debug/deps/wave_core-*', 'target/debug/deps/libwave_core-*',
+            'target/debug/.fingerprint/dwave-*', 'target/debug/.fingerprint/wave-core-*',
+            'target/debug/dwave', 'target/debug/dwave.*'
+          )
+          Remove-Item -Path $paths -Recurse -Force -ErrorAction SilentlyContinue
+          # Log the size that gets cached, to spot growth in later runs.
+          Get-ChildItem -Recurse -File target | Measure-Object -Sum Length |
+            ForEach-Object { "target/ after cleanup: {0:N0} MB in {1} files" -f ($_.Sum / 1MB), $_.Count }
+      - name: Save Cargo cache
+        if: ${{ env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Upload verified native binary
         if: ${{ inputs.release }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
