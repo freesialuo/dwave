@@ -4,19 +4,85 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  RUST_BACKTRACE: 1
+  RUST_LIB_BACKTRACE: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect docs-only changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.detect.outputs.rust }}
+    steps:
+      - name: Classify changed files
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        # Any doubt (other events, API errors, truncated or unexpected lists)
+        # means a full run. This step must never fail: the required checks
+        # depend on it.
+        run: |
+          rust=true
+          classify() { # <path> <status>
+            case "$1" in
+              # Shipped in the npm package: editing is docs-only, removing is not.
+              README.md|LICENSE-*) [ "$2" != removed ] || rust=true ;;
+              *.md|docs/*|skills/*) ;;
+              *) rust=true ;;
+            esac
+          }
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$PR_NUMBER" ]; then
+            # @tsv escapes tabs and newlines, so each file is exactly one line.
+            if files=$(gh api --paginate "repos/$REPOSITORY/pulls/$PR_NUMBER/files" \
+                --jq '.[] | [.status, .filename, (.previous_filename // "")] | @tsv'); then
+              count=$(printf '%s' "$files" | grep -c '' || true)
+              # The API lists at most 3000 files; compare against the PR total.
+              if [ -n "$files" ] && [ "$count" = "$PR_CHANGED_FILES" ] && [ "$count" -lt 3000 ]; then
+                rust=false
+                while IFS=$'\t' read -r status name previous; do
+                  classify "$name" "$status"
+                  # A rename also removes its old path.
+                  if [ -n "$previous" ]; then classify "$previous" removed; fi
+                done <<< "$files"
+              fi
+            fi
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "Rust and package checks needed: $rust" >> "$GITHUB_STEP_SUMMARY"
+
   quality:
     name: Format, lint, and release checks
+    needs: changes
+    # Run even if `changes` failed (its empty output means a full run), so
+    # the required check always reports.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      RUN_RUST: ${{ needs.changes.outputs.rust != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,10 +95,20 @@ jobs:
       - name: Test release decisions offline
         run: node --test scripts/npm-release.test.mjs
       - name: Install Rust tools
+        if: ${{ env.RUN_RUST == 'true' }}
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
-      - run: cargo +stable fmt --all --check
-      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - if: ${{ env.RUN_RUST == 'true' }}
+        run: cargo +stable fmt --all --check
+      - if: ${{ env.RUN_RUST == 'true' }}
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Skip Rust checks for a docs-only change
+        if: ${{ env.RUN_RUST != 'true' }}
+        run: echo 'Docs-only change; skipped rustfmt and clippy.' >> "$GITHUB_STEP_SUMMARY"
 
   native:
     name: Native tests and npm smoke
+    needs: changes
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/native-build.yml
+    with:
+      skip-rust: ${{ needs.changes.outputs.rust == 'false' }}
