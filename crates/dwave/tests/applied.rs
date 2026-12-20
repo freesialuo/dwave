@@ -96,7 +96,7 @@ fn wave_row(number: u64) -> Value {
 
 impl WaveSource for Source {
     fn program(&self, slug: &str) -> anyhow::Result<Program> {
-        Ok(json!({ "id": "stellar-id", "slug": slug }))
+        Ok(json!({ "id": format!("{slug}-id"), "slug": slug }))
     }
 
     fn waves(&self, _: &str, _: u32) -> anyhow::Result<Vec<Wave>> {
@@ -486,6 +486,592 @@ fn cache_current_wave(store: &mut Store, now: DateTime<Utc>) {
     Engine::new(store, &source, EngineConfig::default())
         .waves("stellar-id", Freshness::Fresh)
         .unwrap();
+}
+
+fn change_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    let mut store = fixture.store();
+    Engine::new(&mut store, &Source::default(), EngineConfig::default())
+        .program("stellar", Freshness::Default)
+        .unwrap();
+    cache_current_wave(&mut store, Utc::now());
+    fixture
+}
+
+fn search(fixture: &Fixture, login: &str, numbers: &[u64]) {
+    search_with_owner(fixture, login, numbers, &[]);
+}
+
+fn search_with_owner(fixture: &Fixture, login: &str, numbers: &[u64], first_owner: &[&str]) {
+    let now = Utc::now();
+    let store = fixture.store();
+    let mut rows = Vec::new();
+    for &number in numbers {
+        let owners = if number == 1 { first_owner } else { &[] };
+        rows.push(application("org/project", number, "open", owners));
+        cache_comment_check(&store, login, "org/project", number, Some(now), now).unwrap();
+    }
+    cache_applications(&store, login, &rows, now).unwrap();
+}
+
+fn observe(fixture: &Fixture, number: u64, owner: Value, excluded: Value) {
+    let mut issue = wave_row(number);
+    issue["assignedApplicant"] = owner;
+    issue["excludedFromPendingApplicationLimit"] = excluded;
+    fixture.store().upsert_issue(&issue, Utc::now()).unwrap();
+}
+
+fn changes(fixture: &Fixture, login: &str, wave: &str, code: i32) -> Value {
+    envelope(
+        &fixture.run(&[
+            "--offline",
+            "--json",
+            "applied",
+            "--user",
+            login,
+            "--wave",
+            wave,
+            "--changes",
+        ]),
+        code,
+    )
+}
+
+#[test]
+fn changes_track_assignments_and_slots_independently_and_only_once() {
+    let fixture = change_fixture("application-changes");
+    assert_eq!(
+        fixture
+            .run(&["--offline", "applied", "--changes"])
+            .status
+            .code(),
+        Some(2)
+    );
+    search(&fixture, LOGIN, &[1]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    let first = changes(&fixture, LOGIN, "current", 0);
+    assert_eq!(first["data"], json!([]));
+    assert_eq!(
+        first["meta"]["applications"]["changes"],
+        json!({"wave_number":12, "seeded":true, "complete":true})
+    );
+    assert_eq!(first["meta"]["applications"]["slots"]["remaining"], 14);
+
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    search_with_owner(&fixture, LOGIN, &[1], &[LOGIN]);
+    // An ordinary listing must never consume a change.
+    envelope(
+        &fixture.run(&[
+            "--offline",
+            "--json",
+            "applied",
+            "--wave",
+            "current",
+            "--user",
+            LOGIN,
+        ]),
+        0,
+    );
+    let mine = changes(&fixture, &LOGIN.to_ascii_uppercase(), "12", 10);
+    assert_eq!(
+        mine["data"],
+        json!([{
+            "type":"assigned_to_you", "from":"unassigned", "to":"mine", "slot_reason":"assigned",
+            "repo":"org/project", "number":1, "url":"https://github.com/org/project/issues/1"
+        }])
+    );
+    assert_eq!(changes(&fixture, LOGIN, "current", 0)["data"], json!([]));
+
+    observe(&fixture, 1, json!("someone"), json!(false));
+    search_with_owner(&fixture, LOGIN, &[1], &["someone"]);
+    let out = fixture.run(&[
+        "--offline",
+        "--ndjson",
+        "applied",
+        "--wave",
+        "12",
+        "--user",
+        LOGIN,
+        "--changes",
+    ]);
+    assert_eq!(out.status.code(), Some(10));
+    let events: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["meta"]["requests"], 0);
+            assert_eq!(row["data"].as_array().unwrap().len(), 1);
+            row["data"][0].clone()
+        })
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["type"], "assigned_elsewhere");
+    assert_eq!(events[1]["type"], "slot_released");
+    assert_eq!(
+        events[2],
+        json!({"type":"remaining_changed","from":14,"to":15})
+    );
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+    observe(&fixture, 1, Value::Null, json!(false));
+    search(&fixture, LOGIN, &[1]);
+    let again = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(again["data"][0]["type"], "unassigned");
+    assert_eq!(again["data"][1]["type"], "slot_occupied");
+    assert_eq!(again["data"][2]["to"], 14);
+    assert!(fixture.store().watchlist().unwrap().is_empty());
+}
+
+#[test]
+fn change_baselines_survive_missing_and_ambiguous_evidence() {
+    let fixture = change_fixture("application-changes-partial");
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    let early = changes(&fixture, LOGIN, "current", 1);
+    assert_eq!(early["meta"]["applications"]["changes"]["seeded"], false);
+    observe(&fixture, 2, Value::Null, json!(false));
+    assert_eq!(
+        changes(&fixture, LOGIN, "12", 0)["meta"]["applications"]["changes"]["seeded"],
+        true
+    );
+
+    search(&fixture, LOGIN, &[1]);
+    let missing = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(missing["data"], json!([]));
+    assert!(missing["meta"]["warnings"].to_string().contains("--db"));
+    assert!(missing["meta"]["applications"]["slots"]["remaining"].is_null());
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 2, json!({"id":"opaque"}), json!(true));
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    let mut conflict = wave_row(2);
+    conflict["assignedApplicant"] = json!(LOGIN);
+    conflict["assignees"] = json!(["someone"]);
+    conflict["state"] = json!("closed");
+    fixture.store().upsert_issue(&conflict, Utc::now()).unwrap();
+    observe(&fixture, 1, json!(LOGIN), Value::Null);
+    search_with_owner(&fixture, LOGIN, &[1, 2], &[LOGIN]);
+    let partial = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(partial["meta"]["partial"], true);
+    assert_eq!(partial["data"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["data"][0]["type"], "assigned_to_you");
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+
+    observe(&fixture, 1, json!(LOGIN), json!(true));
+    observe(&fixture, 2, Value::Null, json!(false));
+    let recovered = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(recovered["data"].as_array().unwrap().len(), 2);
+    assert_eq!(recovered["data"][0]["type"], "slot_released");
+    assert_eq!(
+        recovered["data"][1],
+        json!({"type":"remaining_changed","from":13,"to":14})
+    );
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+}
+
+#[test]
+fn one_sided_assignment_or_closure_cannot_establish_a_release() {
+    let fixture = change_fixture("application-changes-disagreement");
+    search(&fixture, LOGIN, &[1]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    changes(&fixture, LOGIN, "12", 0);
+    let unchanged = || {
+        let out = changes(&fixture, LOGIN, "12", 1);
+        assert_eq!(out["data"], json!([]));
+        assert!(out["meta"]["applications"]["slots"]["remaining"].is_null());
+    };
+    observe(&fixture, 1, json!("someone"), json!(false));
+    unchanged();
+    search_with_owner(&fixture, LOGIN, &[1], &["different"]);
+    unchanged();
+    observe(&fixture, 1, Value::Null, json!(false));
+    unchanged();
+    let closed = application("org/project", 1, "closed", &[]);
+    cache_applications(&fixture.store(), LOGIN, &[closed], Utc::now()).unwrap();
+    unchanged();
+    let mut issue = wave_row(1);
+    issue["state"] = json!("closed");
+    fixture.store().upsert_issue(&issue, Utc::now()).unwrap();
+    search(&fixture, LOGIN, &[1]);
+    unchanged();
+    search_with_owner(&fixture, LOGIN, &[1], &["someone"]);
+    observe(&fixture, 1, json!("someone"), json!(false));
+    let out = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(out["data"][0]["type"], "assigned_elsewhere");
+    assert_eq!(out["data"][1]["type"], "slot_released");
+    assert_eq!(out["data"][2]["type"], "remaining_changed");
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+}
+
+#[test]
+fn first_reliable_occupancy_after_a_gap_is_not_a_confirmed_transition() {
+    let fixture = change_fixture("application-changes-first-occupied");
+    search(&fixture, LOGIN, &[]);
+    changes(&fixture, LOGIN, "12", 0);
+    search(&fixture, LOGIN, &[1]);
+    observe(&fixture, 1, Value::Null, Value::Null);
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    observe(&fixture, 1, Value::Null, json!(false));
+    let out = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(out["data"][0]["type"], "first_observed_occupied");
+    assert_eq!(out["data"][0]["from"], Value::Null);
+    assert_eq!(out["data"][1]["type"], "remaining_changed");
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+}
+
+#[test]
+fn unassignment_requires_an_explicitly_empty_wave_mirror() {
+    let fixture = change_fixture("application-changes-unassigned");
+    search_with_owner(&fixture, LOGIN, &[1], &[LOGIN]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    changes(&fixture, LOGIN, "12", 0);
+    search(&fixture, LOGIN, &[1]);
+    let mut issue = wave_row(1);
+    issue["assignees"] = Value::Null;
+    issue["excludedFromPendingApplicationLimit"] = json!(true);
+    fixture.store().upsert_issue(&issue, Utc::now()).unwrap();
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    observe(&fixture, 1, Value::Null, json!(false));
+    let events = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(events["data"].as_array().unwrap().len(), 1);
+    assert_eq!(events["data"][0]["type"], "unassigned");
+    assert_eq!(events["data"][0]["from"], "mine");
+}
+
+#[test]
+fn partial_pr_checks_seed_and_recover_each_issue_independently() {
+    use wave_core::github::{cache_status, GhIssueStatus, GhPr};
+    let fixture = change_fixture("application-pr-recovery");
+    search(&fixture, LOGIN, &[1, 2]);
+    for n in [1, 2] {
+        observe(&fixture, n, Value::Null, json!(false));
+    }
+    let run = |code| {
+        envelope(
+            &fixture.run(&[
+                "--offline",
+                "--json",
+                "applied",
+                "--wave",
+                "12",
+                "--user",
+                LOGIN,
+                "--changes",
+                "--github",
+            ]),
+            code,
+        )
+    };
+    let save = |n, state: &str, truncated, owners: Vec<String>| {
+        let pr = GhPr::new(
+            format!("https://github.com/org/project/pull/1{n}"),
+            state,
+            false,
+            Some(true),
+        );
+        let mut status = GhIssueStatus::new("org/project", "open", owners, [pr]);
+        status.truncated = truncated;
+        cache_status(
+            &fixture.store(),
+            "org/project",
+            n,
+            Some(&status),
+            Utc::now(),
+        )
+        .unwrap();
+    };
+    save(1, "open", false, vec![]);
+    save(2, "open", true, vec![]);
+    assert_eq!(
+        run(1)["meta"]["applications"]["changes"]["github"]["seeded"],
+        true
+    );
+    save(1, "closed", false, vec![]);
+    let partial = run(10);
+    assert_eq!(partial["meta"]["partial"], true);
+    assert_eq!(partial["data"][0]["number"], 1);
+    assert_eq!(partial["data"][0]["type"], "pr_state_changed");
+    save(2, "closed", false, vec![]);
+    assert_eq!(run(0)["data"], json!([]));
+    save(2, "open", false, vec![]);
+    assert_eq!(run(10)["data"][0]["number"], 2);
+    assert_eq!(run(0)["data"], json!([]));
+
+    // A newer status contradicts both search and Wave: no release yet.
+    search_with_owner(&fixture, LOGIN, &[1, 2], &["someone"]);
+    observe(&fixture, 1, json!("someone"), json!(false));
+    save(1, "closed", false, vec![]);
+    assert_eq!(run(1)["data"], json!([]));
+    // Turning off PR events does not resolve the ownership conflict.
+    let plain = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(plain["data"], json!([]));
+    assert!(plain["meta"]["applications"]["slots"]["remaining"].is_null());
+    assert!(plain["meta"]["applications"]["changes"]
+        .get("github")
+        .is_none());
+    save(1, "closed", false, vec!["someone".into()]);
+    assert_eq!(run(10)["data"][1]["type"], "slot_released");
+    assert_eq!(run(0)["data"], json!([]));
+}
+
+#[test]
+fn github_link_and_state_changes_are_opt_in_and_preserve_unknowns() {
+    use wave_core::github::{cache_status, GhIssueStatus, GhPr};
+    let fixture = change_fixture("application-changes-prs");
+    search_with_owner(&fixture, LOGIN, &[1], &[LOGIN]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    let run = |code| {
+        envelope(
+            &fixture.run(&[
+                "--offline",
+                "--json",
+                "applied",
+                "--wave",
+                "current",
+                "--user",
+                LOGIN,
+                "--changes",
+                "--github",
+            ]),
+            code,
+        )
+    };
+    let plain = changes(&fixture, LOGIN, "12", 0);
+    assert!(plain["meta"]["applications"]["changes"]
+        .get("github")
+        .is_none());
+    let missing = run(1);
+    assert_eq!(
+        missing["meta"]["applications"]["changes"]["github"]["unknown"],
+        1
+    );
+    let url = "https://github.com/org/project/pull/12";
+    let second = "https://github.com/elsewhere/other/pull/87";
+    let save = |prs: Vec<GhPr>, truncated, at| {
+        let mut status = GhIssueStatus::new("org/project", "open", [LOGIN.into()], prs);
+        status.truncated = truncated;
+        cache_status(&fixture.store(), "org/project", 1, Some(&status), at).unwrap();
+    };
+    let open = GhPr::new(url, "open", false, Some(false));
+    save(vec![open.clone()], false, Utc::now() - TimeDelta::hours(2));
+    assert_eq!(
+        run(1)["meta"]["applications"]["changes"]["github"]["seeded"],
+        false
+    );
+    save(vec![open.clone()], false, Utc::now());
+    let seeded = run(0);
+    assert_eq!(
+        seeded["meta"]["applications"]["changes"]["github"],
+        json!({
+            "checked":1, "seeded":true, "complete":true, "unknown":0, "truncated":0
+        })
+    );
+    assert_eq!(seeded["data"], json!([]));
+
+    let mention = GhPr::new(second, "merged", false, Some(false));
+    save(vec![open, mention.clone()], false, Utc::now());
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+    let linked = run(10);
+    assert_eq!(
+        linked["data"],
+        json!([{
+            "type":"pr_linked", "url":second, "repo":"org/project", "number":1,
+            "state":"merged", "relation":"mention", "from":null, "to":"mention",
+        }])
+    );
+    assert_eq!(run(0)["data"], json!([]));
+    let merged = GhPr::new(url, "merged", false, Some(true));
+    save(vec![merged.clone()], true, Utc::now());
+    let truncated = run(1);
+    assert_eq!(
+        truncated["meta"]["applications"]["changes"]["github"]["truncated"],
+        1
+    );
+    assert_eq!(truncated["data"], json!([]));
+    save(
+        vec![GhPr::new(url, "unknown", false, None)],
+        false,
+        Utc::now(),
+    );
+    let unknown = run(1);
+    assert_eq!(
+        unknown["meta"]["applications"]["changes"]["github"]["unknown"],
+        1
+    );
+    assert_eq!(unknown["data"], json!([]));
+    save(vec![merged, mention], false, Utc::now());
+    let confirmed = run(10);
+    assert_eq!(confirmed["data"].as_array().unwrap().len(), 2);
+    assert_eq!(confirmed["data"][0]["type"], "pr_relation_changed");
+    assert_eq!(confirmed["data"][0]["from"], "mention");
+    assert_eq!(confirmed["data"][0]["to"], "closing");
+    assert_eq!(confirmed["data"][1]["type"], "pr_state_changed");
+    assert_eq!(confirmed["data"][1]["from"], "open");
+    assert_eq!(confirmed["data"][1]["to"], "merged");
+    assert_eq!(confirmed["data"][1]["url"], url);
+    assert_eq!(run(0)["data"], json!([]));
+}
+
+#[test]
+fn changes_require_recent_program_schedule_and_absence_evidence() {
+    let fixture = change_fixture("application-changes-expired-metadata");
+    let config = fixture.root.join("config.toml");
+    search(&fixture, LOGIN, &[1, 6]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    let missing = Engine::new(
+        &mut fixture.store(),
+        &Source::default(),
+        EngineConfig::default(),
+    )
+    .issues_by_github("stellar", &[("org/project".into(), 6)], Freshness::Default)
+    .unwrap();
+    assert_eq!(missing.results[0].0, WaveLookup::NotInWave);
+    for key in ["program_ttl", "waves_ttl", "listing_ttl"] {
+        fs::write(&config, format!("{key} = '0s'")).unwrap();
+        let expired = changes(&fixture, LOGIN, "current", 1);
+        assert_eq!(expired["meta"]["applications"]["changes"]["seeded"], false);
+        assert!(expired["meta"]["applications"]["slots"]["remaining"].is_null());
+    }
+    fs::write(&config, "").unwrap();
+    let seed = changes(&fixture, LOGIN, "current", 0);
+    assert_eq!(seed["meta"]["applications"]["changes"]["seeded"], true);
+    observe(&fixture, 1, json!(LOGIN), json!(true));
+    search_with_owner(&fixture, LOGIN, &[1, 6], &[LOGIN]);
+    for key in ["program_ttl", "waves_ttl"] {
+        fs::write(&config, format!("{key} = '0s'")).unwrap();
+        assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    }
+    fs::write(&config, "").unwrap();
+    let reliable = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(reliable["data"][0]["type"], "assigned_to_you");
+    assert_eq!(reliable["data"][1]["type"], "slot_released");
+    assert_eq!(reliable["data"][2]["type"], "remaining_changed");
+}
+
+#[test]
+fn change_lookups_refresh_only_expired_records_and_respect_the_budget() {
+    let mut store = Store::memory().unwrap();
+    let now = Utc::now();
+    store
+        .upsert_issue(&wave_row(1), now - TimeDelta::hours(1))
+        .unwrap();
+    store.upsert_issue(&wave_row(2), now).unwrap();
+    let refs = [("org/project".to_owned(), 1), ("org/project".to_owned(), 2)];
+    let source = Source::default();
+    let mut engine = Engine::new(
+        &mut store,
+        &source,
+        EngineConfig {
+            max_requests: 0,
+            ..EngineConfig::default()
+        },
+    );
+    let results = engine
+        .issues_by_github_recent("stellar", "stellar-id", &refs, Freshness::Default)
+        .unwrap()
+        .results;
+    assert_eq!(results[0].fallback, Some(WaveLookup::SkippedBudget));
+    assert_eq!(results[1].fallback, None);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let results = engine
+        .issues_by_github_recent("stellar", "stellar-id", &refs, Freshness::Default)
+        .unwrap()
+        .results;
+    assert_eq!(results[0].how, WaveLookup::Fetched);
+    assert_eq!(results[1].how, WaveLookup::Cached);
+}
+
+#[test]
+fn changes_after_an_empty_seed_are_specific_to_the_program() {
+    let fixture = change_fixture("application-changes-program");
+    search(&fixture, LOGIN, &[]);
+    let empty = changes(&fixture, LOGIN, "current", 0);
+    assert_eq!(empty["meta"]["applications"]["changes"]["seeded"], true);
+    search_with_owner(&fixture, LOGIN, &[1], &[LOGIN]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+
+    let now = Utc::now();
+    let mut store = fixture.store();
+    let source = Source {
+        active: Some(json!({
+            "waveNumber":12,"status":"active","startDate":now - TimeDelta::days(1),
+            "endDate":now + TimeDelta::days(1)
+        })),
+    };
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    engine.program("example", Freshness::Default).unwrap();
+    engine.waves("example-id", Freshness::Default).unwrap();
+    let mut issue = wave_row(1);
+    issue["id"] = json!("other-program-issue");
+    issue["waveProgramId"] = json!("example-id");
+    issue["assignedApplicant"] = json!(LOGIN);
+    issue["excludedFromPendingApplicationLimit"] = json!(false);
+    store.upsert_issue(&issue, now).unwrap();
+    drop(store);
+    let other = envelope(
+        &fixture.run(&[
+            "--program",
+            "example",
+            "--offline",
+            "--json",
+            "applied",
+            "--wave",
+            "12",
+            "--changes",
+            "--user",
+            LOGIN,
+        ]),
+        0,
+    );
+    assert_eq!(other["meta"]["applications"]["changes"]["seeded"], true);
+    let assigned = changes(&fixture, LOGIN, "current", 10);
+    assert_eq!(assigned["data"][0]["type"], "assigned_to_you");
+    assert!(assigned["data"][0]["from"].is_null());
+    assert_eq!(
+        assigned["data"][1],
+        json!({"type":"remaining_changed","from":15,"to":14})
+    );
+}
+
+#[test]
+fn stale_read_cannot_seed_or_release_and_account_and_wave_are_independent() {
+    let fixture = change_fixture("application-changes-stale");
+    search(&fixture, LOGIN, &[1]);
+    let mut issue = wave_row(1);
+    issue["excludedFromPendingApplicationLimit"] = json!(false);
+    let old = Utc::now() - TimeDelta::hours(1);
+    fixture.store().upsert_issue(&issue, old).unwrap();
+    let stale = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(stale["meta"]["applications"]["changes"]["seeded"], false);
+    observe(&fixture, 1, Value::Null, json!(false));
+    changes(&fixture, LOGIN, "12", 0);
+    // An expired search cannot be combined with a newer Wave release.
+    observe(&fixture, 1, json!(LOGIN), json!(true));
+    search_with_owner(&fixture, LOGIN, &[1], &[LOGIN]);
+    let config = fixture.root.join("config.toml");
+    fs::write(&config, "github_ttl = '0s'").unwrap();
+    let fallback = changes(&fixture, LOGIN, "current", 1);
+    assert_eq!(fallback["data"], json!([]));
+    fs::write(&config, "").unwrap();
+    search_with_owner(&fixture, "another", &[1], &[LOGIN]);
+    let other = changes(&fixture, "another", "12", 0);
+    assert_eq!(other["meta"]["applications"]["changes"]["seeded"], true);
+    let mine = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(mine["data"][0]["type"], "assigned_to_you");
+    assert_eq!(mine["data"][1]["type"], "slot_released");
+
+    let now = Utc::now();
+    let source = Source {
+        active: Some(json!({
+            "waveNumber":13,"status":"active","startDate":now - TimeDelta::days(1),
+            "endDate":now + TimeDelta::days(1)
+        })),
+    };
+    Engine::new(&mut fixture.store(), &source, EngineConfig::default())
+        .waves("stellar-id", Freshness::Fresh)
+        .unwrap();
+    let next = changes(&fixture, LOGIN, "current", 0);
+    assert_eq!(next["meta"]["applications"]["changes"]["wave_number"], 13);
+    assert_eq!(next["meta"]["applications"]["changes"]["seeded"], true);
 }
 
 #[test]
@@ -982,6 +1568,7 @@ fn a_github_check_supplies_the_applicants_without_reading_comments() {
         status.applications = Some(Box::new(GhApplications {
             count: applicants.len() as u64,
             applicants,
+            first_at: None,
             latest_at: None,
             truncated: false,
         }));

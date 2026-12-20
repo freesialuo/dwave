@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod recovery;
+pub use recovery::{doctor, rebuild, CacheStatus, DoctorReport, RebuildReport};
+
 const SCHEMA: &str = "
 CREATE TABLE programs (
     slug TEXT PRIMARY KEY NOT NULL,
@@ -120,7 +123,22 @@ CREATE TABLE repo_listings (
     fetched_at INTEGER NOT NULL
 );";
 
-const MIGRATIONS: &[&str] = &[SCHEMA, DISCOVERY_RESULTS, WATCH_OBSERVATIONS, REPO_LISTINGS];
+const APPLIED_BASELINES: &str = "
+CREATE TABLE applied_baselines (
+    program_id TEXT NOT NULL,
+    wave_number INTEGER NOT NULL,
+    login TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (program_id, wave_number, login)
+);";
+
+const MIGRATIONS: &[&str] = &[
+    SCHEMA,
+    DISCOVERY_RESULTS,
+    WATCH_OBSERVATIONS,
+    REPO_LISTINGS,
+    APPLIED_BASELINES,
+];
 
 pub struct Store {
     pub(crate) conn: Connection,

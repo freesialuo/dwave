@@ -3213,3 +3213,135 @@ fn explain_group_by_reports_whole_set_cost_and_cache_state() {
     assert_eq!(sync["data"]["all"], false);
     assert_eq!(sync["data"]["next_sync"], "none");
 }
+
+#[test]
+fn cache_commands_inspect_without_initializing_and_rebuild_only_to_new_files() {
+    let fixture = Fixture::new("doctor");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let source = fixture.root.join("cache.db");
+    let diagnose = || fixture.run(&["--offline", "--json", "cache", "doctor"]);
+    assert_eq!(envelope(&diagnose(), 1)["data"]["status"], "missing");
+    assert!(!source.exists());
+    fixture.write_issue(3);
+    let before = fs::read(&source).unwrap();
+    assert_eq!(envelope(&diagnose(), 0)["data"]["status"], "healthy");
+    let rebuild = || fixture.run(&["cache", "rebuild", "--to", "new.db", "--ndjson"]);
+    let report = envelope(&rebuild(), 0);
+    assert_eq!(report["meta"]["partial"], false);
+    assert_eq!(fs::read(&source).unwrap(), before);
+    let copy = fixture.root.join("new.db");
+    let rebuilt = fs::read(&copy).unwrap();
+    assert_status(&rebuild(), 1);
+    assert_eq!(fs::read(&copy).unwrap(), rebuilt);
+    assert_eq!(
+        envelope(
+            &fixture.run(&["--db", "new.db", "--json", "cache", "doctor"]),
+            0
+        )["data"]["status"],
+        "healthy"
+    );
+    fs::write(&source, b"damaged fixture").unwrap();
+    assert_eq!(envelope(&diagnose(), 1)["data"]["status"], "corrupt");
+    assert_eq!(fs::read(&source).unwrap(), b"damaged fixture");
+}
+
+#[test]
+fn applicant_bound_precedes_paging_and_grouping_and_retries_unknowns() {
+    use wave_core::{applications::summarize, github::GhIssueStatus};
+    let fixture = Fixture::new("applicant-limit");
+    let run = |max: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--offline",
+            "--json",
+            "issues",
+            "--github",
+            "--max-applicants",
+            max,
+        ];
+        args.extend_from_slice(extra);
+        fixture.run(&args)
+    };
+    let seed = |n, truncated, names: &[&str]| {
+        let mut status = GhIssueStatus::new("org/project", "open", [], []);
+        let applications = summarize(
+            names.iter().enumerate().map(|(i, name)| {
+                let date = format!("2026-02-01T0{i}:00:00Z").parse().unwrap();
+                (Some(date), name.to_string())
+            }),
+            truncated,
+        );
+        status.applications = Some(Box::new(applications));
+        seed_github(&fixture, "org/project", n, &status);
+    };
+    assert_status(
+        &fixture.run(&["issues", "--offline", "--max-applicants", "0"]),
+        2,
+    );
+    sync_open_issues(&fixture, 1);
+    let new = &["--new-since-last"];
+    assert_eq!(envelope(&run("0", new), 0)["data"], json!([]));
+    sync_open_issues(&fixture, 5);
+    seed(1, false, &["A", "a"]);
+    seed(2, false, &[]);
+    seed(3, true, &[]);
+    seed(4, false, &[]);
+    let page = envelope(&run("0", &["--limit", "1", "--page", "2"]), 0);
+    assert_eq!(page["data"][0]["gitHubIssueNumber"], 4);
+    let groups = envelope(&run("0", &["--group-by", "repo"]), 0);
+    assert_eq!(groups["meta"]["partial"], true);
+    assert_eq!(groups["page"]["total_exact"], false);
+    assert_eq!(groups["data"][0]["issues"], 2);
+    let first = envelope(&run("0", new), 10);
+    assert_eq!(first["data"].as_array().unwrap().len(), 2);
+    assert_eq!(first["meta"]["github_check"]["unverified"], 2);
+    assert_eq!(envelope(&run("0", new), 1)["data"], json!([]));
+    seed(3, false, &[]);
+    seed(5, false, &["B"]);
+    let retry = envelope(&run("0", new), 10);
+    assert_eq!(retry["data"].as_array().unwrap().len(), 1);
+    assert_eq!(retry["data"][0]["gitHubIssueNumber"], 3);
+    assert_eq!(envelope(&run("0", new), 0)["data"], json!([]));
+    let all = envelope(&run("1", &["--all", "--unassigned"]), 0);
+    assert_eq!(all["data"].as_array().unwrap().len(), 5);
+    let history = &all["data"][0]["github"]["applications"];
+    assert_eq!(history["count"], 1);
+    assert_eq!(history["first_at"], "2026-02-01T00:00:00Z");
+    assert_eq!(history["latest_at"], "2026-02-01T01:00:00Z");
+}
+
+#[test]
+fn wave_follow_up_requires_an_explicit_scope() {
+    let fixture = Fixture::new("follow-up-scope");
+    for flags in [
+        &["applied", "--github"][..],
+        &["applied", "--changes"],
+        &["applied", "--reconcile"],
+        &["applied", "--wave", "1", "--changes", "--reconcile"],
+        &["repos", "--activity", "--wave", "current"],
+        &["repos", "--repo", "org/project", "--activity"],
+        &["repos", "--repo", "org/project", "--wave", "1"],
+        &[
+            "repos",
+            "--repo",
+            "org/project",
+            "--wave",
+            "1",
+            "--activity",
+            "--health",
+        ],
+    ] {
+        let output = fixture
+            .command()
+            .arg("--offline")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_status(&output, 2);
+        assert!(output.stdout.is_empty());
+    }
+    assert!(!fixture.root.join("cache.db").exists());
+}

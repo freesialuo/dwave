@@ -17,6 +17,8 @@ use crate::filter::{github_issue_number, repo_name};
 use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpStatus};
 use crate::store::Store;
 
+pub mod activity;
+
 const HOST: &str = "api.github.com";
 
 /// Issues checked by one GraphQL request. Each issue asks for at most
@@ -31,7 +33,7 @@ pub const BATCH_SIZE: usize = 100;
 const ASSIGNEES: u32 = 20;
 /// Open pull requests come first (`orderByState`), so one that would close
 /// the issue is not cut off by older closed ones.
-const CLOSING_PRS: u32 = 25;
+pub const CLOSING_PRS: u32 = 25;
 /// The most recent cross-references and manual links, as many as one
 /// connection returns. An issue with more is marked
 /// [`GhIssueStatus::truncated`], and is only trusted when what was read
@@ -449,6 +451,7 @@ struct PrLinks {
     /// Drips application comments among the REST timeline's events: when
     /// each was posted and by whom.
     applied: Vec<(Option<DateTime<Utc>>, String)>,
+    incomplete_applications: bool,
 }
 
 impl PrLinks {
@@ -586,6 +589,39 @@ pub struct StatusBatch {
     pub budget_exhausted: bool,
 }
 
+enum PageMatch {
+    Available,
+    Applicants { max: u64, requires_available: bool },
+}
+
+impl PageMatch {
+    fn decide(&self, result: &GitHubResult) -> Option<bool> {
+        if result.missing {
+            return Some(false);
+        }
+        let status = result.observed()?;
+        match self {
+            Self::Available => result.verified().then_some(status.available == Some(true)),
+            Self::Applicants {
+                max,
+                requires_available,
+            } => {
+                let availability = if *requires_available {
+                    status.available
+                } else {
+                    Some(true)
+                };
+                let bound = status.applications.as_ref().and_then(|a| a.at_most(*max));
+                if availability == Some(false) || bound == Some(false) {
+                    Some(false)
+                } else {
+                    Some(availability? && bound?)
+                }
+            }
+        }
+    }
+}
+
 /// What checking a set of issues would cost, from the cache alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pending {
@@ -720,7 +756,44 @@ impl GitHubClient {
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
         now: DateTime<Utc>,
-        mut needed: Option<usize>,
+        needed: Option<usize>,
+    ) -> Result<StatusBatch> {
+        let page = needed.map(|needed| (needed, PageMatch::Available));
+        self.check_page(store, issues, freshness, now, page, false)
+    }
+
+    /// Checks applicant evidence and refreshes statuses that predate it.
+    /// Set `page` to the remaining match count, applicant limit and
+    /// whether the issues must be available. With `None`, checks every
+    /// supplied issue.
+    pub fn statuses_for_applicants(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        page: Option<(usize, u64, bool)>,
+    ) -> Result<StatusBatch> {
+        let page = page.map(|(remaining, max, requires_available)| {
+            (
+                remaining,
+                PageMatch::Applicants {
+                    max,
+                    requires_available,
+                },
+            )
+        });
+        self.check_page(store, issues, freshness, now, page, true)
+    }
+
+    fn check_page(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        mut page: Option<(usize, PageMatch)>,
+        applicants: bool,
     ) -> Result<StatusBatch> {
         let mut results: Vec<Option<GitHubResult>> = Vec::new();
         results.resize_with(issues.len(), || None);
@@ -749,16 +822,18 @@ impl GitHubClient {
                 continue;
             }
             let cached = read_status(store, &key)?;
-            let as_of = cached.as_ref().map(|cached| cached.fetched_at);
-            if freshness.allows_fetch(as_of, self.ttl, now) {
+            let eligible = cached
+                .as_ref()
+                .and_then(|cached| cached.fresh_at(applicants));
+            if freshness.allows_fetch(eligible, self.ttl, now) {
                 queued.insert(key.clone(), queue.len());
                 queue.push((key, repo.clone(), *number, vec![index]));
                 continue;
             }
             results[index] = Some(match cached {
                 Some(cached) => {
-                    let mut result = cached.result(repo, *number);
-                    if Freshness::Default.allows_fetch(as_of, self.ttl, now) {
+                    let mut result = cached.result_for(repo, *number, applicants);
+                    if Freshness::Default.allows_fetch(Some(cached.fetched_at), self.ttl, now) {
                         result.warn(format!(
                             "using stale GitHub cache from {}",
                             cached.fetched_at
@@ -775,19 +850,15 @@ impl GitHubClient {
         // still have to ask about. Advance only over the resolved prefix.
         let mut checked = 0;
         let mut page_full = |results: &mut Vec<Option<GitHubResult>>| {
-            let Some(remaining) = needed.as_mut() else {
+            let Some((remaining, matcher)) = page.as_mut() else {
                 return false;
             };
             while let Some(Some(result)) = results.get(checked) {
-                if *remaining == 0 && !result.verified() && !result.missing {
+                let matches = matcher.decide(result);
+                if *remaining == 0 && matches.is_none() {
                     break;
                 }
-                if result.verified()
-                    && result
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| s.available == Some(true))
-                {
+                if matches == Some(true) {
                     *remaining = remaining.saturating_sub(1);
                 }
                 checked += 1;
@@ -808,15 +879,24 @@ impl GitHubClient {
         } else {
             self.token.get_or_init(github_token)
         };
-        let mut fetched: Vec<Option<GitHubResult>> = Vec::new();
-        fetched.resize_with(queue.len(), || None);
         match token {
             Some(token) => {
-                for (chunk, slots) in queue.chunks(BATCH_SIZE).zip(fetched.chunks_mut(BATCH_SIZE)) {
+                for chunk in queue.chunks(BATCH_SIZE) {
                     if batch.budget_exhausted || self.halted.get().is_some() {
                         break;
                     }
-                    self.fetch_batch(store, token, chunk, slots, now, &mut batch)?;
+                    let mut slots = vec![None; chunk.len()];
+                    self.fetch_batch(store, token, chunk, &mut slots, now, &mut batch)?;
+                    for ((_, _, _, indexes), result) in chunk.iter().zip(slots) {
+                        if let Some(result) = result {
+                            for &index in indexes {
+                                results[index] = Some(result.clone());
+                            }
+                        }
+                    }
+                    if applicants && page_full(&mut results) {
+                        break;
+                    }
                 }
             }
             None => {
@@ -865,7 +945,7 @@ impl GitHubClient {
                             // The check stopped at this issue: a status
                             // cached within the TTL stands in for the read
                             // that failed, never for one that succeeded.
-                            result = cached.stand_in(repo, *number, result.warnings);
+                            result = cached.stand_in(repo, *number, result.warnings, applicants);
                         }
                     }
                     // REST requests are per issue. Its answer, together
@@ -879,32 +959,32 @@ impl GitHubClient {
                 }
             }
         }
-        for ((key, repo, number, indexes), result) in queue.into_iter().zip(fetched) {
+        for (key, repo, number, indexes) in queue {
             match results.get(indexes[0]) {
                 None => break,             // past the requested page
-                Some(Some(_)) => continue, // already answered over REST
+                Some(Some(_)) => continue, // already answered
                 Some(None) => {}
             }
-            let result = match result {
-                Some(result) => result,
-                // The check stopped before it had an answer for this issue.
-                // A status cached within the TTL still is one, even when a
-                // fresh one was asked for; otherwise the issue shares the
-                // reason the check stopped.
-                None => {
-                    let reason = match self.halted.get() {
-                        Some(reason) if !batch.budget_exhausted => reason.clone(),
-                        _ => BUDGET_WARNING.into(),
-                    };
-                    match self.cached_within_ttl(store, &key, now)? {
-                        Some(cached) => cached.stand_in(&repo, number, vec![reason]),
-                        None => GitHubResult::failed(reason),
-                    }
-                }
+            // The check stopped before it had an answer for this issue.
+            // A status cached within the TTL still is one, even when a
+            // fresh one was asked for; otherwise the issue shares the
+            // reason the check stopped.
+            let reason = match self.halted.get() {
+                Some(reason) if !batch.budget_exhausted => reason.clone(),
+                _ => BUDGET_WARNING.into(),
+            };
+            let result = match self.cached_within_ttl(store, &key, now)? {
+                Some(cached) => cached.stand_in(&repo, number, vec![reason], applicants),
+                None => GitHubResult::failed(reason),
             };
             for index in indexes {
-                results[index] = Some(result.clone());
+                if let Some(slot) = results.get_mut(index) {
+                    *slot = Some(result.clone());
+                }
             }
+        }
+        if applicants {
+            page_full(&mut results);
         }
         batch.results = results
             .into_iter()
@@ -925,6 +1005,23 @@ impl GitHubClient {
         }))
     }
 
+    /// Current issue facts at least as recent as a search observation.
+    /// No timeline lookup, token discovery or network request.
+    pub(crate) fn cached_status_since(
+        &self,
+        store: &Store,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<GhIssueStatus>> {
+        let key = status_key(repo, number)?;
+        Ok(self
+            .cached_within_ttl(store, &key, now)?
+            .filter(|cached| cached.fetched_at >= since)
+            .and_then(|cached| cached.status))
+    }
+
     /// What [`Self::statuses`] would have to fetch. Makes no request.
     pub fn pending(
         &self,
@@ -932,6 +1029,28 @@ impl GitHubClient {
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
         now: DateTime<Utc>,
+    ) -> Result<Pending> {
+        self.pending_for(store, issues, freshness, now, false)
+    }
+
+    /// The cache-only forecast for an applicant check.
+    pub fn pending_applicants(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<Pending> {
+        self.pending_for(store, issues, freshness, now, true)
+    }
+
+    fn pending_for(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        applicants: bool,
     ) -> Result<Pending> {
         let mut keys = BTreeSet::new();
         let mut pending = Pending {
@@ -943,13 +1062,16 @@ impl GitHubClient {
             let Ok(key) = status_key(repo, *number) else {
                 continue;
             };
-            let as_of = read_status(store, &key)?.map(|cached| cached.fetched_at);
-            if !keys.insert(key) {
+            if !keys.insert(key.clone()) {
                 continue;
             }
+            let cached = read_status(store, &key)?;
+            let as_of = cached
+                .as_ref()
+                .and_then(|cached| cached.fresh_at(applicants));
             if freshness.allows_fetch(as_of, self.ttl, now) {
                 pending.fetch += 1;
-            } else if as_of.is_some() {
+            } else if cached.is_some() {
                 pending.cached += 1;
             }
         }
@@ -1347,8 +1469,10 @@ impl GitHubClient {
         let Some(mut links) = links else {
             return Ok((result, facts));
         };
-        // Every page of the timeline was read, so no application is missing.
-        let applied = applications::summarize(std::mem::take(&mut links.applied), false);
+        let applied = applications::summarize(
+            std::mem::take(&mut links.applied),
+            links.incomplete_applications,
+        );
         let (prs, listed) = links.finish();
         let status = GhIssueStatus {
             applications: Some(Box::new(applied)),
@@ -1399,11 +1523,20 @@ impl GitHubClient {
             read |= !result.partial;
             for event in events {
                 apply_pr_event(event, &mut links);
-                let applicant = rest_comment(event).and_then(|comment| {
-                    applications::applicant(&comment).map(|login| (comment.created_at, login))
-                });
-                if let Some((at, login)) = applicant {
-                    links.applied.push((at, login.to_owned()));
+                if !event["event"].is_string() {
+                    links.incomplete_applications = true;
+                } else if event["event"] == "commented" {
+                    match rest_comment(event) {
+                        Some(comment) => {
+                            if let Some(login) = applications::applicant(&comment) {
+                                links.applied.push((comment.created_at, login.to_owned()));
+                            } else {
+                                links.incomplete_applications |=
+                                    applications::unidentified_applicant(&comment);
+                            }
+                        }
+                        None => links.incomplete_applications = true,
+                    }
                 }
             }
             next = page.next;
@@ -1451,7 +1584,7 @@ fn issue_fields() -> String {
     const PR: &str = "url state isDraft";
     format!(
         "fragment S on Issue{{state assignees(first:{ASSIGNEES}){{nodes{{login}}}} \
-         closedByPullRequestsReferences(first:{CLOSING_PRS},includeClosedPrs:true,orderByState:true){{nodes{{{PR}}}}} \
+         closedByPullRequestsReferences(first:{CLOSING_PRS},includeClosedPrs:true,orderByState:true){{pageInfo{{hasNextPage}} nodes{{{PR}}}}} \
          timelineItems(last:{TIMELINE_EVENTS},itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
          ...on CrossReferencedEvent{{willCloseTarget source{{__typename ...on PullRequest{{{PR}}}}}}} \
          ...on ConnectedEvent{{subject{{__typename ...on PullRequest{{{PR}}}}}}} \
@@ -1466,6 +1599,10 @@ fn issue_fields() -> String {
 /// it are generated here. Returns the request body and each issue's
 /// `(repository alias, issue alias)`.
 fn batch_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
+    query_with_fields(issues, &issue_fields())
+}
+
+fn query_with_fields(issues: &[(&str, u64)], fields: &str) -> (Value, Vec<(String, String)>) {
     let mut repos: Vec<(String, BTreeSet<u64>)> = Vec::new();
     let mut aliases = Vec::with_capacity(issues.len());
     for (repo, number) in issues {
@@ -1496,11 +1633,7 @@ fn batch_query(issues: &[(&str, u64)]) -> (Value, Vec<(String, String)>) {
         }
         selections.push('}');
     }
-    let query = format!(
-        "query({}){{{selections}}} {}",
-        declared.join(","),
-        issue_fields()
-    );
+    let query = format!("query({}){{{selections}}} {fields}", declared.join(","));
     (json!({ "query": query, "variables": variables }), aliases)
 }
 
@@ -1581,7 +1714,13 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
         }
     }
     // The pull requests that close the issue as of now.
-    for node in node["closedByPullRequestsReferences"]["nodes"].as_array()? {
+    let closing = &node["closedByPullRequestsReferences"];
+    let nodes = closing["nodes"].as_array()?;
+    let truncated = truncated
+        || closing["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .unwrap_or(nodes.len() >= CLOSING_PRS as usize);
+    for node in nodes {
         links.closes(pull_request(node, true)?);
     }
     let (prs, listed) = links.finish();
@@ -1594,37 +1733,60 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
 /// The Drips applications among the last [`COMMENTS`] comments of a batch
 /// response's `issue` node. `None` when GitHub left them out: they never
 /// decide availability, so the rest of the status still stands.
-fn parse_applications(comments: &Value) -> Option<GhApplications> {
-    let truncated = comments["pageInfo"]["hasPreviousPage"].as_bool()?;
-    let nodes = comments["nodes"].as_array()?;
-    let comments = nodes.iter().map(|comment| Comment {
+fn graphql_comment(comment: &Value) -> Option<Comment<'_>> {
+    Some(Comment {
         author: comment["author"]["login"].as_str(),
         bot: comment["author"]["__typename"] == "Bot",
         created_at: comment["createdAt"]
             .as_str()
             .and_then(|time| time.parse().ok()),
-        body: comment["body"].as_str().unwrap_or_default(),
-    });
-    Some(applications::scan(comments, truncated))
+        body: comment["body"].as_str()?,
+    })
 }
 
-/// A `commented` event of the REST timeline as a comment.
+fn parse_applications(comments: &Value) -> Option<GhApplications> {
+    let truncated = comments["pageInfo"]["hasPreviousPage"].as_bool()?;
+    let nodes = comments["nodes"].as_array()?;
+    let comments = nodes.iter().filter_map(graphql_comment);
+    let incomplete = truncated || nodes.iter().any(|comment| !comment["body"].is_string());
+    Some(applications::scan(comments, incomplete))
+}
+
+/// The readable text and author of a REST timeline comment event.
 fn rest_comment(event: &Value) -> Option<Comment<'_>> {
-    (event["event"] == "commented").then(|| {
-        let user = if event["user"].is_object() {
-            &event["user"]
-        } else {
-            &event["actor"]
-        };
-        Comment {
-            author: user["login"].as_str(),
-            bot: user["type"] == "Bot",
-            created_at: event["created_at"]
-                .as_str()
-                .and_then(|time| time.parse().ok()),
-            body: event["body"].as_str().unwrap_or_default(),
-        }
+    let user = if event["user"].is_object() {
+        &event["user"]
+    } else {
+        &event["actor"]
+    };
+    Some(Comment {
+        author: user["login"].as_str(),
+        bot: user["type"] == "Bot",
+        created_at: event["created_at"]
+            .as_str()
+            .and_then(|time| time.parse().ok()),
+        body: event["body"].as_str()?,
     })
+}
+
+// Match the REST projections we cache, leaving other URL namespaces alone.
+pub(crate) fn valid_cached_page(key: &str, body: &Value) -> bool {
+    if body.is_null() {
+        return true; // cached 404
+    }
+    let Ok(url) = Url::parse(key) else {
+        return true;
+    };
+    if url.host_str() != Some(HOST) {
+        return true;
+    }
+    let parts: Vec<_> = url.path().split('/').collect();
+    match parts.as_slice() {
+        ["", "repos", _, _, "issues", _] => valid_page(body, false),
+        ["", "repos", _, _, "issues", _, "timeline"]
+        | ["", "repositories", _, "issues", _, "timeline"] => valid_page(body, true),
+        _ => true,
+    }
 }
 
 fn valid_page(body: &Value, timeline: bool) -> bool {
@@ -1819,14 +1981,33 @@ fn write_cache(store: &Store, url: &str, page: &CachedPage) -> Result<()> {
 struct CachedStatus {
     /// `None` when GitHub confirmed that the issue cannot be read.
     status: Option<GhIssueStatus>,
+    /// The applicant projection accounted for unreadable comments and
+    /// application comments with missing authors. Older cached counts lack
+    /// that coverage even when they show `truncated: false`.
+    applicants_checked: bool,
     /// The repository's current name when Wave still lists an older one.
     renamed: Option<String>,
     fetched_at: DateTime<Utc>,
 }
 
 impl CachedStatus {
+    /// Refresh statuses that lack an applicant projection or predate the
+    /// coverage check. A known bounded read keeps the normal TTL.
+    fn fresh_at(&self, applicants: bool) -> Option<DateTime<Utc>> {
+        if applicants
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| !self.applicants_checked || status.applications.is_none())
+        {
+            return None;
+        }
+        Some(self.fetched_at)
+    }
+
     fn found(status: GhIssueStatus, fetched_at: DateTime<Utc>) -> Self {
         Self {
+            applicants_checked: status.applications.is_some(),
             status: Some(status),
             renamed: None,
             fetched_at,
@@ -1836,6 +2017,7 @@ impl CachedStatus {
     fn missing(fetched_at: DateTime<Utc>) -> Self {
         Self {
             status: None,
+            applicants_checked: false,
             renamed: None,
             fetched_at,
         }
@@ -1864,14 +2046,30 @@ impl CachedStatus {
         }
         result.without_unverified_verdict()
     }
+
+    fn result_for(&self, repo: &str, number: u64, applicants: bool) -> GitHubResult {
+        let mut result = self.result(repo, number);
+        if applicants && !self.applicants_checked {
+            if let Some(found) = result.status.as_mut().and_then(|s| s.applications.as_mut()) {
+                found.truncated = true;
+            }
+        }
+        result
+    }
 }
 
 impl CachedStatus {
-    /// [`Self::result`] for a refresh that a stopped check could not make.
+    /// [`Self::result_for`] for a refresh that a stopped check could not make.
     /// `reasons` say why, so that a check the cache answers in full still
     /// reports that it stopped.
-    fn stand_in(&self, repo: &str, number: u64, reasons: Vec<String>) -> GitHubResult {
-        let mut result = self.result(repo, number);
+    fn stand_in(
+        &self,
+        repo: &str,
+        number: u64,
+        reasons: Vec<String>,
+        applicants: bool,
+    ) -> GitHubResult {
+        let mut result = self.result_for(repo, number, applicants);
         let own = std::mem::replace(&mut result.warnings, reasons);
         result.warn(CACHED_AFTER_STOP.into());
         for warning in own {
@@ -1900,9 +2098,25 @@ fn read_status(store: &Store, key: &str) -> Result<Option<CachedStatus>> {
     read_cache(store, key)?
         .filter(|page| page.body["retry"] != true)
         .map(|page| {
+            let mut status: Option<GhIssueStatus> =
+                serde_json::from_value(page.body["status"].clone())
+                    .context("invalid cached GitHub status")?;
+            // Older projections did not request pageInfo on closing links.
+            // A full page may have hidden more PRs, even on a short timeline.
+            if page.body["closing_page_checked"] != true {
+                if let Some(status) = &mut status {
+                    status.truncated |= status
+                        .prs
+                        .iter()
+                        .flatten()
+                        .filter(|pr| pr.closes == Some(true))
+                        .count()
+                        >= CLOSING_PRS as usize;
+                }
+            }
             Ok(CachedStatus {
-                status: serde_json::from_value(page.body["status"].clone())
-                    .context("invalid cached GitHub status")?,
+                status,
+                applicants_checked: page.body["applicants_checked"] == true,
                 renamed: page.body["renamed"].as_str().map(str::to_owned),
                 fetched_at: page.fetched_at,
             })
@@ -1911,7 +2125,10 @@ fn read_status(store: &Store, key: &str) -> Result<Option<CachedStatus>> {
 }
 
 fn write_status(store: &Store, key: &str, cached: &CachedStatus) -> Result<()> {
-    let mut body = json!({ "status": cached.status });
+    let mut body = json!({ "status": cached.status, "closing_page_checked": true });
+    if cached.applicants_checked {
+        body["applicants_checked"] = json!(true);
+    }
     if let Some(renamed) = &cached.renamed {
         body["renamed"] = json!(renamed);
     }
@@ -1934,10 +2151,10 @@ pub fn cache_status(
     status: Option<&GhIssueStatus>,
     as_of: DateTime<Utc>,
 ) -> Result<()> {
-    let cached = CachedStatus {
-        status: status.cloned(),
-        ..CachedStatus::missing(as_of)
-    };
+    let cached = status.map_or_else(
+        || CachedStatus::missing(as_of),
+        |status| CachedStatus::found(status.clone(), as_of),
+    );
     write_status(store, &status_key(repo, number)?, &cached)
 }
 
@@ -1959,7 +2176,7 @@ mod tests {
     const GRAPHQL: &str = "https://api.github.com/graphql";
     const TTL: Duration = Duration::from_secs(1800);
 
-    struct Exchange {
+    pub(super) struct Exchange {
         url: &'static str,
         conditional: Option<&'static str>,
         response: HttpResponse,
@@ -2069,22 +2286,22 @@ mod tests {
     }
 
     /// The response to one GraphQL query.
-    fn graphql(body: Value) -> Exchange {
+    pub(super) fn graphql(body: Value) -> Exchange {
         exchange(GRAPHQL, 200, None, None, None, body)
     }
 
-    struct Scripted {
-        client: GitHubClient,
+    pub(super) struct Scripted {
+        pub(super) client: GitHubClient,
         posted: Arc<Mutex<Vec<Value>>>,
     }
 
     impl Scripted {
-        fn requests(&self) -> u32 {
+        pub(super) fn requests(&self) -> u32 {
             self.client.gateway.metrics().requests
         }
 
         /// The query text and variables of the `index`-th GraphQL request.
-        fn posted(&self, index: usize) -> (String, Value) {
+        pub(super) fn posted(&self, index: usize) -> (String, Value) {
             let body = self.posted.lock().unwrap()[index].clone();
             (
                 body["query"].as_str().unwrap().to_owned(),
@@ -2107,7 +2324,7 @@ mod tests {
         }
     }
 
-    fn scripted(
+    pub(super) fn scripted(
         budget: u32,
         token: Option<&'static str>,
         exchanges: impl Into<VecDeque<Exchange>>,
@@ -2155,6 +2372,45 @@ mod tests {
 
     fn untouched() -> Value {
         node("OPEN", &[], json!([]), json!([]))
+    }
+
+    #[test]
+    fn closing_link_pagination_is_independent_of_timeline_coverage() -> Result<()> {
+        let mut issue = untouched();
+        let closing: Vec<_> = (1..=CLOSING_PRS).map(|id| json!({
+            "url": format!("https://github.com/o/r/pull/{id}"), "state":"MERGED", "isDraft":false
+        })).collect();
+        issue["closedByPullRequestsReferences"] =
+            json!({"nodes":closing,"pageInfo":{"hasNextPage":true}});
+        let truncated = parse_issue("o/r", &issue).unwrap();
+        assert!(truncated.truncated);
+        assert_eq!(truncated.available, None);
+        issue["closedByPullRequestsReferences"]["pageInfo"]["hasNextPage"] = json!(false);
+        let complete = parse_issue("o/r", &issue).unwrap();
+        assert_eq!(complete.available, Some(true));
+        let store = Store::memory()?;
+        cache_status(&store, "o/r", 17, Some(&complete), time())?;
+        let key = status_key("o/r", 17)?;
+        assert!(
+            !read_status(&store, &key)?
+                .unwrap()
+                .status
+                .unwrap()
+                .truncated
+        );
+        write_cache(
+            &store,
+            &key,
+            &CachedPage {
+                body: json!({"status": complete}),
+                etag: None,
+                fetched_at: time() + TimeDelta::seconds(1),
+                next: None,
+            },
+        )?;
+        let old = read_status(&store, &key)?.unwrap().result("o/r", 17);
+        assert!(old.status.unwrap().truncated);
+        Ok(())
     }
 
     #[test]
@@ -2619,7 +2875,7 @@ mod tests {
         assert_eq!(query.matches('{').count(), query.matches('}').count());
         for field in [
             "state assignees(first:20){nodes{login}}",
-            "closedByPullRequestsReferences(first:25,includeClosedPrs:true,orderByState:true){nodes{url state isDraft}}",
+            "closedByPullRequestsReferences(first:25,includeClosedPrs:true,orderByState:true){pageInfo{hasNextPage} nodes{url state isDraft}}",
             "timelineItems(last:100,itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){pageInfo{hasPreviousPage} nodes{",
             "...on CrossReferencedEvent{willCloseTarget source{__typename ...on PullRequest{url state isDraft}}}",
             "...on ConnectedEvent{subject{__typename ...on PullRequest{url state isDraft}}}",
@@ -4695,6 +4951,7 @@ mod tests {
             Some(Box::new(GhApplications {
                 count: 2,
                 applicants: vec!["alice".into(), "bob".into()],
+                first_at: Some("2026-12-15T10:00:00Z".parse()?),
                 latest_at: Some("2026-12-16T09:30:00Z".parse()?),
                 truncated: true,
             }))
@@ -4749,11 +5006,131 @@ mod tests {
         assert_eq!(status.available, Some(true));
         let applications = status.applications.unwrap();
         assert_eq!(applications.applicants, ["alice"]);
+        assert_eq!(applications.first_at, applications.latest_at);
         assert_eq!(
             applications.latest_at,
             Some("2026-12-16T08:00:00Z".parse()?)
         );
         assert!(!applications.truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn applicant_bound_waits_for_all_rest_pages_and_resumes_after_exhaustion() -> Result<()> {
+        let store = Store::memory()?;
+        let issues = [Some(("o/r".into(), 17))];
+        let first = exchange(
+            TIMELINE,
+            200,
+            None,
+            None,
+            Some(format!("<{PAGE_TWO}>; rel=\"next\"")),
+            json!([{"event": "commented", "created_at": "2026-11-22T08:00:00Z",
+                "user": {"login": "ALICE", "type": "User"},
+                "body": "has applied to work on this issue"}]),
+        );
+        let interrupted = scripted(
+            2,
+            None,
+            [
+                exchange(ISSUE, 200, None, None, None, json!({"state": "open"})),
+                first,
+            ],
+        )?;
+        let batch = interrupted.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            None,
+        )?;
+        assert!(batch.budget_exhausted);
+        assert!(batch.results[0].observed().is_none());
+
+        let resumed = scripted(
+            1,
+            None,
+            [exchange(
+                PAGE_TWO,
+                200,
+                None,
+                None,
+                None,
+                json!([
+                    {"event": "commented", "created_at": "2026-11-23T08:00:00Z",
+                     "user": {"login": "bob", "type": "User"},
+                     "body": "has applied to work on this issue"},
+                    {"event": "commented", "created_at": "2026-11-23T09:00:00Z",
+                     "user": {"login": "alice", "type": "User"},
+                     "body": "has applied to work on this issue"}
+                ]),
+            )],
+        )?;
+        let batch = resumed.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            None,
+        )?;
+        assert!(!batch.budget_exhausted);
+        let found = batch.results[0]
+            .observed()
+            .and_then(|s| s.applications.as_deref())
+            .unwrap();
+        assert_eq!(found.applicants, ["ALICE", "bob"]);
+        assert_eq!(found.at_most(2), Some(true));
+        assert_eq!(found.first_at, Some("2026-11-22T08:00:00Z".parse()?));
+        assert_eq!(found.latest_at, Some("2026-11-23T09:00:00Z".parse()?));
+        assert_eq!(resumed.requests(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn applicant_lookahead_stops_at_the_first_gap_after_a_full_page() -> Result<()> {
+        let store = Store::memory()?;
+        let cached = |count, truncated| GhIssueStatus {
+            applications: Some(Box::new(GhApplications {
+                count,
+                applicants: ["alice"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .take(count as usize)
+                    .collect(),
+                first_at: (count != 0).then(time),
+                latest_at: (count != 0).then(time),
+                truncated,
+            })),
+            ..GhIssueStatus::new("o/r", "open", [], [])
+        };
+        cache_status(&store, "o/r", 16, Some(&cached(1, false)), time())?;
+        cache_status(&store, "o/r", 18, Some(&cached(0, true)), time())?;
+        let github = scripted(
+            2,
+            None,
+            [
+                exchange(ISSUE, 200, None, None, None, json!({"state": "open"})),
+                exchange(TIMELINE, 200, None, None, None, json!([])),
+            ],
+        )?;
+        let issues = [16, 17, 18, 19].map(|number| Some(("o/r".into(), number)));
+        let batch = github.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            Some((1, 0, true)),
+        )?;
+        assert!(!batch.budget_exhausted);
+        assert_eq!(github.requests(), 2);
+        assert_eq!(batch.results.len(), 2);
+        assert_eq!(
+            batch.results[1]
+                .observed()
+                .and_then(|status| status.applications.as_deref())
+                .and_then(|apps| apps.at_most(0)),
+            Some(true)
+        );
         Ok(())
     }
 
@@ -4783,6 +5160,140 @@ mod tests {
         assert_eq!(status.applications, None);
         // And it serializes as before.
         assert!(serde_json::to_value(&status)?.get("applications").is_none());
+
+        let issues = [Some(("o/r".into(), 17))];
+        let pending = github
+            .client
+            .pending(&store, &issues, Freshness::Default, time())?;
+        assert_eq!(pending.cached, 1);
+        let pending =
+            github
+                .client
+                .pending_applicants(&store, &issues, Freshness::Default, time())?;
+        assert_eq!(pending.fetch, 1);
+        let offline = github.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Offline,
+            time(),
+            None,
+        )?;
+        assert_eq!(offline.results[0].observed().unwrap().applications, None);
+        assert_eq!(github.requests(), 0);
+
+        let mut quiet = untouched();
+        quiet["comments"] = json!({"pageInfo": {"hasPreviousPage": false}, "nodes": []});
+        let refresh = scripted(
+            1,
+            Some("fixture-token"),
+            [graphql(json!({"data": {"r0": {"i17": quiet}}}))],
+        )?;
+        let online = refresh.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            None,
+        )?;
+        let found = online.results[0].observed().unwrap().applications.as_ref();
+        assert_eq!(found.and_then(|a| a.at_most(0)), Some(true));
+        assert_eq!(refresh.requests(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_comment_connection_cannot_establish_zero() {
+        for nodes in [json!([null]), json!([{"author": {"login": "alice"}}])] {
+            let comments = json!({"pageInfo": {"hasPreviousPage": false}, "nodes": nodes});
+            let found = parse_applications(&comments).unwrap();
+            assert_eq!(found.at_most(0), None);
+        }
+    }
+
+    #[test]
+    fn legacy_projections_are_lower_bounds_until_refreshed() -> Result<()> {
+        let store = Store::memory()?;
+        for (number, history) in [
+            (17, json!({"count": 0, "applicants": [], "latest_at": null})),
+            (
+                18,
+                json!({"count": 1, "applicants": ["alice"], "latest_at": "2026-11-23T09:00:00Z"}),
+            ),
+        ] {
+            let mut status = serde_json::to_value(GhIssueStatus::new("o/r", "open", [], []))?;
+            status["applications"] = history;
+            write_cache(
+                &store,
+                &status_key("o/r", number)?,
+                &CachedPage {
+                    body: json!({"status": status}),
+                    etag: None,
+                    fetched_at: time(),
+                    next: None,
+                },
+            )?;
+        }
+        let issues = [17, 18].map(|number| Some(("o/r".into(), number)));
+        let history = |result: &GitHubResult| {
+            result
+                .observed()
+                .unwrap()
+                .applications
+                .as_ref()
+                .unwrap()
+                .clone()
+        };
+        for token in [None, Some("fixture-token")] {
+            let github = scripted(0, token, [])?;
+            let ordinary = github
+                .client
+                .statuses(&store, &issues, Freshness::Offline, time())?;
+            assert!(!history(&ordinary.results[0]).truncated);
+            for freshness in [Freshness::Offline, Freshness::Default] {
+                let checked = github.client.statuses_for_applicants(
+                    &store,
+                    &issues,
+                    freshness,
+                    time(),
+                    None,
+                )?;
+                assert_eq!(checked.budget_exhausted, freshness == Freshness::Default);
+                assert_eq!(history(&checked.results[0]).at_most(0), None);
+                assert_eq!(history(&checked.results[1]).at_most(0), Some(false));
+                assert_eq!(history(&checked.results[1]).at_most(1), None);
+            }
+            assert_eq!(github.requests(), 0);
+        }
+
+        let mut quiet = untouched();
+        quiet["comments"] = json!({"pageInfo": {"hasPreviousPage": false}, "nodes": []});
+        let refresh = scripted(
+            1,
+            Some("fixture-token"),
+            [graphql(
+                json!({"data": {"r0": {"i17": quiet, "i18": quiet}}}),
+            )],
+        )?;
+        let online = refresh.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Default,
+            time(),
+            None,
+        )?;
+        assert_eq!(refresh.requests(), 1);
+        assert_eq!(history(&online.results[0]).at_most(0), Some(true));
+        let offline = refresh.client.statuses_for_applicants(
+            &store,
+            &issues,
+            Freshness::Offline,
+            time(),
+            None,
+        )?;
+        assert_eq!(history(&offline.results[0]).at_most(0), Some(true));
+        let published = serde_json::to_value(&offline.results[0])?;
+        assert!(published.get("applicants_checked").is_none());
+        assert!(published["status"].get("applicants_checked").is_none());
         Ok(())
     }
 
@@ -4792,6 +5303,7 @@ mod tests {
             applications: Some(Box::new(GhApplications {
                 count: u64::from(latest.is_some()),
                 applicants: latest.iter().map(|_| "alice".to_owned()).collect(),
+                first_at: latest.map(|at| at.parse().unwrap()),
                 latest_at: latest.map(|at| at.parse().unwrap()),
                 truncated: false,
             })),
