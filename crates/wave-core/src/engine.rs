@@ -330,6 +330,40 @@ struct RepoCatalogue {
     generation: u64,
 }
 
+/// Match the readers of the shared repo_listings table during recovery.
+/// Older pages lack has_next and older catalogues lack generation.
+pub(crate) fn valid_repo_listing(key: &str, text: &str) -> bool {
+    if let Ok((kind, _, _, _)) =
+        serde_json::from_str::<(String, String, Option<String>, Vec<String>)>(key)
+    {
+        match kind.as_str() {
+            "catalogue" | "unfinished-catalogue" => {
+                return serde_json::from_str::<RepoCatalogue>(text).is_ok_and(|row| {
+                    row.generation < i64::MAX as u64
+                        && (kind == "catalogue" || row.pages < u32::MAX)
+                });
+            }
+            "catalogue-generation" => {
+                // next_repo_generation increments a signed SQLite integer.
+                return serde_json::from_str::<u64>(text).is_ok_and(|n| n < i64::MAX as u64);
+            }
+            _ => {}
+        }
+    } else if serde_json::from_str::<(String, RepoQuery)>(key).is_ok() {
+        return serde_json::from_str::<RepoPage>(text).is_ok();
+    }
+    let Ok(body) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    if key.starts_with("wave-absent-v2:") {
+        body["repo"].is_string() && body["number"].is_u64()
+    } else if key.starts_with("repo-recheck-v1:") {
+        body["repo"].is_string() && body["id"].is_string()
+    } else {
+        true
+    }
+}
+
 /// Why a catalogue fetch ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CatalogueEnd {
@@ -982,7 +1016,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 catalogue.data.iter().filter_map(repo_identity).collect();
             let mut idle_pages = 0;
             let end = loop {
-                query.page = catalogue.pages + 1;
+                query.page = catalogue
+                    .pages
+                    .checked_add(1)
+                    .context("repository catalogue page limit reached")?;
                 let Some(result) = self.request(|source| source.program_repos(program_id, &query))
                 else {
                     break Ok(CatalogueEnd::Budget);
@@ -1001,7 +1038,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     }
                 }
                 catalogue.total = page.total.or(catalogue.total);
-                catalogue.pages += 1;
+                catalogue.pages = query.page;
                 let short = catalogue
                     .total
                     .is_some_and(|total| (catalogue.data.len() as u64) < total);

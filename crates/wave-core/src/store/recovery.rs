@@ -292,6 +292,10 @@ fn valid_github_body(key: &str, text: &str) -> bool {
 
 fn valid_text(table: &str, name: &str, text: &str, row: &Row<'_>) -> bool {
     match (table, name) {
+        ("repo_listings", "raw_json") => row
+            .get::<_, String>("key")
+            .as_deref()
+            .is_ok_and(|key| crate::engine::valid_repo_listing(key, text)),
         ("github_cache", "body") => row
             .get::<_, String>("url")
             .as_deref()

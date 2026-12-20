@@ -187,6 +187,69 @@ fn malformed_github_projections_are_not_copied_as_healthy_json() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn recovery_checks_repo_pages_catalogues_and_progress_by_key() -> Result<()> {
+    let files = Fixture::new()?;
+    drop(Store::open(files.source())?);
+    let db = Connection::open(files.source())?;
+    for program in ["bad", "good"] {
+        let page = serde_json::to_string(&(
+            program,
+            wave_core::source::RepoQuery {
+                limit: 20,
+                page: 1,
+                ..Default::default()
+            },
+        ))?;
+        let key = |kind| serde_json::json!([kind, program, null, []]).to_string();
+        for (key, valid, invalid) in [
+            (page, r#"{"data":[]}"#, "{}"),
+            (key("catalogue"), r#"{"data":[],"pages":1}"#, "{}"),
+            (
+                key("unfinished-catalogue"),
+                r#"{"data":[],"pages":2,"generation":7}"#,
+                r#"{"data":[]}"#,
+            ),
+            (key("catalogue-generation"), "7", "-1"),
+            (
+                format!("wave-absent-v2:{program}:org/project#1"),
+                r#"{"repo":"org/project","number":1}"#,
+                "{}",
+            ),
+            (
+                format!("repo-recheck-v1:{program}:org/project"),
+                r#"{"repo":"org/project","id":"example"}"#,
+                "{}",
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO repo_listings VALUES (?1, ?2, 1000)",
+                [
+                    key.as_str(),
+                    if program == "good" { valid } else { invalid },
+                ],
+            )?;
+        }
+    }
+    db.execute(
+        "INSERT INTO repo_listings VALUES (?1, ?2, 1000)",
+        [
+            r#"["unfinished-catalogue","bad-overflow",null,[]]"#,
+            r#"{"data":[],"pages":4294967295}"#,
+        ],
+    )?;
+    assert_eq!(doctor(files.source()).status, CacheStatus::Corrupt);
+    let result = rebuild(files.source(), files.destination())?;
+    assert!(result.partial);
+    assert_eq!(result.recovered["repo_listings"], 6);
+    let copy = Connection::open(files.destination())?;
+    assert!(!copy
+        .prepare("SELECT 1 FROM repo_listings WHERE key LIKE '%bad%'")?
+        .exists([])?);
+    assert_eq!(doctor(files.destination()).status, CacheStatus::Healthy);
+    Ok(())
+}
+
 const HISTORY: &str = r#"
     INSERT INTO snapshots VALUES
         (3,'former','2026-01-01T00:00:00Z','{"present":true,"wave_as_of":"2026-01-01T00:00:00Z","assignees":[]}'),
