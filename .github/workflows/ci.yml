@@ -78,7 +78,7 @@ jobs:
     name: Format, lint, and release checks
     needs: changes
     # Skipped for docs-only changes. If `changes` failed, its empty output
-    # means a full run.
+    # still means a full run, but `CI result` fails until it is rerun.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -104,8 +104,8 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     uses: ./.github/workflows/native-build.yml
 
-  # The single required status check. Skipped jobs (docs-only changes) pass;
-  # a failed or cancelled job fails it.
+  # The single required status check. Jobs skipped for a docs-only change
+  # pass; any other skip, failure or cancellation fails it.
   result:
     name: CI result
     needs: [changes, quality, native]
@@ -116,11 +116,14 @@ jobs:
       - name: Check job results
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          DOCS_ONLY: ${{ needs.changes.result == 'success' && needs.changes.outputs.rust == 'false' }}
         run: |
-          echo "Job results: $RESULTS"
+          echo "Job results: $RESULTS (docs-only: $DOCS_ONLY)"
           for result in $RESULTS; do
             case "$result" in
-              success|skipped) ;;
+              success) ;;
+              # Only a confirmed docs-only change may skip the checks.
+              skipped) [ "$DOCS_ONLY" = true ] || { echo "::error::A CI job was skipped on a change that is not docs-only."; exit 1; } ;;
               *) echo "::error::A CI job ended as $result."; exit 1 ;;
             esac
           done
