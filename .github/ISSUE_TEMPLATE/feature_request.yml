@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest a new command, option, or improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        dwave is read-only by design. Requests for actions that change state on Wave or GitHub
+        (applying to issues, posting comments, assigning, or similar) are out of scope and will be closed.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what makes it hard with dwave today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would it work? An example command and the output you would expect help a lot.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use now, or other approaches you thought about.

@@ -1,0 +1,79 @@
+name: Bug report
+description: Something in dwave fails, crashes, or returns the wrong result
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. dwave is an unofficial, read-only client: it never writes to Wave or GitHub.
+        The Wave API is undocumented and can change without notice, so breakage caused by an upstream change is a valid bug.
+
+        **Security issues:** do not file them here. Report them privately through [a security advisory](https://github.com/freesialuo/dwave/security/advisories/new).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Command and output
+      description: |
+        Paste the exact command and its full output, including any warnings on stderr.
+        If you can, rerun with `--json` and include `meta.partial` and `meta.warnings`.
+        Note whether you used `--offline`, `--fresh`, or `--github`.
+        **Remove any GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`) before posting.**
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: dwave version
+      description: Output of `dwave --version`.
+      placeholder: dwave 0.8.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      options:
+        - npm install -g @freesialuo/dwave
+        - npx @freesialuo/dwave
+        - From a source checkout (cargo install --path or cargo run)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64, Windows 11 x64
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: |
+        Anything else that helps, for example output of `dwave cache doctor` for cache problems,
+        or whether the problem goes away with a fresh cache (`DWAVE_DB` and `DWAVE_CONFIG` pointed at scratch paths).
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the [existing issues](https://github.com/freesialuo/dwave/issues?q=is%3Aissue) and did not find a duplicate.
+          required: true
+        - label: I removed tokens and other secrets from everything I pasted.
+          required: true
