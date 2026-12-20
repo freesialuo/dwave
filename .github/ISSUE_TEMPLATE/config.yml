@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: User guide
+    url: https://github.com/freesialuo/dwave/blob/main/docs/README.md
+    about: Installation, commands, and known Wave API caveats.
+  - name: Report a security vulnerability
+    url: https://github.com/freesialuo/dwave/security/advisories/new
+    about: Please report security issues privately, not as a public issue.
