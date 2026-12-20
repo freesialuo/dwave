@@ -48,6 +48,8 @@ jobs:
           rust=true
           classify() { # <path> <status>
             case "$1" in
+              # Code may embed Markdown (include_str!), so these never skip.
+              crates/*|npm/*|scripts/*|.github/*|Cargo.*) rust=true ;;
               # Shipped in the npm package: editing is docs-only, removing is not.
               README.md|LICENSE-*) [ "$2" != removed ] || rust=true ;;
               *.md|docs/*|skills/*) ;;

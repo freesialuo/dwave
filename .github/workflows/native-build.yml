@@ -74,6 +74,7 @@ jobs:
         id: rust
         if: ${{ env.RUN_RUST == 'true' }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install stable --profile minimal --no-self-update
           # The cache key includes the compiler, so a new stable drops stale target/ output.
           $rustc = ((rustc +stable -V) -replace '[^0-9A-Za-z.]+', '-').Trim('-')
