@@ -51,6 +51,10 @@ pub struct Filter {
     /// after GitHub verification; only discovery identity uses it in core.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_applicants: Option<u64>,
+    /// Resolved locally so `current` and the corresponding number share a
+    /// discovery queue, separate from other waves and all-history queries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applicants_wave: Option<crate::applications::ApplicantWave>,
 }
 
 impl Default for Filter {
@@ -68,6 +72,7 @@ impl Default for Filter {
             updated_since: None,
             exclude_applied: false,
             max_applicants: None,
+            applicants_wave: None,
         }
     }
 }
@@ -141,6 +146,9 @@ pub struct NextRun {
     pub bound: Bound,
     /// Fetching a missing or stale program record.
     pub program: u64,
+    /// One schedule read when a wave selector needs a refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<u64>,
     /// Resolving a single `--repo` to its Wave UUID; rarely more than one.
     pub repo_lookup: u64,
     /// The `limit=1` size probe before a full sync, unless a recent one is stored.
@@ -179,6 +187,9 @@ pub struct Measured {
     pub requests: u64,
     /// The uncached program record was fetched and stored.
     pub program: bool,
+    /// Whether an applicant window required fetching the schedule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<bool>,
     /// Repository-search requests sent to resolve `--repo` to its UUID.
     pub repo_lookup: u64,
     /// The `limit=1` size probe was answered and stored.

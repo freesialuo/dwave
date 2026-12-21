@@ -12,6 +12,7 @@ use wave_core::source::{Issue, Page, Program, RemoteQuery, RepoQuery, Wave, Wave
 use wave_core::store::Store;
 
 const PROGRAM: &str = "program-id";
+const HISTORY_TITLE: &str = "build: recover `asset-pack` in `nightly.yml` (v2)";
 
 /// Repository `org/alpha` (UUID `alpha-id`) holds Wave issues #1 and #2,
 /// one per page; `org/beta` (`beta-id`) holds #7; `org/hidden`
@@ -34,6 +35,8 @@ struct Source {
     short: bool,
     /// The listing of `org/alpha` gives no count.
     uncounted: bool,
+    /// Only a title fragment finds the closed issue on a cold cache.
+    historical: bool,
 }
 
 fn wave_issue(repo: &str, repo_id: &str, number: u64) -> Value {
@@ -90,6 +93,46 @@ impl WaveSource for Source {
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>> {
         assert_eq!(query.state, None, "every state is listed");
         assert_eq!(query.program_id, PROGRAM);
+        if self.historical && query.repo_id.as_deref() != Some("hidden-id") {
+            assert_eq!(cursor, None, "no scan beyond the first fragment page");
+            let mut wrong_program = wave_issue("org/hidden", "elsewhere-id", 4);
+            wrong_program["id"] = json!("foreign-4");
+            wrong_program["waveProgramId"] = json!("elsewhere");
+            let mut unknown = wrong_program.clone();
+            unknown["id"] = json!("unknown-4");
+            unknown["waveProgramId"] = Value::Null;
+            let mut wrong_repo = wave_issue("other/hidden", "stale-id", 4);
+            wrong_repo["id"] = json!("other-4");
+            let mut data = vec![
+                wrong_program,
+                unknown,
+                wrong_repo,
+                wave_issue("org/hidden", "hidden-id", 6),
+            ];
+            let kind = match query.search.as_deref() {
+                Some(HISTORY_TITLE) => "full title",
+                Some("asset-pack") => {
+                    assert_eq!(query.limit, 100);
+                    assert!(query.repo_id.is_none());
+                    assert!(query.sort_by.is_none() && query.sort_order.is_none());
+                    let mut closed = wave_issue("Org/Hidden", "hidden-id", 4);
+                    closed["title"] = json!(HISTORY_TITLE);
+                    closed["state"] = json!("closed");
+                    data.extend(self.kept(vec![closed]));
+                    "fragment"
+                }
+                None => query.repo_id.as_deref().unwrap_or("program page"),
+                other => panic!("unexpected search {other:?}"),
+            };
+            self.requests.borrow_mut().push(kind.to_owned());
+            // Even a page with as many rows as Wave counted cannot settle
+            // absence when its records don't belong to this scope.
+            return Ok(Page {
+                total: Some(data.len() as u64),
+                data,
+                next_cursor: (kind == "fragment").then(|| "more".to_owned()),
+            });
+        }
         let Some(repo_id) = query.repo_id.clone() else {
             if let Some(title) = &query.search {
                 // Wave's search by title: fuzzy, so it can return another
@@ -174,6 +217,16 @@ impl WaveSource for Source {
         assert_eq!(program_id, PROGRAM);
         let search = query.search.clone().unwrap_or_default();
         self.requests.borrow_mut().push(format!("repos {search}"));
+        if self.historical {
+            return Ok(Page {
+                data: vec![json!({
+                    "id": "foreign-record", "waveProgramId": "elsewhere",
+                    "repo": {"id": "foreign-id", "gitHubRepoFullName": "org/hidden"}
+                })],
+                total: Some(1),
+                next_cursor: None,
+            });
+        }
         let alpha = if self.stale { "stale-id" } else { "alpha-id" };
         // Wave's fuzzy search also returns near matches, and never
         // org/hidden.
@@ -193,6 +246,10 @@ impl WaveSource for Source {
         self.requests
             .borrow_mut()
             .push(format!("title {repo}#{number}"));
+        if self.historical {
+            assert_eq!(number, 4, "other issues should share the repository lookup");
+            return Ok(Some(HISTORY_TITLE.to_owned()));
+        }
         Ok(Some(format!("Issue {number}")))
     }
 }
@@ -212,6 +269,136 @@ fn config(max_requests: u64) -> EngineConfig {
 
 fn kinds(lookup: &wave_core::engine::GitHubLookup) -> Vec<WaveLookup> {
     lookup.results.iter().map(|(how, _)| *how).collect()
+}
+
+#[test]
+fn closed_issue_uses_one_fragment_page_then_reuses_the_mapping() -> Result<()> {
+    let source = Source {
+        historical: true,
+        ..Source::default()
+    };
+    let mut store = Store::memory()?;
+    for freshness in [Freshness::Default, Freshness::Default, Freshness::Offline] {
+        let found = Engine::new(&mut store, &source, config(5)).issue(
+            "org/hidden#4",
+            freshness,
+            "example",
+        )?;
+        assert!(!found.partial, "{:?}", found.warnings);
+        assert_eq!(found.data.unwrap()["state"], "closed");
+        assert_eq!(
+            source.requests(),
+            [
+                "program example",
+                "title org/hidden#4",
+                "full title",
+                "program page",
+                "fragment"
+            ]
+        );
+    }
+
+    for stale in [false, true] {
+        let mut store = Store::memory()?;
+        if stale {
+            store.upsert_issue(&wave_issue("org/hidden", "stale-id", 9), chrono::Utc::now())?;
+        }
+        let source = Source {
+            historical: true,
+            ..Source::default()
+        };
+        let wanted = references(&[("org/hidden", 4), ("ORG/Hidden", 5)]);
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let lookup = Engine::new(&mut store, &source, config(7))
+                .issues_by_github("example", &wanted, freshness)?;
+            let how = if freshness == Freshness::Offline {
+                WaveLookup::Cached
+            } else {
+                WaveLookup::Fetched
+            };
+            assert_eq!(kinds(&lookup), [how, how]);
+            assert!(lookup.warnings.is_empty(), "{:?}", lookup.warnings);
+            assert_eq!(lookup.results[0].1.as_ref().unwrap()["state"], "closed");
+            assert_eq!(lookup.results[1].1.as_ref().unwrap()["id"], "wave-5");
+            assert_eq!(
+                source.requests(),
+                [
+                    "program example",
+                    if stale {
+                        "stale-id"
+                    } else {
+                        "repos org/hidden"
+                    },
+                    "title org/hidden#4",
+                    "full title",
+                    "program page",
+                    "fragment",
+                    "issues hidden-id None",
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_skipped_or_inconclusive_fragment_does_not_cache_absence() -> Result<()> {
+    use WaveLookup::*;
+    let mut store = Store::memory()?;
+    let mut source = Source {
+        historical: true,
+        ..Source::default()
+    };
+    let missing = Engine::new(&mut store, &source, config(4)).issue(
+        "org/hidden#4",
+        Freshness::Default,
+        "example",
+    )?;
+    assert!(missing.data.is_none() && missing.partial);
+    assert_eq!(source.count(), 4);
+    let found = Engine::new(&mut store, &source, config(4)).issue(
+        "org/hidden#4",
+        Freshness::Default,
+        "example",
+    )?;
+    assert_eq!(found.data.unwrap()["state"], "closed");
+
+    // The program page also answers another reference at the exact cap.
+    let mut store = Store::memory()?;
+    source.requests.borrow_mut().clear();
+    let wanted = references(&[("org/hidden", 4), ("org/hidden", 6)]);
+    let lookup = Engine::new(&mut store, &source, config(5)).issues_by_github(
+        "example",
+        &wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [SkippedBudget, Fetched]);
+    assert_eq!(source.count(), 5);
+
+    let mut store = Store::memory()?;
+    source.removed = vec![4];
+    let wanted = &wanted[..1];
+    let lookup = Engine::new(&mut store, &source, config(10)).issues_by_github(
+        "example",
+        wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&lookup), [Error]);
+    assert!(lookup.warnings.join(" ").contains("title fragment"));
+    let offline = Engine::new(&mut store, &source, config(10)).issues_by_github(
+        "example",
+        wanted,
+        Freshness::Offline,
+    )?;
+    assert_eq!(kinds(&offline), [SkippedOffline]);
+    source.removed.clear();
+    let retry = Engine::new(&mut store, &source, config(5)).issues_by_github(
+        "example",
+        wanted,
+        Freshness::Default,
+    )?;
+    assert_eq!(kinds(&retry), [Fetched]);
+    Ok(())
 }
 
 #[test]

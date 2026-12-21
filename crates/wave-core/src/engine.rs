@@ -536,18 +536,59 @@ impl ProgramPage {
             Self::Unread => return None,
             Self::Complete(page) | Self::Partial(_, page) => page,
         };
-        let issue = page.data.iter().find(|issue| {
-            repo_name(issue).is_some_and(|name| name.eq_ignore_ascii_case(repo))
-                && github_issue_number(issue) == Some(number)
-                && issue["waveProgramId"]
-                    .as_str()
-                    .is_none_or(|id| id == program_id)
-        })?;
+        let issue = page
+            .data
+            .iter()
+            .find(|issue| matches_reference(issue, program_id, repo, number))?;
         Some(Cached {
             data: issue.clone(),
             fetched_at: page.fetched_at,
         })
     }
+}
+
+/// Repository UUIDs can go stale. Neither a UUID nor a fuzzy title match
+/// identifies a GitHub issue without its full name, number and program.
+fn lookup_identity<'a>(issue: &'a Value, program_id: &str) -> Option<(&'a str, u64)> {
+    if issue["waveProgramId"].as_str()? != program_id || record_id(issue).is_err() {
+        return None;
+    }
+    let repo = repo_name(issue)?;
+    let (owner, name) = repo.split_once('/')?;
+    if !valid_repo_part(owner) || !valid_repo_part(name) {
+        return None;
+    }
+    Some((repo, github_issue_number(issue).filter(|n| *n > 0)?))
+}
+
+fn matches_reference(issue: &Value, program_id: &str, repo: &str, number: u64) -> bool {
+    lookup_identity(issue, program_id)
+        .is_some_and(|(name, n)| name.eq_ignore_ascii_case(repo) && n == number)
+}
+
+/// Prefer a distinctive code span, then a pair of adjacent words. Don't
+/// repeat the original query or search for a bare issue number.
+fn title_fragment(title: &str) -> Option<String> {
+    let mut parts = title.split('`').skip(1);
+    while let (Some(code), Some(_)) = (parts.next(), parts.next()) {
+        let code = code.trim();
+        if (4..=64).contains(&code.len()) && code.chars().any(char::is_alphabetic) {
+            return Some(code.to_owned());
+        }
+    }
+    let words: Vec<_> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let pair = words
+        .windows(2)
+        .filter(|pair| {
+            pair.iter()
+                .all(|word| word.len() >= 3 && word.chars().any(char::is_alphabetic))
+        })
+        .max_by_key(|pair| pair[0].len() + pair[1].len())?;
+    let fragment = pair.join(" ");
+    (fragment != title.trim()).then_some(fragment)
 }
 
 /// What paging a listing of Wave issues for one GitHub issue found.
@@ -1492,10 +1533,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             else {
                 return Ok(RepoSearch::Budget);
             };
-            let page = match result {
+            let mut page = match result {
                 Ok(page) => page,
                 Err(error) => return Ok(RepoSearch::Failed(error)),
             };
+            // The endpoint is program-scoped. Do not learn a mapping from
+            // a record that explicitly names a different program.
+            page.data.retain(|record| {
+                record
+                    .get("waveProgramId")
+                    .is_none_or(|id| id == program_id)
+            });
             self.store
                 .save_repo_ids(program_id, &page.data, Utc::now())?;
             let mut named = page
@@ -1536,7 +1584,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     /// in the program, so when it does not yield the UUID (or the
     /// repository's listing cannot settle an issue), the issues are looked
     /// up one at a time as `dwave issue show OWNER/REPO#N` does: by GitHub
-    /// title, then the first page of the program's issues. A found issue
+    /// title, then the first page of the program's issues, with one page
+    /// of title fragment results as a last resort. A found issue
     /// carries its repository's UUID, so the repository's other issues are
     /// then listed. An issue is [`WaveLookup::NotInWave`] only on definite
     /// evidence (see there); that evidence is cached and trusted for
@@ -1633,7 +1682,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let cached = match &cached_program {
                 Some(program_id) => self
                     .store
-                    .cached_program_issue_by_github(program_id, repo, *number)?,
+                    .cached_program_issue_by_github(program_id, repo, *number)?
+                    .filter(|cached| matches_reference(&cached.data, program_id, repo, *number)),
                 None => None,
             };
             let cached = cached.filter(|cached| {
@@ -1793,7 +1843,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 let index = rest.remove(0);
                 let number = references[index].1;
                 let unread = matches!(program_page, ProgramPage::Unread);
-                match self.search_reference(&program_id, &repo, number, &mut program_page)? {
+                let result =
+                    self.search_reference(&program_id, &repo, number, &mut program_page)?;
+                // The last request may have loaded this page but left no
+                // budget for a fragment search. Keep its other matches.
+                if unread && !matches!(program_page, ProgramPage::Unread) {
+                    rest = self.use_program_page(
+                        &program_id,
+                        &program_page,
+                        references,
+                        rest,
+                        lookup,
+                    )?;
+                }
+                match result {
                     ReferenceSearch::Found(issue) => {
                         lookup.results[index] = WaveIssueLookup::record(WaveLookup::Fetched, issue);
                     }
@@ -1813,18 +1876,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         lookup.results[index] = WaveIssueLookup::missing(WaveLookup::Error);
                     }
                 }
-                if unread && !matches!(program_page, ProgramPage::Unread) {
-                    rest = self.use_program_page(
-                        &program_id,
-                        &program_page,
-                        references,
-                        rest,
-                        lookup,
-                    )?;
-                }
-                // A found issue records its repository's UUID.
-                if repo_id.is_none() {
-                    repo_id = self.store.repo_id(&program_id, &repo)?;
+                // A hit can also correct a stale mapping. The remaining
+                // references then share a listing under the new UUID.
+                let current = self.store.repo_id(&program_id, &repo)?;
+                if current != repo_id {
+                    repo_id = current;
+                    listed = false;
                 }
             }
         }
@@ -1868,9 +1925,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     /// Wave search by its GitHub title, then the first page of the
     /// program's issues in every state, which proves absence when it is the
     /// whole program. That page is read once per run and kept; when it is
-    /// the whole program, it alone answers later lookups. Either match is
-    /// verified by repository and number, and cached with its repository's
-    /// UUID.
+    /// the whole program, it alone answers later lookups. Only unresolved
+    /// references get one more search with a shorter title fragment.
     fn search_reference(
         &mut self,
         program_id: &str,
@@ -1888,9 +1944,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             limit: PAGE_LIMIT,
             ..RemoteQuery::default()
         };
+        let mut fragment = None;
         let mut tried = match self.request(|source| source.github_issue_title(repo, number)) {
             None => return Ok(ReferenceSearch::Budget),
             Some(Ok(Some(title))) => {
+                fragment = title_fragment(&title);
                 let search = RemoteQuery {
                     search: Some(title),
                     limit: 20,
@@ -1915,15 +1973,16 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 Ok(page) => {
                     let mut listed = HashSet::new();
                     for issue in &page.data {
-                        if let Ok(id) = record_id(issue) {
-                            listed.insert(id.to_owned());
+                        if lookup_identity(issue, program_id).is_some() {
+                            listed.insert(record_id(issue)?);
                         }
                     }
                     // A page shorter than Wave's own count may have dropped
                     // the issue, so it is not the whole program.
                     // Without Wave's count, it proves nothing either.
                     let whole = page.next_cursor.is_none()
-                        && page.total.is_some_and(|total| listed.len() as u64 >= total);
+                        && listed.len() == page.data.len()
+                        && page.total == Some(listed.len() as u64);
                     let issues = Cached {
                         data: page.data,
                         fetched_at,
@@ -1963,7 +2022,37 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         tried.push_str(", and ");
         tried.push_str(why);
+        if let Some(fragment) = fragment {
+            match self.search_fragment(program_id, repo, number, fragment) {
+                Ok(PageLookup::Found(issue)) => return Ok(ReferenceSearch::Found(issue)),
+                Ok(PageLookup::Budget) => return Ok(ReferenceSearch::Budget),
+                Ok(_) => tried.push_str(", and a title fragment search did not find it"),
+                Err(error) => {
+                    tried.push_str(&format!(", and a title fragment search failed ({error:#})"))
+                }
+            }
+        }
         Ok(ReferenceSearch::Unknown(tried))
+    }
+
+    /// One program-wide page in every state, even if an earlier search
+    /// used a stale repository UUID. Let Wave rank matches by default:
+    /// sorting by update time can bury closed issues under recent fuzzy
+    /// hits. A search miss never proves absence.
+    fn search_fragment(
+        &mut self,
+        program_id: &str,
+        repo: &str,
+        number: u64,
+        fragment: String,
+    ) -> Result<PageLookup> {
+        let search = RemoteQuery {
+            program_id: program_id.to_owned(),
+            search: Some(fragment),
+            limit: PAGE_LIMIT,
+            ..RemoteQuery::default()
+        };
+        self.lookup_pages(&search, repo, number, 1)
     }
 
     /// Reads the Wave issues of one repository, in every state, until the
@@ -1992,7 +2081,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut seen = HashSet::new();
         let mut cursor: Option<String> = None;
         // Evidence that the listing is this repository's, and complete.
-        let mut own_issues = false;
+        let mut valid = true;
         let mut listed = HashSet::new();
         let mut total = None;
         let failed = loop {
@@ -2013,22 +2102,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let now = Utc::now();
             total = total.max(page.total);
             for issue in &page.data {
-                if let Ok(id) = record_id(issue) {
-                    listed.insert(id.to_owned());
-                }
-                let same_repo = repo_name(issue)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))
-                    || issue["repo"]["id"].as_str() == Some(repo_id);
-                let same_program = issue["waveProgramId"]
-                    .as_str()
-                    .is_none_or(|id| id == program_id);
-                if !same_repo || !same_program {
-                    continue;
-                }
-                own_issues = true;
-                let Some(number) = github_issue_number(issue) else {
+                let Some((name, number)) = lookup_identity(issue, program_id) else {
+                    valid = false;
                     continue;
                 };
+                if !name.eq_ignore_ascii_case(repo) {
+                    valid = false;
+                    continue;
+                }
+                listed.insert(record_id(issue)?.to_owned());
                 let (found, rest): (Vec<usize>, Vec<usize>) = wanted
                     .iter()
                     .partition(|index| references[**index].1 == number);
@@ -2063,8 +2145,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     // An empty listing may come from a stale UUID, and one
                     // shorter than Wave's count (or without it) may have
                     // dropped rows.
-                    let complete = total.is_some_and(|total| listed.len() as u64 >= total);
-                    if !own_issues || !complete {
+                    if !valid || listed.is_empty() || total != Some(listed.len() as u64) {
                         return Ok(wanted);
                     }
                     // The whole repository was listed: these are not on Wave.
@@ -2113,6 +2194,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         .cached_issue_reference(program_id, &repo, number)?
                     {
                         let cached = self.issue_by_id(&id, freshness)?;
+                        if let Some(issue) = &cached.data {
+                            ensure!(
+                                matches_reference(issue, program_id, &repo, number),
+                                "Wave record does not match {repo}#{number} in {slug}"
+                            );
+                        }
                         // The issue may live on under a new Wave UUID, so a
                         // UUID Wave no longer has is not the last word.
                         if cached.data.is_some()
@@ -2144,25 +2231,29 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let as_of = cached.as_ref().map(|value| value.fetched_at);
         let now = Utc::now();
         let ttl = self.config.issue_ttl;
-        if freshness.allows_fetch(as_of, ttl, now) {
-            match self.request(|source| source.issue(id)) {
-                Some(result) => {
-                    let data = result?;
-                    let now = Utc::now();
-                    if let Some(issue) = &data {
-                        if !record_id(issue)?.eq_ignore_ascii_case(id) {
-                            bail!("Wave returned a different issue ID for {id}");
-                        }
-                        self.store.upsert_issue(issue, now)?;
-                    } else {
-                        self.store.set_issue_missing(id, now)?;
+        let refresh = freshness.allows_fetch(as_of, ttl, now);
+        if refresh {
+            if let Some(result) = self.request(|source| source.issue(id)) {
+                let data = result?;
+                let now = Utc::now();
+                if let Some(issue) = &data {
+                    if !record_id(issue)?.eq_ignore_ascii_case(id) {
+                        bail!("Wave returned a different issue ID for {id}");
                     }
-                    return Ok(Refresh::fetched(data, now));
+                    self.store.upsert_issue(issue, now)?;
+                } else {
+                    self.store.set_issue_missing(id, now)?;
                 }
-                None => return Ok(cached_value(cached, None, true, "issue", ttl, now)),
+                return Ok(Refresh::fetched(data, now));
             }
         }
-        Ok(cached_value(cached, None, false, "issue", ttl, now))
+        if let Some(issue) = cached.as_ref().and_then(|row| row.data.as_ref()) {
+            ensure!(
+                record_id(issue)?.eq_ignore_ascii_case(id),
+                "cached Wave issue ID does not match {id}"
+            );
+        }
+        Ok(cached_value(cached, None, refresh, "issue", ttl, now))
     }
 
     fn find_github_issue(
@@ -2193,8 +2284,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
 
         // The issue number and repo are the identity. The public title is
         // only used to cheaply narrow Wave's fuzzy search.
+        let mut fragment = None;
         match self.request(|source| source.github_issue_title(repo, number)) {
             Some(Ok(Some(title))) => {
+                fragment = title_fragment(&title);
                 let search = RemoteQuery {
                     search: Some(title),
                     limit: 20,
@@ -2243,6 +2336,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             PageLookup::Absent => return Ok(lookup_refresh(None, program)),
             PageLookup::NoRepoIssues { .. } | PageLookup::Budget | PageLookup::Unsettled => {}
         }
+        if let Some(fragment) = fragment {
+            match self.search_fragment(program_id, repo, number, fragment) {
+                Ok(PageLookup::Found(issue)) => {
+                    return Ok(lookup_refresh(Some(issue.data), program))
+                }
+                Err(error) => program
+                    .warnings
+                    .push(format!("Wave title fragment search failed: {error:#}")),
+                _ => {}
+            }
+        }
         program.warnings.push(format!(
             "could not complete lookup for {repo}#{number}; use the Wave issue UUID or narrow to its Wave program"
         ));
@@ -2266,6 +2370,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let mut listed = HashSet::new();
         let mut total = None;
         let mut own_issues = false;
+        let mut valid = true;
         for _ in 0..max_pages {
             let Some(result) = self.request(|source| source.issues_page(query, cursor.as_deref()))
             else {
@@ -2274,20 +2379,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let page = result?;
             total = total.max(page.total);
             for issue in page.data {
-                if let Ok(id) = record_id(&issue) {
-                    listed.insert(id.to_owned());
-                }
-                let same_program = issue["waveProgramId"]
-                    .as_str()
-                    .is_none_or(|id| id == query.program_id);
-                let same_repo =
-                    repo_name(&issue).is_some_and(|name| name.eq_ignore_ascii_case(repo));
-                // An issue under the UUID shows it is current, whatever
-                // the repository is called now.
-                let under_uuid = query.repo_id.is_some()
-                    && issue["repo"]["id"].as_str() == query.repo_id.as_deref();
-                own_issues |= (same_repo || under_uuid) && same_program;
-                if same_repo && same_program && github_issue_number(&issue) == Some(number) {
+                let Some((name, n)) = lookup_identity(&issue, &query.program_id) else {
+                    valid = false;
+                    continue;
+                };
+                let same_repo = name.eq_ignore_ascii_case(repo);
+                valid &= query.repo_id.is_none() || same_repo;
+                own_issues |= same_repo;
+                listed.insert(record_id(&issue)?.to_owned());
+                if same_repo && n == number {
                     let now = Utc::now();
                     self.store
                         .upsert_issue_for_program(&issue, Some(&query.program_id), now)?;
@@ -2312,7 +2412,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     // A repository listing without its issues may come from
                     // a stale UUID. One shorter than Wave's count, or
                     // without it, may have dropped the issue.
-                    let complete = total.is_some_and(|total| listed.len() as u64 >= total);
+                    let complete = valid && total == Some(listed.len() as u64);
                     if query.repo_id.is_some() && !own_issues {
                         return Ok(PageLookup::NoRepoIssues { complete });
                     }
@@ -2351,7 +2451,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         options: ListingOptions,
     ) -> Result<(Plan, Vec<String>)> {
         // The explained run starts with this budget, whatever is spent here.
-        let budget = self.remaining();
+        // A wave selector already spent part of this invocation's budget
+        // resolving the schedule. The next invocation gets the full cap.
+        let budget = if filter.applicants_wave.is_some() {
+            self.config.max_requests
+        } else {
+            self.remaining()
+        };
         let spent_before = (self.calls, self.source.remaining_requests());
         let mut measured = Measured::default();
         let mut warnings = Vec::new();
@@ -2542,7 +2648,18 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             self.config.program_ttl,
             now,
         );
-        let mut remaining = budget.saturating_sub(u64::from(program_request));
+        let schedule = if filter.applicants_wave.is_some() {
+            let cached = self.store.cached_waves(program_key)?;
+            Some(u64::from(options.freshness.allows_fetch(
+                cached.map(|waves| waves.fetched_at),
+                self.config.waves_ttl,
+                now,
+            )))
+        } else {
+            None
+        };
+        let setup = u64::from(program_request) + schedule.unwrap_or_default();
+        let mut remaining = budget.saturating_sub(setup);
         let mut repos = filter.repos.iter();
         let repo_lookup = online
             && repos.next().is_some_and(|first| {
@@ -2562,6 +2679,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 Bound::Exact
             },
             program: u64::from(program_request),
+            schedule,
             repo_lookup: u64::from(repo_lookup),
             probe: 0,
             pages: Some(0),
@@ -2629,8 +2747,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         .filter(|_| (next == NextSync::Full && mandatory) || resumed_full);
                     // Like the hint in `sync_scope`'s budget error: what
                     // precedes the pages, with a probe, and 5% spare.
-                    let before =
-                        next_run.program + next_run.repo_lookup + u64::from(next == NextSync::Full);
+                    let before = setup + next_run.repo_lookup + u64::from(next == NextSync::Full);
                     plan.suggested_max_requests = plan
                         .auto_max_requests
                         .is_none()
@@ -2641,8 +2758,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         });
         match next_run.pages {
             Some(pages) => {
-                next_run.requests =
-                    Some(next_run.program + next_run.repo_lookup + next_run.probe + pages);
+                next_run.requests = Some(setup + next_run.repo_lookup + next_run.probe + pages);
             }
             None => next_run.bound = Bound::Unknown,
         }

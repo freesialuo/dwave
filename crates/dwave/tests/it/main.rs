@@ -7,6 +7,7 @@ mod applied;
 mod cli;
 mod farms;
 mod github_drift;
+mod links;
 mod reconcile;
 mod repo_health;
 mod repo_resolution;

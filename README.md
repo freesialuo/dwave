@@ -58,6 +58,7 @@ dwave repos --sort available --hide-farms             # ...leaving out templated
 dwave issues --preset unassigned --sort weighted --limit 10  # rank individual issues by points × multiplier
 dwave issues --preset unassigned --group-by repo
 dwave issues --preset unassigned --repo owner/repo --group-by repo --github  # GitHub-verified count
+dwave issues --github --unassigned --applicants-wave current --max-applicants 0
 dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 
 # Inspect a specific issue with GitHub cross-checking, then watch it.
@@ -77,6 +78,8 @@ Replace `owner/repo` and `123` with a real repository and issue number. Issue re
 ## Things to know
 
 - **Wave data is a snapshot.** Wave's PR status lags GitHub and its pending-application counts can stay at zero, so verify candidates with `--github` and on Wave before applying.
+- **Visible applicants** come from GitHub comments across all rounds by default. Use `--applicants-wave current` or a wave number to count only that round, including on older issues. A comment records an application, which may no longer be pending.
+- **Open an issue on Drips** with the Wave and Apply links printed by `issue show` when the program and issue ID are verified. Check eligibility on Drips before applying.
 - **Requests are budgeted.** Each run has a request budget, 50 by default (`max_requests`); a first full sync that needs more raises it by itself, up to 400, unless you pass `--max-requests`, which is a strict cap. Program-wide queries sync tens of pages on a cold cache; a single `--repo OWNER/REPO` keeps most queries to a few requests, and `--explain` shows the cost first.
 - **GitHub features use your token** from `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth login`. Without one, `--github` falls back to the REST API at about 2 requests per uncached issue.
 - **For scripts**, use `--json` or `--ndjson`, always check `meta.partial` and `meta.warnings`, and treat exit code `10` as "changes found" for `watch check`, `applied --changes` and `issues --new-since-last`.

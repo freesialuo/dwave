@@ -102,14 +102,22 @@ Groups default to issue count, then weighted points, then name. `--sort weighted
 ```sh
 dwave issues --github --max-applicants 0 --unassigned
 dwave issues --github --max-applicants 2 --group-by repo --json
+dwave issues --github --applicants-wave current --max-applicants 0 --unassigned
+dwave issues --github --applicants-wave 3 --json
 ```
 
 The inclusive limit counts distinct logins in visible Drips application comments. It works alongside the Wave filters. It says nothing about who is still pending. Add `--unassigned` or `--no-pr` to require availability too. The limit is applied before paging and grouping, except with `--new-since-last`, where GitHub filters a page already taken from the queue: a page can come back empty while later pages still match, so follow `page.next_page` even when `data` is empty. Each limit has its own `--new-since-last` queue.
 
 JSON and NDJSON include `github.applications` on checked issues, with `count`, `applicants`, `first_at` when known, `latest_at` and an optional `truncated` flag. Missing, legacy or incomplete history cannot prove a match, even for zero. Online checks refresh legacy projections. Unless already ruled out, these issues are left out, mark the result partial and stay queued for discovery retry. A visible count above the limit already rules out a match. See `meta.github_check.applicants` for `max`, `requires_available`, `over_limit` and `unknown`. A busy thread may remain incomplete after refresh.
 
+By default every visible application counts. With `--applicants-wave current` or a positive wave number, dwave selects comments from the scheduled start (inclusive) to the end (exclusive), then counts each login once. Someone who applies again in a later wave counts in both. An older issue with one application in wave 2 and none in wave 3 passes `--applicants-wave 3 --max-applicants 0`. This leaves issue dates, availability, and `--exclude-applied` unchanged. Omit the limit to see counts without filtering on them.
+
+The selector requires `--github` and a wave that has started and has valid dates. Between rounds, choose a number instead of `current`. Each resolved window gets its own discovery queue, shared by `current` and its number. The schedule lookup uses the same request budget, including for `--explain`, which still makes no GitHub requests. Offline runs need a cached schedule. A cached summary without individual application times cannot answer a windowed query. Online checks refresh affected issues, and offline checks report unknown coverage.
+
 ## Inspecting one issue
 
 `dwave issue show <ref>` shows one issue with labels and weighted points. `--body` adds the description to human output. The JSON record already includes the body when Wave provides one. `--github` verifies availability (see [GitHub cross-checking](github.md)).
+
+Use a Wave UUID, `owner/repo#123` or a GitHub issue URL. Follow **Wave issue** for details or **Apply** for the form. The links require a valid Wave UUID and a matching program record. A direct UUID lookup can work before the program is cached, in which case links are omitted. Formatting never triggers a network request. Even a closed or assigned issue can have an Apply URL.
 
 An `OWNER/REPO#N` whose cached Wave UUID Wave no longer has, or whose repository listing under a cached repository UUID holds none of its issues, is looked up again (rechecking the repository UUID, then program-wide); a complete listing under a UUID that the recheck confirms (or that was learned or confirmed within `listing_ttl`) settles that the issue is not in Wave. Either way the command fails with exit `1` and no JSON envelope: definite absence reads `issue "OWNER/REPO#N" not found`, while a lookup that could not settle it adds `(could not complete lookup …)`, which does not prove the issue is absent. A found issue records its repository's current UUID.

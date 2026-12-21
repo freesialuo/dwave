@@ -3,6 +3,7 @@ mod activity;
 mod applicant_tests;
 mod applied;
 mod args;
+mod links;
 mod render;
 mod repo_health;
 
@@ -18,6 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io, process::ExitCode, sync::Arc, time::Duration};
 use wave_core::{
+    applications::ApplicantWave,
     config::{
         default_config_path, default_db_path, parse_duration, validate_slug, Config, ConfigFile,
     },
@@ -26,7 +28,7 @@ use wave_core::{
         Engine, EngineConfig, Freshness, IssueReference, ListingOptions, Refresh, RepoOptions,
         AUTO_MAX_REQUESTS,
     },
-    filter::{Bound, Filter, GitHubCost, NextSync, Plan, Sort},
+    filter::{Bound, Filter, GitHubCost, Measured, NextSync, Plan, Sort},
     gateway::{Gateway, HostPolicy},
     github::{issue_reference, GitHubClient, GitHubResult, TakenBy, BATCH_SIZE},
     rollup::{group_by_repo, sort_groups, weighted_points},
@@ -206,7 +208,8 @@ fn cache_command(
 
 #[derive(Clone, Copy)]
 struct ApplicantFilter {
-    max: u64,
+    max: Option<u64>,
+    wave: Option<ApplicantWave>,
     available: bool,
 }
 
@@ -360,6 +363,43 @@ impl<'a> App<'a> {
                 "--group-by with --github needs --max-applicants or a filter for open issues nobody has taken: --no-pr or --unassigned (or a preset such as unassigned), without --has-pr, --assigned, or another --state"
             )));
         }
+        let mut schedule_warnings = Vec::new();
+        let mut schedule_partial = false;
+        let selected = args
+            .applicants_wave
+            .map(|selector| {
+                self.selected_wave(
+                    program,
+                    selector,
+                    false,
+                    &mut schedule_warnings,
+                    &mut schedule_partial,
+                )
+            })
+            .transpose()?;
+        filter.applicants_wave = selected
+            .as_ref()
+            .map(|selection| {
+                let wave = &selection.wave;
+                let number = wave["waveNumber"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("the wave has no valid number")?;
+                let since =
+                    wave_time(&wave["startDate"]).context("the wave has no valid start date")?;
+                let until =
+                    wave_time(&wave["endDate"]).context("the wave has no valid end date")?;
+                anyhow::ensure!(since < until, "the wave must end after it starts");
+                if since > self.now {
+                    return Err(usage(anyhow!("wave {number} has not started yet")));
+                }
+                Ok(ApplicantWave {
+                    number,
+                    since,
+                    until,
+                })
+            })
+            .transpose()?;
         // The pages of a verified listing are cut from the issues GitHub
         // leaves, so it reads the whole matching set like --all does.
         let paged_verify = verify && !args.all && args.group_by.is_none() && !args.new_since_last;
@@ -416,7 +456,16 @@ impl<'a> App<'a> {
         });
         if args.explain {
             let github = args.github.then_some(needed.is_some());
-            let mut report = self.explain(program, &filter, options, github)?;
+            let mut report = self.explain(
+                program,
+                &filter,
+                options,
+                github,
+                selected.map(|s| s.measured),
+            )?;
+            report.meta.applicants_wave = filter.applicants_wave;
+            report.meta.partial |= schedule_partial;
+            report.meta.warnings.extend(schedule_warnings);
             if filter.exclude_applied {
                 // The listed issues' comments are read; a rollup reads none.
                 let rows = match (args.group_by, args.all) {
@@ -432,7 +481,16 @@ impl<'a> App<'a> {
             }
             return Ok(report);
         }
-        let mut listing = self.engine().list(program, &filter, options)?;
+        let mut listing = match selected {
+            Some(mut selection) => {
+                // An incomplete schedule must not advance discovery.
+                selection.resolved.partial |= schedule_partial;
+                selection.resolved.warnings = schedule_warnings;
+                self.engine()
+                    .list_for_program(program, selection.resolved, &filter, options)?
+            }
+            None => self.engine().list(program, &filter, options)?,
+        };
         let mut issues = std::mem::take(&mut listing.data);
         let (mut total, mut total_exact) = (listing.total, listing.total_exact);
         if let Some(exclusion) = &mut exclusion {
@@ -497,12 +555,17 @@ impl<'a> App<'a> {
                 issues,
                 scope,
                 needed,
-                args.max_applicants
-                    .map(|max| ApplicantFilter { max, available }),
+                (filter.applicants_wave.is_some() || args.max_applicants.is_some()).then_some(
+                    ApplicantFilter {
+                        max: args.max_applicants,
+                        wave: filter.applicants_wave,
+                        available,
+                    },
+                ),
                 &mut listing.warnings,
             )?;
             issues = kept;
-            listing.partial |= summary.unverified > 0;
+            listing.partial |= summary.unverified > 0 || summary.incomplete_wave_histories > 0;
             if verify && args.new_since_last {
                 // Only now does an issue leave the queue: when it is
                 // reported, taken, or not on GitHub at all. One that GitHub
@@ -580,8 +643,16 @@ impl<'a> App<'a> {
                 (args.page, limit)
             };
             let weighted = options.sort == Sort::Weighted;
-            if weighted {
-                for issue in &mut issues {
+            let program_id = self.link_program_id(program)?;
+            for issue in &mut issues {
+                links::attach_wave_links(
+                    issue,
+                    program,
+                    program_id
+                        .as_deref()
+                        .filter(|id| *id == listing.plan.remote.program_id),
+                );
+                if weighted {
                     issue["dwave_weighted_points"] = json!(weighted_points(issue));
                 }
             }
@@ -603,6 +674,7 @@ impl<'a> App<'a> {
         report.meta.partial = listing.partial;
         report.meta.warnings = listing.warnings;
         report.meta.github_check = check;
+        report.meta.applicants_wave = filter.applicants_wave;
         report.meta.applied_check = exclusion.as_ref().map(applied::Exclusion::meta);
         // A closing PR does not bump the Wave issue, so its "no PR" flag lags.
         let listed = report
@@ -645,10 +717,12 @@ impl<'a> App<'a> {
         let filtered = scope != CheckScope::Listed;
         let available = filtered && applicants.is_none_or(|a| a.available);
         let mut check = GitHubCheck {
-            applicants: applicants.map(|a| render::ApplicantCheck {
-                max: a.max,
-                requires_available: a.available,
-                ..Default::default()
+            applicants: applicants.and_then(|a| {
+                a.max.map(|max| render::ApplicantCheck {
+                    max,
+                    requires_available: a.available,
+                    ..Default::default()
+                })
             }),
             filtered,
             scope,
@@ -669,8 +743,19 @@ impl<'a> App<'a> {
             let chunk: Vec<_> = issues.by_ref().take(BATCH_SIZE).collect();
             let references: Vec<_> = chunk.iter().map(issue_reference).collect();
             let remaining = needed.map(|n| n - kept.len());
-            let batch = if let Some(bound) = applicants {
-                let page = remaining.map(|n| (n, bound.max, bound.available));
+            let wave = applicants.and_then(|a| a.wave);
+            let max = applicants.and_then(|a| a.max);
+            let batch = if let Some(wave) = wave {
+                client.statuses_for_wave(
+                    &self.store,
+                    &references,
+                    self.freshness,
+                    self.now,
+                    wave,
+                    remaining.map(|n| (n, max, available)),
+                )
+            } else if let Some(max) = max {
+                let page = remaining.map(|n| (n, max, available));
                 client.statuses_for_applicants(
                     &self.store,
                     &references,
@@ -704,16 +789,21 @@ impl<'a> App<'a> {
                 // predicate is unknown. Never infer zero from missing comments.
                 let mut verified = result.verified();
                 let mut excluded = available && taken.is_some();
+                let history = result.observed().and_then(|s| s.applicant_history(wave));
+                if wave.is_some()
+                    && max.is_none()
+                    && !result.missing
+                    && !excluded
+                    && history.is_none_or(|h| h.truncated)
+                {
+                    check.incomplete_wave_histories += 1;
+                }
                 if let Some(bound) = check
                     .applicants
                     .as_mut()
                     .filter(|_| !excluded && !result.missing)
                 {
-                    match result
-                        .observed()
-                        .and_then(|s| s.applications.as_deref())
-                        .and_then(|history| history.at_most(bound.max))
-                    {
+                    match history.and_then(|h| h.at_most(bound.max)) {
                         Some(false) => {
                             bound.over_limit += 1;
                             excluded = true;
@@ -756,6 +846,12 @@ impl<'a> App<'a> {
         }
         // A page can finish partway through the last chunk.
         check.unchecked = check.issues - check.verified - check.missing - check.unverified;
+        if check.incomplete_wave_histories > 0 {
+            warnings.push(format!(
+                "Applicant history missing or incomplete for {} issue(s) in the selected wave",
+                check.incomplete_wave_histories
+            ));
+        }
         if let Some(bound) = &check.applicants {
             if bound.unknown > 0 {
                 warnings.push(format!("Applicant history missing or incomplete for {} issue(s); cannot confirm at most {} distinct visible applicants", bound.unknown, bound.max));
@@ -797,7 +893,7 @@ impl<'a> App<'a> {
             ..ListingOptions::default()
         };
         if args.explain {
-            return self.explain(program, &filter, options, None);
+            return self.explain(program, &filter, options, None, None);
         }
         let listing = self.engine().list(program, &filter, options)?;
         let mut report = Report::new(
@@ -838,8 +934,15 @@ impl<'a> App<'a> {
         filter: &Filter,
         options: ListingOptions,
         github: Option<bool>,
+        schedule: Option<Measured>,
     ) -> Result<Report> {
         let (mut plan, warnings) = self.engine().explain_measured(program, filter, options)?;
+        if let Some(cost) = schedule.filter(|cost| cost.requests > 0) {
+            let measured = plan.measured.get_or_insert_default();
+            measured.requests += cost.requests;
+            measured.program |= cost.program;
+            measured.schedule = cost.schedule;
+        }
         if let Some(stops_early) = github {
             let cost = self.github_cost(program, filter, options, &plan, stops_early)?;
             if let Some(run) = &mut plan.next_run {
@@ -888,7 +991,9 @@ impl<'a> App<'a> {
         // The run checks the listing a batch at a time, and a batch with
         // any status to fetch is one request.
         let pending_for = |batch: &[_]| {
-            if filter.max_applicants.is_some() {
+            if let Some(wave) = filter.applicants_wave {
+                client.pending_for_wave(&self.store, batch, self.freshness, self.now, wave)
+            } else if filter.max_applicants.is_some() {
                 client.pending_applicants(&self.store, batch, self.freshness, self.now)
             } else {
                 client.pending(&self.store, batch, self.freshness, self.now)
@@ -952,6 +1057,20 @@ impl<'a> App<'a> {
         Ok(cost)
     }
 
+    // A UUID lookup is global. Only format links when the cached program
+    // confirms the selected slug, without fetching it just for display.
+    fn link_program_id(&mut self, program: &str) -> Result<Option<String>> {
+        let cached = self.engine().program(program, Freshness::Offline)?.data;
+        if cached.get("slug").is_some_and(|slug| {
+            !slug
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(program))
+        }) {
+            return Ok(None);
+        }
+        Ok(cached["id"].as_str().map(str::to_owned))
+    }
+
     fn issue(
         &mut self,
         program: &str,
@@ -962,6 +1081,11 @@ impl<'a> App<'a> {
         let freshness = self.freshness;
         let refresh = self.resolve_issue(program, reference, freshness)?;
         let mut report = report_for(View::Issue { body }, refresh)?.program(program);
+        links::attach_wave_links(
+            &mut report.data,
+            program,
+            self.link_program_id(program)?.as_deref(),
+        );
         if github {
             let client = self.github()?;
             let result = client
@@ -1955,7 +2079,7 @@ mod tests {
     }
 
     /// The Wave record of o/r#`number`.
-    fn wave_issue(number: u64) -> Value {
+    pub(super) fn wave_issue(number: u64) -> Value {
         json!({
             "id": format!("wave-{number}"), "state": "open", "points": 50 * number,
             "title": format!("Issue {number}"),
@@ -1964,11 +2088,13 @@ mod tests {
         })
     }
 
-    const WAVE_PROGRAM: &str = "https://wave-api.drips.network/api/wave-programs/stellar";
+    pub(super) const WAVE_PROGRAM: &str =
+        "https://wave-api.drips.network/api/wave-programs/stellar";
     const WAVE_REPOS: &str = "https://wave-api.drips.network/api/wave-programs/program-id/repos";
-    const WAVE_ISSUES: &str = "https://wave-api.drips.network/api/issues?waveProgramId=program-id";
+    pub(super) const WAVE_ISSUES: &str =
+        "https://wave-api.drips.network/api/issues?waveProgramId=program-id";
 
-    fn wave_page(data: Vec<Value>) -> Value {
+    pub(super) fn wave_page(data: Vec<Value>) -> Value {
         let total = data.len();
         json!({"data": data, "pagination": {"hasNextPage": false, "nextCursor": null, "total": total}})
     }

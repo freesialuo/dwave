@@ -50,11 +50,18 @@ With `--explain`, `data` is the plan. `estimated_requests` is the page requests 
 - `estimated_issues`: the issue total behind the size.
 - `next_run`: `{"requests", "bound", "program", "repo_lookup", "probe", "pages"}`, the requests the next run would make in all and by kind; `bound` is `exact`, `about`, `at_most`, `at_least`, or `unknown` (then `requests` and `pages` are `null`).
 - `measured`: `{"requests", "program", "repo_lookup", "probe"}`, what this explain itself fetched and stored (`program` and `probe` are booleans).
+- With `--applicants-wave`, `measured.schedule` indicates whether the schedule was fetched and stored when resolving the window. `next_run.schedule` counts the schedule requests expected on the next run. Both totals include those requests.
 - `suggested_max_requests`: a `--max-requests` value that lets the next run finish its sync when the current budget does not.
 - `auto_max_requests`: the budget the next run raises itself to for a first (or resumed) full sync that does not fit the default one (only without `--max-requests`).
 - `next_run.github` (with `--github`): `{"requests", "bound", "issues", "cached", "authenticated", "batch_size"}`, the GitHub requests the run would make (`bound` as above; `issues` is `null` when the matching issues are not cached yet), the issues whose status is already cached, whether a token is available, and the issues per request.
 
+## Issue links
+
+When dwave can verify program membership and the issue UUID, `issue show` and individual `issues` records include `wave_url` for details and `apply_url` for the application form. Grouped rows omit both. These fields are optional even on success and say nothing about eligibility.
+
 ## GitHub fields
+
+With `issues --github --applicants-wave`, `meta.applicants_wave` records the resolved `number`, inclusive `since` and exclusive `until`, even for groups and empty results. Read `github.wave_applications` for the selected window. It has the same shape as the all-history `github.applications`, which remains unchanged. Missing means unknown and `truncated: true` makes the count a lower bound. With `--max-applicants`, see `meta.github_check.applicants.unknown` for unresolved limits. Without a limit, `meta.github_check.incomplete_wave_histories` counts incomplete annotations when present.
 
 With `--github`, each issue gains `github` and `github_as_of`. `github` is `null` when the check failed (see the warnings) or when there is definitively nothing to check, which `github_missing: true` (omitted otherwise) marks; otherwise it holds `state`, `assignees`, `linked_prs` (the 0.3.1 list built from timeline events alone, excluding PRs since unlinked), and the fields below. Use `prs` to include PRs that appear only in GitHub's list of closing PRs.
 
