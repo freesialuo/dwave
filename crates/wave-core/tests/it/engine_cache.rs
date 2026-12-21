@@ -1088,26 +1088,30 @@ fn incremental_candidates_keep_carryovers_but_not_wave_completions() -> Result<(
 #[test]
 fn no_pr_pagination_counts_only_confirmed_candidates() -> Result<()> {
     let mut store = Store::memory()?;
-    let mut paid = issue("paid", 1, false, RECENT);
-    paid["pointsEarned"] = json!(100);
+    let paid = |n| {
+        let mut row = issue(&format!("paid-{n}"), 1, false, RECENT);
+        row["pointsEarned"] = json!(100);
+        row
+    };
+    // Only one more match is needed, but 99 completed rows precede it.
+    let mut refill: Vec<_> = (1..100).map(paid).collect();
+    refill.push(issue("b", 1, false, RECENT));
     let source = Fixture::new([
         Reply::Program,
         page(
             2,
             None,
             Some("next"),
-            4,
-            vec![issue("a", 1, false, RECENT), paid],
+            103,
+            vec![issue("a", 1, false, RECENT), paid(0)],
         ),
-        page(
-            1,
-            Some("next"),
-            Some("last"),
-            4,
-            vec![issue("b", 1, false, RECENT)],
-        ),
+        page(100, Some("next"), Some("last"), 103, refill),
     ]);
-    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let config = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
     let filter = Filter {
         has_pr: Some(false),
         ..Filter::default()

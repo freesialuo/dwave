@@ -146,8 +146,10 @@ impl ListingOptions {
             + u64::from(filter.search.is_some() || filter.asks_for_availability())
     }
 
-    fn passthrough_limit(self, filter: &Filter, found: u64) -> u32 {
-        if filter.search.is_some() {
+    fn passthrough_limit(self, filter: &Filter, found: u64, continuing: bool) -> u32 {
+        // Keep the first candidate page small. Once a cursor is needed,
+        // a run of completed issues could otherwise cost one request per row.
+        if filter.search.is_some() || (continuing && filter.asks_for_availability()) {
             PAGE_LIMIT
         } else {
             (self.target(filter) - found).min(u64::from(PAGE_LIMIT)) as u32
@@ -155,7 +157,7 @@ impl ListingOptions {
     }
 
     fn describe_passthrough(self, filter: &Filter, plan: &mut Plan) {
-        plan.remote.limit = self.passthrough_limit(filter, 0);
+        plan.remote.limit = self.passthrough_limit(filter, 0, false);
         plan.estimated_requests = filter
             .search
             .is_none()
@@ -3603,7 +3605,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         while (matched.len() as u64) < target {
             let run = state.run.as_mut().expect("passthrough scan");
             let q = RemoteQuery {
-                limit: options.passthrough_limit(filter, matched.len() as u64),
+                limit: options.passthrough_limit(
+                    filter,
+                    matched.len() as u64,
+                    run.cursor.is_some(),
+                ),
                 ..remote.clone()
             };
             let request_started_at = Utc::now();
