@@ -11,7 +11,7 @@ cargo test --locked --workspace
 node --test scripts/npm-release.test.mjs
 ```
 
-CI runs the same checks on every pull request, plus the tests and an npm install smoke test on all five native targets. Pull requests that only change Markdown, `docs/` or `skills/` skip the Rust steps; their required checks still report.
+CI runs the same checks on every pull request, plus the tests and an npm install smoke test on all five native targets. Pull requests that only change Markdown, `docs/` or `skills/` skip those jobs. The `CI result` check, the only one `main` requires, passes when every job succeeded or was skipped for such a change.
 
 Changes to the `dwave/v1` JSON structure should preserve backwards compatibility for scripts and the companion skill ([`skills/dwave/SKILL.md`](skills/dwave/SKILL.md)). User documentation lives in [`docs/`](docs/README.md); keep it and the skill in step with behavior changes.
 
