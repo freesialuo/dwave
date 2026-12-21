@@ -3646,7 +3646,7 @@ fn concurrent_scope_serves_cache_without_fetching_the_same_page() -> Result<()> 
     let child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "concurrent_scope_serves_cache_without_fetching_the_same_page",
+            "engine_cache::concurrent_scope_serves_cache_without_fetching_the_same_page",
         ])
         .env(CHILD_CACHE, path)
         .output();

@@ -23,7 +23,7 @@ impl Fixture {
             .unwrap()
             .as_nanos();
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("{name}-{}-{unique}", std::process::id()));
+            .join(format!("cli-{name}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         Self { root }
     }

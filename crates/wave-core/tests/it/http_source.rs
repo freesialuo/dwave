@@ -78,7 +78,7 @@ fn json_response(body: &Value) -> Outcome {
 
 #[test]
 fn recorded_wave_shapes_and_encoded_query_round_trip() -> Result<()> {
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/wave_api.json"))?;
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/wave_api.json"))?;
     let transport = FixtureTransport::new([
         json_response(&fixture["program"]),
         json_response(&fixture["waves"]),
@@ -157,7 +157,7 @@ fn recorded_wave_shapes_and_encoded_query_round_trip() -> Result<()> {
 
 #[test]
 fn program_repos_encodes_filters_and_uses_page_numbers() -> Result<()> {
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/wave_api.json"))?;
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/wave_api.json"))?;
     let mut more = fixture["program_repos"].clone();
     more["pagination"]["hasNextPage"] = json!(true);
     let transport = FixtureTransport::new([

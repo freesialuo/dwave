@@ -76,8 +76,10 @@ fn root(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{name}-{}-{unique}", std::process::id()));
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "repo_resolution-{name}-{}-{unique}",
+        std::process::id()
+    ));
     fs::create_dir_all(&root).unwrap();
     root
 }
