@@ -29,29 +29,22 @@ env:
 jobs:
   native:
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    # GitHub retires the ubuntu-22.04 runners on 2027-04-17
+    # (actions/runner-images#14254); the 22.04 userland now comes from a
+    # container, so the glibc baseline does not depend on the host.
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","darwin-x64":"macos-15-intel","darwin-arm64":"macos-15","win32-x64":"windows-2025"}')[matrix.target] }}
     # Empty for macOS and Windows, which then run on the host.
-    container: ${{ matrix.container }}
+    container: ${{ startsWith(matrix.target, 'linux-') && 'ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f' || '' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # GitHub retires the ubuntu-22.04 runners on 2027-04-17
-          # (actions/runner-images#14254); the 22.04 userland now comes from
-          # a container, so the glibc baseline does not depend on the host.
-          - target: linux-x64
-            runner: ubuntu-24.04
-            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
-          - target: darwin-x64
-            runner: macos-15-intel
-          - target: darwin-arm64
-            runner: macos-15
-          - target: win32-x64
-            runner: windows-2025
+        # macOS runners queue far longer than Linux and Windows ones, so pull
+        # requests and pushes to main skip them; only release builds (which
+        # must ship darwin binaries) run the macOS targets. Runner and
+        # container are looked up from the target above, because an `include`
+        # entry for a target missing from this list would add it back.
+        target: ${{ fromJSON(inputs.release && '["linux-x64","linux-arm64","darwin-x64","darwin-arm64","win32-x64"]' || '["linux-x64","linux-arm64","win32-x64"]') }}
     env:
       # Only non-release runs touch the cache, and only pushes to main save it,
       # so tag builds can never consume a cache written by a pull request.
@@ -65,7 +58,7 @@ jobs:
       # (bundled SQLite, ring) with binutils for the glibc check, git for
       # checkout, zstd for actions/cache, PowerShell for the steps, and rustup.
       - name: Prepare Ubuntu 22.04 container
-        if: ${{ matrix.container }}
+        if: ${{ startsWith(matrix.target, 'linux-') }}
         shell: bash
         run: |
           set -euxo pipefail
