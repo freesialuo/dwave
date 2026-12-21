@@ -205,6 +205,9 @@ fn triage_groups_distinct_issues_and_preserves_evidence_offline() -> Result<()> 
     let data = &report["data"];
     let rows = data["issues"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
+    assert_eq!(data["verified_issues"], 4);
+    assert_eq!(data["observed_issues"], 2);
+    assert!(rows[3]["observed_at"].is_null());
     assert_eq!(data["excluded_issues"], 2);
     let current = fixture.mode("--triage", REPO, "current", &["--json"]);
     let current: Value = serde_json::from_slice(&current.stdout)?;
@@ -229,6 +232,12 @@ fn triage_groups_distinct_issues_and_preserves_evidence_offline() -> Result<()> 
     assert_eq!(data["due_soon"], 0);
     let human = fixture.mode("--triage", REPO, "1", &[]);
     let text = String::from_utf8(human.stdout)?;
+    assert!(text.contains("GitHub history for 2 of 4 issues"), "{text}");
+    assert!(
+        text.contains("Groups include every verified Wave issue, even without GitHub history"),
+        "{text}"
+    );
+    assert!(text.contains("completed  1"), "{text}");
     assert!(
         text.contains(id) && text.contains("awaiting_assignment") && text.contains("ended"),
         "{text}"

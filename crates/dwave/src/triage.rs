@@ -24,7 +24,7 @@ pub(crate) fn human(out: &mut impl Write, report: &Report) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "{} due soon (last 24h before Wave end) · {} of {} issues observed · Wave listing {}",
+        "{} due soon (last 24h before Wave end) · GitHub history for {} of {} issues · Wave listing {}",
         data["due_soon"],
         data["observed_issues"],
         data["verified_issues"],
@@ -33,7 +33,7 @@ pub(crate) fn human(out: &mut impl Write, report: &Report) -> io::Result<()> {
     if report.meta.partial {
         writeln!(
             out,
-            "Incomplete evidence. Counts cover observed records only."
+            "Incomplete evidence. Groups include every verified Wave issue, even without GitHub history."
         )?;
     }
     if data["excluded_issues"] != 0 {
