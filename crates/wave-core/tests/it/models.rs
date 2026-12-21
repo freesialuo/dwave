@@ -4,7 +4,7 @@ use wave_core::source::Page;
 
 #[test]
 fn projects_records_from_the_wire_fixture() {
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/wave_api.json")).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/wave_api.json")).unwrap();
     let program = Program::try_from(&fixture["program"]).unwrap();
     assert_eq!(program.slug.as_deref(), Some("stellar"));
     assert_eq!(program.name.as_deref(), Some("Stellar"));

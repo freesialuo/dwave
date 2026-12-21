@@ -588,7 +588,10 @@ fn file_store(name: &str) -> Result<(Store, std::path::PathBuf)> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{name}-{}-{unique}", std::process::id()))
+        .join(format!(
+            "repo_resolution-{name}-{}-{unique}",
+            std::process::id()
+        ))
         .join("cache.db");
     Ok((Store::open(&path)?, path))
 }
