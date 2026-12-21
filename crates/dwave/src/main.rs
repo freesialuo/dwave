@@ -3,9 +3,11 @@ mod activity;
 mod applicant_tests;
 mod applied;
 mod args;
+mod inspect;
 mod links;
 mod render;
 mod repo_health;
+mod triage;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
@@ -275,7 +277,8 @@ impl<'a> App<'a> {
                 Ok(report_for(View::Fields, refresh)?.program(program))
             }
             Command::Waves(args) => self.waves(program, args),
-            Command::Repos(args) if args.activity => self.activity(program, args),
+            Command::Repo(args::RepoCommand::Inspect { repo, local }) => self.inspect(repo, *local),
+            Command::Repos(args) if args.activity || args.triage => self.activity(program, args),
             Command::Repos(args) => self.repos(program, args),
             Command::Issues(args) => self.issues(program, args),
             Command::Sync(args) => self.sync(program, args),
@@ -283,7 +286,14 @@ impl<'a> App<'a> {
                 reference,
                 github,
                 body,
-            }) => self.issue(program, reference, *github, *body),
+                classify,
+            }) => {
+                let mut report = self.issue(program, reference, *github, *body)?;
+                if *classify {
+                    report.data["classification"] = wave_core::classify::classify(&report.data);
+                }
+                Ok(report)
+            }
             Command::Watch(command) => self.watch(program, command),
             Command::Applied(args) => self.applied(program, args),
             _ => unreachable!("local commands are handled before opening the engine"),
@@ -645,6 +655,9 @@ impl<'a> App<'a> {
             let weighted = options.sort == Sort::Weighted;
             let program_id = self.link_program_id(program)?;
             for issue in &mut issues {
+                if args.classify {
+                    issue["classification"] = wave_core::classify::classify(issue);
+                }
                 links::attach_wave_links(
                     issue,
                     program,

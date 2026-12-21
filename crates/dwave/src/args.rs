@@ -77,6 +77,9 @@ pub enum Command {
     /// Find repositories in the selected program to pass to `issues --repo`.
     #[command(after_help = REPOS_COLUMNS)]
     Repos(ReposArgs),
+    /// Check a public GitHub repository's stack and development requirements.
+    #[command(subcommand)]
+    Repo(RepoCommand),
     /// Refresh the cache for a query scope.
     Sync(SyncArgs),
     /// List issues in the selected program.
@@ -239,6 +242,10 @@ pub struct WavesArgs {
 
 #[derive(Args)]
 pub struct IssuesArgs {
+    /// Explain task categories using only the labels, title and description already returned.
+    #[arg(long, conflicts_with_all = ["group_by", "explain"])]
+    pub classify: bool,
+
     /// Start from a named filter. Explicit flags override its fields.
     #[arg(long, value_name = "NAME")]
     pub preset: Option<String>,
@@ -347,17 +354,24 @@ pub enum GroupByArg {
 #[derive(Args)]
 pub struct ReposArgs {
     /// Inspect assignment events for one repository during a wave. Online reads need a GitHub token.
-    #[arg(long, requires_all = ["repo", "wave"], conflicts_with_all = [
+    #[arg(long, group = "repository_report", requires_all = ["repo", "wave"], conflicts_with_all = [
         "search", "languages", "sort", "limit", "page", "hide_farms", "health", "candidates", "candidates_by"
     ])]
     pub activity: bool,
 
-    /// Exact repository for --activity.
-    #[arg(long, requires = "activity", value_name = "OWNER/REPO")]
+    /// Group issues by applications, assignment, review and completion for one wave.
+    /// Online GitHub history requires a token. The deadline window is the last 24 hours.
+    #[arg(long, group = "repository_report", requires_all = ["repo", "wave"], conflicts_with_all = [
+        "search", "languages", "sort", "limit", "page", "hide_farms", "health", "candidates", "candidates_by"
+    ])]
+    pub triage: bool,
+
+    /// Exact repository for --activity or --triage.
+    #[arg(long, requires = "repository_report", value_name = "OWNER/REPO")]
     pub repo: Option<String>,
 
-    /// Wave window for --activity.
-    #[arg(long, requires = "activity", value_name = "N|current", value_parser = wave_arg)]
+    /// Wave window for --activity or --triage.
+    #[arg(long, requires = "repository_report", value_name = "N|current", value_parser = wave_arg)]
     pub wave: Option<WaveSelector>,
 
     /// Fuzzy-match repository names and descriptions (for example, owner/repo).
@@ -487,11 +501,28 @@ pub struct SyncArgs {
 }
 
 #[derive(Subcommand)]
+pub enum RepoCommand {
+    /// Inspect up to 16 manifests and configuration files on the default branch.
+    /// Uses GitHub REST and the local cache. No checkout or project scripts.
+    Inspect {
+        #[arg(value_name = "OWNER/REPO")]
+        repo: String,
+        /// Check required tools locally. Results are never uploaded or cached.
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum IssueCommand {
     /// Show issue details, verified links and any closure or Wave completion.
     Show {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,
+
+        /// Explain task categories from the issue's labels, title and available description.
+        #[arg(long)]
+        classify: bool,
 
         /// Include the issue description in human output. JSON already contains the Wave record.
         #[arg(long)]

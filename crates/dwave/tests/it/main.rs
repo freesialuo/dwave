@@ -4,9 +4,11 @@
 mod activity;
 mod application_cycle;
 mod applied;
+mod classify;
 mod cli;
 mod farms;
 mod github_drift;
+mod inspect;
 mod links;
 mod reconcile;
 mod repo_health;

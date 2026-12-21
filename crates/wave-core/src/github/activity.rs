@@ -56,10 +56,14 @@ pub(crate) struct History {
     events_truncated: bool,
     applications: Vec<DateTime<Utc>>,
     applications_truncated: bool,
+    // Only triage requests this projection. A legacy activity record can
+    // still answer the historical part of an offline triage report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<triage::Snapshot>,
 }
 
 impl History {
-    fn parse(node: &Value) -> Option<Self> {
+    fn parse(repo: &str, node: &Value) -> Option<Self> {
         let timeline = &node["timelineItems"];
         let comments = &node["comments"];
         let incomplete = |connection: &Value| connection["pageInfo"]["hasPreviousPage"] != false;
@@ -109,6 +113,7 @@ impl History {
             events_truncated,
             applications,
             applications_truncated,
+            snapshot: triage::Snapshot::parse(repo, node),
         })
     }
 
@@ -120,7 +125,7 @@ impl History {
         window: &Range<DateTime<Utc>>,
         at: DateTime<Utc>,
         summary: &mut ActivitySummary,
-    ) -> Option<i64> {
+    ) -> (Option<i64>, triage::Observation) {
         summary.observed_issues += 1;
         summary.observed_at = summary.observed_at.max(Some(at));
         summary.oldest_observation_at =
@@ -163,17 +168,34 @@ impl History {
         summary.reassigned_issues += usize::from(reassigned);
         summary.carryover_issues += usize::from(!self.events_truncated && !active.is_empty());
 
-        if self.events_truncated || self.applications_truncated {
-            return None;
-        }
-        summary.complete_issues += 1;
-        let assigned = first?;
         let applied = self
             .applications
             .iter()
-            .filter(|date| window.contains(date))
-            .min()?;
-        (*applied <= assigned).then(|| (assigned - *applied).num_seconds())
+            .filter(|date| window.contains(date) && **date <= at)
+            .min()
+            .copied();
+        let complete = !self.events_truncated && !self.applications_truncated;
+        summary.complete_issues += usize::from(complete);
+        let sample = first
+            .zip(applied)
+            .filter(|(assigned, applied)| complete && applied <= assigned)
+            .map(|(assigned, applied)| (assigned - applied).num_seconds());
+        let confirmed = |value| (!self.events_truncated || value).then_some(value);
+        (
+            sample,
+            triage::Observation {
+                observed_at: at,
+                carryover: (!self.events_truncated).then_some(!active.is_empty()),
+                revoked: confirmed(revoked),
+                reassigned: confirmed(reassigned),
+                first_assignment_at: first,
+                first_application_at: applied,
+                prior: self.applications.iter().any(|date| *date < window.start),
+                comments_complete: !self.applications_truncated,
+                timeline_complete: !self.events_truncated,
+                snapshot: self.snapshot.clone(),
+            },
+        )
     }
 }
 
@@ -194,7 +216,7 @@ pub fn cache_activity(
     node: &Value,
     as_of: DateTime<Utc>,
 ) -> Result<()> {
-    let history = History::parse(node).context("missing GitHub assignment timeline")?;
+    let history = History::parse(repo, node).context("missing GitHub assignment timeline")?;
     write_history(store, &activity_key(repo, number)?, &history, as_of)
 }
 
@@ -211,11 +233,17 @@ fn write_history(store: &Store, key: &str, history: &History, at: DateTime<Utc>)
     )
 }
 
-fn fields() -> String {
-    format!(
-        "fragment S on Issue{{timelineItems(last:{TIMELINE_EVENTS},itemTypes:[ASSIGNED_EVENT,UNASSIGNED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
+fn fields(triage: bool) -> String {
+    let assignments = format!(
+        "timelineItems(last:{TIMELINE_EVENTS},itemTypes:[ASSIGNED_EVENT,UNASSIGNED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
          ...on AssignedEvent{{createdAt assignee{{...on User{{login}}}}}} \
-         ...on UnassignedEvent{{createdAt assignee{{...on User{{login}}}}}}}}}} \
+         ...on UnassignedEvent{{createdAt assignee{{...on User{{login}}}}}}}}}}"
+    );
+    if triage {
+        return issue_fragment("url state isDraft reviewDecision", "links:", &assignments);
+    }
+    format!(
+        "fragment S on Issue{{{assignments} \
          comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
     )
 }
@@ -232,6 +260,18 @@ impl GitHubClient {
         window: Range<DateTime<Utc>>,
         freshness: Freshness,
         now: DateTime<Utc>,
+    ) -> Result<ActivityBatch> {
+        self.collect_activity(store, (repo, numbers), window, freshness, now, None)
+    }
+
+    pub(super) fn collect_activity(
+        &self,
+        store: &Store,
+        (repo, numbers): (&str, &[u64]),
+        window: Range<DateTime<Utc>>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        mut observations: Option<&mut BTreeMap<u64, triage::Observation>>,
     ) -> Result<ActivityBatch> {
         ensure!(window.start < window.end, "invalid wave activity window");
         ensure!(window.start <= now, "wave activity window has not started");
@@ -253,12 +293,22 @@ impl GitHubClient {
                 .as_ref()
                 .map(|page| page.fetched_at)
                 .filter(|at| now < window.end || *at >= window.end);
-            if freshness.allows_fetch(as_of, self.ttl, now) {
-                pending.push((number, key));
+            let has_snapshot = page
+                .as_ref()
+                .is_some_and(|page| !page.body["snapshot"].is_null());
+            let missing_snapshot = observations.is_some() && !has_snapshot;
+            if freshness.allows_fetch(as_of, self.ttl, now)
+                || (missing_snapshot && freshness != Freshness::Offline)
+            {
+                pending.push((number, key, has_snapshot));
             } else if let Some(page) = page {
                 let history: History = serde_json::from_value(page.body)
                     .context("invalid cached assignment history")?;
-                samples.extend(history.observe(&window, page.fetched_at, &mut batch.summary));
+                let (sample, row) = history.observe(&window, page.fetched_at, &mut batch.summary);
+                samples.extend(sample);
+                if let Some(rows) = &mut observations {
+                    rows.insert(number, row);
+                }
                 batch.summary.cached_issues += 1;
                 stale += usize::from(Freshness::Default.allows_fetch(as_of, self.ttl, now));
             }
@@ -275,9 +325,13 @@ impl GitHubClient {
             };
             let issues: Vec<_> = chunk
                 .iter()
-                .map(|(number, _)| (repo.as_str(), *number))
+                .map(|(number, _, _)| (repo.as_str(), *number))
                 .collect();
-            let (body, aliases) = query_with_fields(&issues, &fields());
+            // Refresh the richer projection in the same request if a prior
+            // triage read populated it. A plain activity refresh must not
+            // erase review evidence or redate an old snapshot.
+            let rich = observations.is_some() || chunk.iter().any(|(_, _, saved)| *saved);
+            let (body, aliases) = query_with_fields(&issues, &fields(rich));
             let request = GraphQlRequest {
                 bearer_token: token.clone(),
                 body: serde_json::to_vec(&body)?,
@@ -331,15 +385,19 @@ impl GitHubClient {
                 ));
                 break;
             }
-            for ((_, key), (_, alias)) in chunk.iter().zip(aliases) {
+            for ((number, key, _), (_, alias)) in chunk.iter().zip(aliases) {
                 if errors.iter().any(|error| error["path"][1] == alias) {
                     continue;
                 }
-                let Some(history) = History::parse(&repository[&alias]) else {
+                let Some(history) = History::parse(&repo, &repository[&alias]) else {
                     continue;
                 };
                 write_history(store, key, &history, now)?;
-                samples.extend(history.observe(&window, now, &mut batch.summary));
+                let (sample, row) = history.observe(&window, now, &mut batch.summary);
+                samples.extend(sample);
+                if let Some(rows) = &mut observations {
+                    rows.insert(*number, row);
+                }
             }
         }
         let summary = &mut batch.summary;
@@ -414,6 +472,170 @@ mod tests {
             repo[format!("i{number}")] = node(&[(10, "AssignedEvent", "sam")], &[5]);
         }
         json!({"data":{"r0":repo}})
+    }
+
+    #[test]
+    fn triage_upgrades_legacy_history_and_recovers_after_budget_stop() -> Result<()> {
+        let store = Store::memory()?;
+        let issues: BTreeMap<_, _> = (1..=101).map(|n| (n, json!({"state":"open"}))).collect();
+        let wave = at(0)..at(90_000);
+        cache_activity(&store, "o/r", 1, &node(&[], &[0]), at(100))?;
+        let response = |numbers: Range<u64>| {
+            let mut repo = json!({"nameWithOwner":"O/R"});
+            for n in numbers {
+                let mut issue = node(&[], if n == 1 { &[0] } else { &[] });
+                issue["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
+                issue["state"] = json!("OPEN");
+                issue["assignees"] = json!({"nodes":[]});
+                issue["closedByPullRequestsReferences"] =
+                    json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
+                repo[format!("i{n}")] = issue;
+            }
+            graphql(json!({"data":{"r0":repo}}))
+        };
+        let first = scripted(1, Some("fixture"), [response(1..101)])?;
+        let read = |client: &GitHubClient, mode| {
+            client.triage(&store, "o/r", &issues, wave.clone(), mode, at(101))
+        };
+        let legacy = read(&first.client, Freshness::Offline)?;
+        assert_eq!(legacy.data["issues"][0]["applications"], "current");
+        assert_eq!(legacy.data["counts"]["unknown"], 101);
+        assert!(legacy.activity.partial);
+        assert_eq!(first.requests(), 0);
+        let partial = read(&first.client, Freshness::Default)?;
+        assert!(
+            partial.activity.partial
+                && partial
+                    .activity
+                    .warnings
+                    .iter()
+                    .any(|s| s.contains("budget"))
+        );
+        assert_eq!(partial.data["counts"]["unknown"], 1);
+        assert_eq!(first.requests(), 1);
+        let retry = scripted(1, Some("fixture"), [response(101..102)])?;
+        let full = read(&retry.client, Freshness::Default)?;
+        assert!(!full.activity.partial, "{:?}", full.activity.warnings);
+        assert_eq!(full.data["counts"]["awaiting_assignment"], 1);
+        assert_eq!(full.data["counts"]["no_applications"], 100);
+        assert_eq!(full.data["due_soon"], 0);
+        assert_eq!(full.data["issues"][0]["wait_seconds"], 101);
+        assert_eq!(retry.posted(0).0.matches(":issue(").count(), 1);
+        for mode in [Freshness::Offline, Freshness::Default] {
+            let cached = read(&retry.client, mode)?;
+            assert_eq!(cached.data, full.data);
+            assert_eq!(cached.activity.summary.cached_issues, 101);
+            assert_eq!(cached.activity.summary.requests, 0);
+        }
+        let regular = retry.client.activity(
+            &store,
+            "o/r",
+            &[1],
+            wave.clone(),
+            Freshness::Default,
+            at(102),
+        )?;
+        assert!(!regular.partial);
+        assert_eq!(retry.requests(), 1);
+        let refresh = scripted(1, Some("fixture"), [response(1..2)])?;
+        refresh
+            .client
+            .activity(&store, "o/r", &[1], wave.clone(), Freshness::Fresh, at(101))?;
+        assert!(refresh.posted(0).0.contains("reviewDecision"));
+        assert_eq!(read(&refresh.client, Freshness::Offline)?.data, full.data);
+        assert_eq!(refresh.requests(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn triage_reuses_batches_and_never_infers_review_from_open_state() -> Result<()> {
+        let store = Store::memory()?;
+        let mut body = answer(1..=10);
+        let mut issues = BTreeMap::new();
+        for number in 1..=10 {
+            let issue = &mut body["data"]["r0"][format!("i{number}")];
+            issue["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
+            issue["state"] = json!("OPEN");
+            issue["assignees"] = json!({"nodes":[{"login":"sam"}]});
+            let mut prs = vec![];
+            if number <= 6 {
+                prs.push(json!({
+                    "url":format!("https://github.com/O/R/pull/{number}"),
+                    "state": if number == 6 {"MERGED"} else {"OPEN"},
+                    "isDraft": number == 1,
+                    "reviewDecision": match number {
+                        2 => Some("CHANGES_REQUESTED"), 3 => Some("REVIEW_REQUIRED"),
+                        4 => Some("APPROVED"), _ => None
+                    },
+                }));
+            }
+            issue["closedByPullRequestsReferences"] =
+                json!({"nodes":prs,"pageInfo":{"hasNextPage":false}});
+            issues.insert(number, json!({"state":"open"}));
+        }
+        let repo = &mut body["data"]["r0"];
+        repo["i8"]["closedByPullRequestsReferences"]["nodes"] = json!([{
+            "url":"https://github.com/O/R/pull/17","state":"CLOSED","isDraft":false
+        }]);
+        issues.get_mut(&8).unwrap()["prLink"] = json!("https://github.com/O/R/pull/42");
+        repo["i7"]["timelineItems"] = node(
+            &[
+                (-1, "AssignedEvent", "old"),
+                (0, "UnassignedEvent", "old"),
+                (20, "AssignedEvent", "sam"),
+                (90_000, "UnassignedEvent", "sam"),
+            ],
+            &[],
+        )["timelineItems"]
+            .take();
+        repo["i8"]["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        repo["i9"]["assignees"]["nodes"] = json!([]);
+        repo["i9"]["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        repo["i9"]["timelineItems"]["nodes"] = json!([]);
+        repo["i10"]["links"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        let script = scripted(1, Some("fixture"), [graphql(body)])?;
+        let read = |mode, now| {
+            script
+                .client
+                .triage(&store, "o/r", &issues, at(0)..at(90_000), mode, now)
+        };
+        let batch = read(Freshness::Default, at(3600))?;
+        assert!(batch.activity.partial);
+        let rows = &batch.data["issues"];
+        for (i, review) in [
+            "draft",
+            "changes_requested",
+            "review_required",
+            "approved",
+            "unknown",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(rows[i]["group"], "open_pr");
+            assert_eq!(rows[i]["prs"][0]["review"], *review);
+        }
+        assert_eq!(rows[5]["group"], "merged_unclosed");
+        assert_eq!(rows[6]["group"], "assigned_no_pr");
+        assert_eq!(rows[6]["carryover"], true);
+        assert_eq!(rows[6]["reassigned"], true);
+        assert_eq!(rows[7]["applications"], "current");
+        assert_eq!(rows[7]["group"], "unknown");
+        assert_eq!(rows[8]["group"], "awaiting_assignment");
+        assert_eq!(rows[8]["comments_complete"], false);
+        assert_eq!(rows[8]["wait_seconds"], 3595);
+        assert_eq!(rows[8]["due_soon"], true);
+        assert_eq!(rows[9]["group"], "unknown");
+        assert_eq!(batch.data["counts"]["open_pr"], 5);
+        assert_eq!(batch.activity.summary.requests, 1);
+        assert_eq!(read(Freshness::Offline, at(3600))?.data, batch.data);
+        assert_eq!(read(Freshness::Offline, at(90_000))?.data["due_soon"], 0);
+        let query = script.posted(0).0;
+        assert!(query.contains("reviewDecision") && query.contains("links:timelineItems"));
+        assert_eq!(query.matches('{').count(), query.matches('}').count());
+        assert_eq!(query.matches(":issue(").count(), 10);
+        assert_eq!(script.requests(), 1);
+        Ok(())
     }
 
     #[test]

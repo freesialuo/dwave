@@ -98,6 +98,10 @@ impl Fixture {
     }
 
     fn run(&self, repo: &str, wave: &str, format: &[&str]) -> Output {
+        self.mode("--activity", repo, wave, format)
+    }
+
+    fn mode(&self, mode: &str, repo: &str, wave: &str, format: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_dwave"))
             .current_dir(&self.0)
             .env("DWAVE_CONFIG", self.0.join("config.toml"))
@@ -105,15 +109,7 @@ impl Fixture {
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
             .env("PATH", &self.0)
-            .args([
-                "repos",
-                "--offline",
-                "--activity",
-                "--repo",
-                repo,
-                "--wave",
-                wave,
-            ])
+            .args(["repos", "--offline", mode, "--repo", repo, "--wave", wave])
             .args(format)
             .output()
             .unwrap()
@@ -135,6 +131,109 @@ impl Fixture {
 
 fn event(kind: &str, login: &str, time: &str) -> Value {
     json!({"__typename": kind, "assignee": {"login": login}, "createdAt": time})
+}
+
+#[test]
+fn triage_requires_one_repository_and_wave_and_distinguishes_missing_scope() -> Result<()> {
+    for (rows, partial) in [(None, true), (Some(vec![]), false)] {
+        let (fixture, _store) = Fixture::seed(rows)?;
+        for wave in ["current", "2"] {
+            let result = fixture.mode("--triage", REPO, wave, &["--json"]);
+            assert!(result.status.success(), "{result:?}");
+            let report: Value = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(report["meta"]["partial"], partial, "{report}");
+            assert_eq!(report["meta"]["requests"], 0);
+            assert_eq!(report["data"]["wave_number"], 2);
+            assert_eq!(report["data"]["issues"], json!([]));
+            assert_eq!(report["data"]["counts"], json!({}));
+            assert_eq!(report["data"]["ended"], false);
+        }
+        for extra in ["--activity", "--health", "--candidates"] {
+            let output = fixture.mode("--triage", REPO, "current", &[extra]);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn triage_groups_distinct_issues_and_preserves_evidence_offline() -> Result<()> {
+    let id = "550e8400-e29b-41d4-a716-446655440000";
+    let mut completed = issue("finished", 4, "closed");
+    completed["pointsEarned"] = json!(0);
+    let mut late = issue("late", 5, "open");
+    late["createdAt"] = json!("2020-01-08T00:00:00Z");
+    let mut settled = issue("settled", 6, "closed");
+    settled["completedAt"] = json!("2019-12-31T23:59:59Z");
+    let mut carry = issue("older", 2, "open");
+    carry["createdAt"] = json!("2019-12-01T00:00:00Z");
+    completed["resolvedInWave"] = json!({"waveNumber":1});
+    let (fixture, store) = Fixture::seed(Some(vec![
+        issue(id, 1, "open"),
+        carry,
+        issue("unseen", 3, "open"),
+        completed,
+        late,
+        settled,
+    ]))?;
+    for (number, dates) in [
+        (1, vec!["2020-01-01T00:01:00Z", "2020-01-01T00:00:00Z"]),
+        (2, vec!["2019-12-31T23:59:59Z", "2020-01-08T00:00:00Z"]),
+    ] {
+        let mut node = history(vec![], &dates);
+        node["state"] = json!("OPEN");
+        node["assignees"] = json!({"nodes":[]});
+        node["closedByPullRequestsReferences"] =
+            json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
+        node["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
+        cache_activity(&store, REPO, number, &node, Utc::now())?;
+    }
+    let read = |format| -> Result<Value> {
+        let result = fixture.mode("--triage", REPO, "1", &[format]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    let report = read("--json")?;
+    assert_eq!(report, read("--ndjson")?);
+    assert_eq!(report["schema"], "dwave/v1");
+    assert_eq!(report["meta"]["requests"], 0);
+    assert_eq!(report["meta"]["partial"], true);
+    let data = &report["data"];
+    let rows = data["issues"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(data["excluded_issues"], 2);
+    let current = fixture.mode("--triage", REPO, "current", &["--json"]);
+    let current: Value = serde_json::from_slice(&current.stdout)?;
+    assert_eq!(current["data"]["excluded_issues"], 2);
+    for (row, group) in
+        rows.iter()
+            .zip(["awaiting_assignment", "prior_only", "unknown", "completed"])
+    {
+        assert_eq!(row["group"], group);
+        assert_eq!(data["counts"][group], 1);
+    }
+    assert_eq!(
+        rows[0]["wave_url"],
+        format!("https://www.drips.network/wave/stellar/issues/{id}")
+    );
+    assert_eq!(
+        rows[0]["github_url"],
+        "https://github.com/org/project/issues/1"
+    );
+    assert_eq!(rows[0]["wait_seconds"], 604800);
+    assert_eq!(data["seconds_remaining"], 0);
+    assert_eq!(data["due_soon"], 0);
+    let human = fixture.mode("--triage", REPO, "1", &[]);
+    let text = String::from_utf8(human.stdout)?;
+    assert!(
+        text.contains(id) && text.contains("awaiting_assignment") && text.contains("ended"),
+        "{text}"
+    );
+    Ok(())
 }
 
 fn history(events: Vec<Value>, applications: &[&str]) -> Value {

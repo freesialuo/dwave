@@ -59,6 +59,8 @@ With `--explain`, `data` is the plan. `estimated_requests` is the page requests 
 
 When dwave can verify program membership and the issue UUID, `issue show` and individual `issues` records include `wave_url` for details and `apply_url` for the application form, even when the issue is closed or Wave records completion (human output then says why the application is unavailable). Grouped rows omit both. These fields are optional even on success and say nothing about eligibility.
 
+With `issues --classify` or `issue show --classify`, each issue gains `classification`, an array of `{category, reasons}` objects. `category` is `contract`, `integration`, `frontend`, `test`, `docs`, or `unknown`. `reasons` is a list of strings based on that issue's own labels, title, and available description. See [Task categories](issues.md#task-categories).
+
 ## GitHub fields
 
 With `issues --github --applicants-wave`, `meta.applicants_wave` records the resolved `number`, inclusive `since` and exclusive `until`, even for groups and empty results. Read `github.wave_applications` for the selected window. It has the same shape as the all-history `github.applications`, which remains unchanged. Missing means unknown and `truncated: true` makes the count a lower bound. With `--max-applicants`, see `meta.github_check.applicants.unknown` for unresolved limits. Without a limit, `meta.github_check.incomplete_wave_histories` (omitted when zero) counts listed issues whose window history is missing or truncated; any such issue also sets `meta.partial` and adds a warning.
@@ -73,6 +75,13 @@ With `--github`, each issue gains `github` and `github_as_of`. `github` is `null
 `issues --github` also adds `meta.github_check` when it checked at least one issue: `filtered` (GitHub decided which rows stay), `scope` (`matching`, `listed`, or `new`), `issues` (handed to the check), `verified`, `taken`, `taken_by` (`{"closed", "assignee", "closing_pr", "referencing_pr"}`), `removed`, `missing` (GitHub definitively has no such issue, see [verify mode](github.md)), `unverified` (status unknown this time, or not reached by the budget), and `unchecked` (left for later pages); `issues` is always `verified + missing + unverified + unchecked`. In verify mode `page.total` counts confirmed issues, or repositories containing them with `--group-by repo`. For a multi-page discovery queue it includes candidates from other pages.
 
 Fields for applicant history (`github.applications`), Wave drift (`github_drift`), and applications (`dwave applied`) are described with those features in [GitHub cross-checking](github.md) and [Applications](applications.md).
+
+## Maintainer and contribution reports
+
+Both reports use an object as `data` in JSON and in the single NDJSON envelope. Check `meta.partial`, `meta.warnings`, `meta.as_of` and `meta.requests` in both formats.
+
+- `repo inspect` reports `repo`, `status` (`inspected`, `empty` or `unavailable`), `branch`, `commit`, `files`, `matched_files`, and `truncated`. `evidence` entries have `kind`, `name`, `value` and `path`. `requirements` entries give `tool`, `version` and `path`. `checks` adds `status` (`satisfied`, `missing`, `mismatch`, `unknown` or `unchecked`) and `installed` where available. See [Contribution preparation](repositories.md#contribution-preparation).
+- `repos --triage` reports `repo`, `wave_number`, `start_date`, `end_date`, `listing_as_of`, coverage (`listed_issues`, `excluded_issues`, `skipped_issues`, `verified_issues`, `observed_issues`), `requests`, `seconds_remaining`, `ended`, `deadline_window_seconds`, `due_soon`, grouped `counts`, and individual `issues`. Each issue has a `group` (`awaiting_assignment`, `assigned_no_pr`, `open_pr`, `merged_unclosed`, `completed`, `closed_unconfirmed`, `no_applications`, `prior_only` or `unknown`), `applications` (`current`, `prior_only`, `none` or `unknown`), and issue links. `first_application_at`, `first_assignment_at`, `wait_seconds`, `carryover`, `revoked`, `reassigned`, `due_soon`, and `observed_at` give time and assignment context. `comments_complete`, `timeline_complete`, and `links_complete` give coverage for the row. The `prs` entries give `url`, `state` and `review` (`draft`, `changes_requested`, `review_required`, `approved`, `unknown` or `null` for a PR whose state is other than open). See [Maintainer follow-up](repositories.md#maintainer-follow-up).
 
 ## Exit codes
 

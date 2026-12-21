@@ -11,6 +11,7 @@
 
 pub mod applications;
 pub mod applied;
+pub mod classify;
 pub mod config;
 pub mod drift;
 pub mod engine;
@@ -19,6 +20,7 @@ pub mod filter;
 pub mod gateway;
 pub mod github;
 pub mod health;
+pub mod inspect;
 pub mod models;
 pub mod repos;
 pub mod rollup;
