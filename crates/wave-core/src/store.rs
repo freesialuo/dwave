@@ -164,6 +164,10 @@ pub struct Cached<T> {
 #[serde(default)]
 pub(crate) struct ScopeState {
     pub generation: i64,
+    /// The visible listing was built with Wave's no-PR predicate. Legacy
+    /// incremental scans could add hidden PRs even to an exact scope.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_pr_verified: bool,
     pub as_of: Option<DateTime<Utc>>,
     // Bounds on observations in the visible generation. A cursor can be
     // resumed much later, and an incremental refresh only revisits a prefix.
@@ -200,6 +204,10 @@ pub(crate) enum ScanKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Scan {
     pub kind: ScanKind,
+    /// For no-PR increments, remove Has-PR rows first, then read No-PR rows.
+    /// Older scans have a cursor for neither partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_pass: Option<bool>,
     pub generation: i64,
     pub cursor: Option<String>,
     pub position: i64,
@@ -225,6 +233,7 @@ impl Scan {
         Self {
             generation,
             kind,
+            pr_pass: None,
             cursor: None,
             position: 0,
             paused: false,
@@ -814,6 +823,32 @@ impl Store {
         write_scope_state(&self.conn, scope, state, now)
     }
 
+    /// A PR may be visible only through Wave's listing predicate. Keep its
+    /// raw issue for history and remove membership only in this no-PR scope.
+    pub(crate) fn commit_pr_departures(
+        &mut self,
+        scope: &str,
+        program_id: &str,
+        issues: &[Value],
+        state: &ScopeState,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_scope_state(&tx, scope, state, now)?;
+        for issue in issues {
+            let id = write_issue(&tx, issue, Some(program_id), now)?;
+            tx.execute(
+                "UPDATE scope_membership SET stale = 1
+                 WHERE scope = ?1 AND generation = ?2 AND issue_id = ?3",
+                params![scope, state.generation, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // A page, the cursor following it, and any generation rollover commit together.
     pub(crate) fn commit_page(
         &mut self,
@@ -833,7 +868,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO scope_membership(scope, generation, issue_id, position, last_seen)
                  VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(scope, generation, issue_id) DO UPDATE SET last_seen=excluded.last_seen",
+                 ON CONFLICT(scope, generation, issue_id) DO UPDATE SET last_seen=excluded.last_seen, stale=0",
                 params![scope, generation, id, position + offset as i64, now.timestamp_millis()],
             )?;
         }

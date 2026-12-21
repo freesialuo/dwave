@@ -1077,9 +1077,18 @@ fn no_pr_listings_warn_that_wave_pr_status_lags_unless_github_checked() {
     let fixture = Fixture::new("no-pr-lag");
     {
         let mut store = fixture.store();
-        Engine::new(&mut store, &Source, EngineConfig::default())
-            .list("stellar", &Filter::default(), ListingOptions::default())
-            .unwrap();
+        for has_pr in [None, Some(false)] {
+            Engine::new(&mut store, &Source, EngineConfig::default())
+                .list(
+                    "stellar",
+                    &Filter {
+                        has_pr,
+                        ..Filter::default()
+                    },
+                    ListingOptions::default(),
+                )
+                .unwrap();
+        }
         // With --github the row stays only while GitHub confirms it is free.
         let free = GhIssueStatus::new("org/project", "open", [], []);
         cache_status(&store, "org/project", 77, Some(&free), Utc::now()).unwrap();
@@ -2829,10 +2838,10 @@ fn explain_budgets_for_the_github_checks_beyond_a_cached_page() {
             cursor: Option<&str>,
         ) -> anyhow::Result<Page<Issue>> {
             assert_eq!(cursor, None);
-            assert_eq!(query.limit, 20);
-            let mut page = OpenIssues { count: 20 }.issues_page(query, cursor)?;
+            assert_eq!(query.limit, 21);
+            let mut page = OpenIssues { count: 21 }.issues_page(query, cursor)?;
             page.total = Some(3800);
-            page.next_cursor = Some("20".into());
+            page.next_cursor = Some("21".into());
             Ok(page)
         }
 
@@ -2841,7 +2850,7 @@ fn explain_budgets_for_the_github_checks_beyond_a_cached_page() {
         }
     }
 
-    // A passthrough `issues --no-pr` knows the total but holds only 20 rows.
+    // A passthrough `issues --no-pr` holds one page plus a lookahead row.
     let fixture = Fixture::new("github-explain-prefix");
     Engine::new(&mut fixture.store(), &FirstPage, EngineConfig::default())
         .list(
@@ -2875,12 +2884,12 @@ fn explain_budgets_for_the_github_checks_beyond_a_cached_page() {
     assert_status(&human, 0);
     assert!(String::from_utf8_lossy(&human.stdout).contains("--max-requests 80"));
 
-    // Offline, only those 20 cached rows are ever considered.
+    // Offline, only those 21 cached rows are ever considered.
     let offline = envelope(&explain(&["--all", "--offline", "--json"]), 0);
     let next = &offline["data"]["next_run"];
     assert_eq!(next["requests"], 0);
     assert_eq!(next["github"]["requests"], 0);
-    assert_eq!(next["github"]["issues"], 20);
+    assert_eq!(next["github"]["issues"], 21);
 }
 
 #[test]
