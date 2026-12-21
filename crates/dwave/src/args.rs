@@ -168,7 +168,8 @@ Assigned work and pending applications have separate base/weighted totals.";
 #[derive(Args)]
 pub struct AppliedArgs {
     /// Compare reliable observations with the last check for this account and wave.
-    /// The first complete check seeds the baseline. Exit 10 for changes.
+    /// Save confirmed applications even when individual assignments conflict.
+    /// Initial conflicts are added silently once resolved. Exit 10 for changes.
     #[arg(long, requires = "wave")]
     pub changes: bool,
 

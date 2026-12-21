@@ -425,16 +425,20 @@ impl App<'_> {
             let wave_number = wave
                 .and_then(|wave| wave["waveNumber"].as_u64())
                 .context("the selected wave has no wave number")?;
-            let check = scan.record(
+            let (check, pending) = scan.record_with_pending(
                 &mut self.store,
                 program_id.context("--changes requires --wave")?,
                 wave_number,
                 &login,
                 slots.remaining,
+                &mut warnings,
             )?;
             summary["changes"] = json!({
                 "wave_number": wave_number, "seeded": check.seeded, "complete": check.complete,
             });
+            if !pending.is_empty() {
+                summary["changes"]["pending"] = Value::Array(pending);
+            }
             if args.github {
                 let coverage = check.github.unwrap_or_default();
                 partial |= !coverage.complete;

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::ChangeScan;
+use super::{ChangeScan, Pending};
 use crate::applied::Application;
 use crate::engine::Freshness;
 use crate::github::{GhIssueStatus, GhPr, GitHubClient};
@@ -39,20 +39,39 @@ pub(super) struct PrScan {
     rows: BTreeMap<String, (String, u64, Links)>,
 }
 
-fn disagrees(app: &Application, status: &GhIssueStatus, warnings: &mut Vec<String>) -> bool {
+fn compare_status(
+    matches: &mut BTreeMap<String, bool>,
+    warnings: &mut Vec<String>,
+    app: &Application,
+    status: &GhIssueStatus,
+) -> Option<Pending> {
     let names = |logins: &[String]| {
         logins
             .iter()
             .map(|name| name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>()
     };
-    if names(&status.assignees) != names(&app.assignees)
-        || super::state_conflict(app, &status.state)
-    {
-        warnings.push(format!("GitHub's newer status for {} disagrees with search. Previous ownership and slot observations are retained", app.key()));
-        return true;
+    let conflict = if names(&status.assignees) != names(&app.assignees) {
+        Some(Pending::new(
+            app,
+            "github_assignees_conflict",
+            "GitHub issue status and GitHub search disagree on assignees",
+        ))
+    } else if super::state_conflict(app, &status.state) {
+        Some(Pending::new(
+            app,
+            "github_state_conflict",
+            "GitHub issue status and GitHub search disagree on the issue state",
+        ))
+    } else {
+        None
+    };
+    let key = app.key();
+    if let Some(item) = &conflict {
+        warnings.push(item.warning(&key));
     }
-    false
+    matches.insert(key, conflict.is_none());
+    conflict
 }
 
 impl ChangeScan {
@@ -71,17 +90,26 @@ impl ChangeScan {
         self.rows.retain(|key, (app, ..)| {
             let conflict =
                 match github.cached_status_since(store, &app.repo, app.number, since, now) {
-                    Ok(Some(status)) => disagrees(app, &status, warnings),
-                    Ok(None) => false,
+                    Ok(Some(status)) => {
+                        compare_status(&mut self.status_matches, warnings, app, &status)
+                    }
+                    Ok(None) => None,
                     Err(error) => {
                         warnings.push(format!(
                             "Cannot verify cached GitHub status for {key}: {error:#}"
                         ));
-                        true
+                        Some(Pending::new(
+                            app,
+                            "github_status_unknown",
+                            "Cached GitHub status could not be verified",
+                        ))
                     }
                 };
-            self.uncertain |= conflict;
-            !conflict
+            if let Some(conflict) = conflict {
+                self.pending.insert(key.clone(), conflict);
+                return false;
+            }
+            true
         });
     }
 
@@ -122,10 +150,12 @@ impl ChangeScan {
                 Freshness::Offline => !Freshness::Default.allows_fetch(result.as_of, ttl, now),
                 Freshness::Default => true,
             });
-            if result.as_of >= self.search_as_of
-                && facts.is_some_and(|status| disagrees(app, status, warnings))
-            {
-                disagreements.push(key.clone());
+            if let Some(status) = facts.filter(|_| result.as_of >= self.search_as_of) {
+                if let Some(item) = compare_status(&mut self.status_matches, warnings, app, status)
+                {
+                    self.pending.insert(key.clone(), item);
+                    disagreements.push(key.clone());
+                }
             }
             if facts.is_some_and(|status| status.truncated) {
                 scan.coverage.truncated += 1;
@@ -159,7 +189,6 @@ impl ChangeScan {
             );
         }
         for key in disagreements {
-            self.uncertain = true;
             self.rows.remove(&key);
         }
     }

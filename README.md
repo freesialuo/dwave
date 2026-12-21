@@ -13,7 +13,7 @@ An unofficial, read-only command-line tool and Rust library for discovering, cac
 - **Task categories** (`--classify`) based on the issue's labels, title, and available description, with reasons for each match.
 - **Repository listings** with available issue counts, templated issue-farm detection, merge health, assignment activity, and a maintainer follow-up report for one wave.
 - **Contribution preparation** (`repo inspect`) with commit-pinned evidence for a GitHub repository's stack, toolchain and verification commands, plus optional local tool checks.
-- **Your applications**, with estimated slot usage, points, changes between runs, and award reconciliation for a wave.
+- **Your applications**, with estimated slot usage, points, changes between runs, and award reconciliation for a wave. `applied --changes` tracks confirmed applications while flagging individual conflicts for rechecking.
 - **An on-demand watchlist** with snapshot history, `dwave/v1` JSON output, and script-friendly exit codes.
 
 ## Installation

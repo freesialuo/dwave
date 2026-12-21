@@ -887,7 +887,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if rows.is_empty() {
-                let message = if report.meta.partial || info["complete"] != true {
+                let message = if info["seeded"] == true && info.get("pending").is_some() {
+                    "Baseline saved for confirmed applications. Incomplete evidence."
+                } else if report.meta.partial || info["complete"] != true {
                     "No confirmed changes. Incomplete evidence."
                 } else if info["seeded"] == true {
                     "Baseline saved."
