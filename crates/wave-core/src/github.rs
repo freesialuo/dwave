@@ -22,7 +22,7 @@ pub mod activity;
 const HOST: &str = "api.github.com";
 
 /// Issues checked by one GraphQL request. Each issue asks for at most
-/// [`ASSIGNEES`] + [`CLOSING_PRS`] + [`TIMELINE_EVENTS`] + [`COMMENTS`]
+/// `ASSIGNEES` + [`CLOSING_PRS`] + [`TIMELINE_EVENTS`] + [`COMMENTS`]
 /// nodes, so a full batch stays under 17,000 of GitHub's 500,000 nodes per
 /// query and costs about 5 of the 5,000 hourly rate-limit points. A full
 /// batch answers in well under GitHub's 10 s query timeout and its response
