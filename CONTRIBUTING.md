@@ -7,6 +7,7 @@ The Cargo workspace separates [`crates/wave-core`](crates/wave-core) from the [`
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 cargo test --locked --workspace
 node --test scripts/npm-release.test.mjs
 ```
