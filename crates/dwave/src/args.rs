@@ -488,7 +488,7 @@ pub struct SyncArgs {
 
 #[derive(Subcommand)]
 pub enum IssueCommand {
-    /// Show an issue with its points, labels and verified Wave and Apply links.
+    /// Show issue details, verified links and any closure or Wave completion.
     Show {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,
@@ -629,7 +629,7 @@ pub struct FilterArgs {
     #[arg(long, conflicts_with = "unassigned")]
     assigned: bool,
 
-    /// Match unassigned issues.
+    /// Match unassigned issues. Open candidates exclude completed Wave work.
     #[arg(long)]
     unassigned: bool,
 
@@ -637,7 +637,7 @@ pub struct FilterArgs {
     #[arg(long, conflicts_with = "no_pr")]
     has_pr: bool,
 
-    /// Match issues with no linked PR in Wave.
+    /// Match issues with no linked PR in Wave. Open candidates exclude completed Wave work.
     #[arg(long)]
     no_pr: bool,
 

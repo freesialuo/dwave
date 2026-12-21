@@ -140,13 +140,16 @@ impl ListingOptions {
     }
 
     fn target(self, filter: &Filter) -> u64 {
-        // A local title search must find a real match beyond this page before
-        // advertising the next one. The API total counts unfiltered issues.
-        u64::from(self.page) * u64::from(self.limit) + u64::from(filter.search.is_some())
+        // Local title and completion checks can remove rows from Wave's
+        // total. Confirm a match beyond the page before advertising it.
+        u64::from(self.page) * u64::from(self.limit)
+            + u64::from(filter.search.is_some() || filter.asks_for_availability())
     }
 
-    fn passthrough_limit(self, filter: &Filter, found: u64) -> u32 {
-        if filter.search.is_some() {
+    fn passthrough_limit(self, filter: &Filter, found: u64, continuing: bool) -> u32 {
+        // Keep the first candidate page small. Once a cursor is needed,
+        // a run of completed issues could otherwise cost one request per row.
+        if filter.search.is_some() || (continuing && filter.asks_for_availability()) {
             PAGE_LIMIT
         } else {
             (self.target(filter) - found).min(u64::from(PAGE_LIMIT)) as u32
@@ -154,7 +157,7 @@ impl ListingOptions {
     }
 
     fn describe_passthrough(self, filter: &Filter, plan: &mut Plan) {
-        plan.remote.limit = self.passthrough_limit(filter, 0);
+        plan.remote.limit = self.passthrough_limit(filter, 0, false);
         plan.estimated_requests = filter
             .search
             .is_none()
@@ -2703,8 +2706,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             Mode::ScopedSync => {
                 let next = self.next_scope_sync(&state, options, remaining, now);
-                // Recently updated pages only: usually one or two.
-                let recent_pages = (Some(1), Bound::AtLeast);
+                let both = plan.remote.has_pr == Some(false)
+                    && !state
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.pr_pass == Some(false));
+                let recent_pages = (Some(if both { 2 } else { 1 }), Bound::AtLeast);
                 let (pages, bound) = match next {
                     NextSync::Full => {
                         let probe = is_stale(state.probed_at, self.config.listing_ttl, now);
@@ -3004,6 +3011,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         });
         matches.retain(|issue| filter.matches(issue, now));
         let as_of = state.visible_as_of();
+        let unverified_pr =
+            filter.has_pr == Some(false) && as_of.is_some() && !state.no_pr_verified;
+        if unverified_pr {
+            partial = true;
+            warnings.push("the cached listing cannot confirm Wave's no-PR filter. Run this query online with --fresh --full to verify it".into());
+        }
         if options.freshness == Freshness::Offline && is_stale(as_of, self.config.listing_ttl, now)
         {
             warnings.push(if as_of.is_none() {
@@ -3043,7 +3056,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
         partial |= unread;
         let mut deferred = false;
-        let mut total_exact = true;
+        let mut total_exact = !unverified_pr;
         if let Some((listed, total)) = state.short {
             partial = true;
             total_exact = false;
@@ -3140,6 +3153,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let count = matches.len() as u64;
             let total = if plan.mode == Mode::Passthrough
                 && filter.search.is_none()
+                && !filter.asks_for_availability()
                 && !reused_cache
                 && state.run.is_some()
             {
@@ -3165,11 +3179,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             warnings,
             total,
             // Rows that miss part of the scope count a lower bound; so does an
-            // unfinished title search or a deferred discovery.
+            // unfinished local filter or a deferred discovery.
             total_exact: total_exact
                 && !unread
                 && !deferred
-                && (filter.search.is_none() || state.run.is_none()),
+                && (state.run.is_none()
+                    || (filter.search.is_none() && !filter.asks_for_availability())),
             plan,
             held,
         })
@@ -3210,7 +3225,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 as_of
             };
-            let rank = (observed, std::cmp::Reverse(key));
+            let verified = plan.remote.has_pr != Some(false) || state.no_pr_verified;
+            let rank = (verified, observed, std::cmp::Reverse(key));
             if state.run.is_none() {
                 complete.push((rank, state));
             } else if prefix.as_ref().is_none_or(|(previous, _)| rank > *previous) {
@@ -3228,7 +3244,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             })
             .max_by(|left, right| left.0.cmp(&right.0))
             .or(prefix);
-        Ok(best.map(|((_, std::cmp::Reverse(key)), state)| (key, state)))
+        Ok(best.map(|((_, _, std::cmp::Reverse(key)), state)| (key, state)))
     }
 
     /// Whole-set results from an unfinished scope sync are incomplete; say how
@@ -3449,7 +3465,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 continue;
             }
             let (mode, remote): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
-            if mode == Mode::ScopedSync && remote.covers(&plan.remote) {
+            if mode == Mode::ScopedSync
+                && remote.covers(&plan.remote)
+                && (plan.remote.has_pr != Some(false) || state.no_pr_verified)
+            {
                 latest = state.first_request_at;
                 replacement = Some(remote);
             }
@@ -3586,7 +3605,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         while (matched.len() as u64) < target {
             let run = state.run.as_mut().expect("passthrough scan");
             let q = RemoteQuery {
-                limit: options.passthrough_limit(filter, matched.len() as u64),
+                limit: options.passthrough_limit(
+                    filter,
+                    matched.len() as u64,
+                    run.cursor.is_some(),
+                ),
                 ..remote.clone()
             };
             let request_started_at = Utc::now();
@@ -3718,11 +3741,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .ok()
                 .and_then(|overlap| watermark.checked_sub_signed(overlap))
         });
-        // Full scans push the narrow state, PR, and unassigned predicates, but
-        // an issue that closes, gains a PR, or gains an applicant leaves that
-        // result set. Incremental scans read the broader scope to see the
-        // change, and the local filter rechecks each predicate and drops it.
-        let incremental = RemoteQuery {
+        // Open and assigned status can be rechecked locally. Wave can return
+        // prLink=null even for hasPr=true, so a no-PR scope needs both
+        // partitions of the same update window. Never reuse a legacy broad
+        // cursor for a partition.
+        if remote.has_pr == Some(false)
+            && state
+                .run
+                .as_ref()
+                .is_some_and(|run| run.kind == ScanKind::Incremental && run.pr_pass.is_none())
+        {
+            let mut scan = Scan::new(ScanKind::Incremental, state);
+            scan.pr_pass = Some(true);
+            state.run = Some(scan);
+        }
+        let mut incremental = RemoteQuery {
             state: None,
             has_pr: None,
             assigned_applicant: None,
@@ -3730,6 +3763,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         while let Some(run) = &state.run {
             let query = if run.kind == ScanKind::Incremental {
+                incremental.has_pr = run.pr_pass;
                 &incremental
             } else {
                 remote
@@ -3821,8 +3855,23 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 bail!("Wave returned a repeated cursor for this scope");
             }
         }
+        if run.pr_pass == Some(true) {
+            if next.is_none() {
+                run.pr_pass = Some(false);
+                run.seen_cursors.clear();
+            }
+            run.cursor = next;
+            return self.store.commit_pr_departures(
+                key,
+                &remote.program_id,
+                &page.data,
+                state,
+                now,
+            );
+        }
         // An incremental scan reads a broader query, whose count is not the scope's.
         if run.kind != ScanKind::Incremental {
+            state.no_pr_verified = remote.has_pr == Some(false);
             state.total = page.total.or(state.total);
         }
         if next.is_none() {
@@ -4441,6 +4490,42 @@ mod listing_snapshot_tests {
         };
         let source = HttpWaveSource::new(Arc::new(Gateway::new(0, Default::default())?));
         Ok((reader, Store::open(path)?, filter, source))
+    }
+
+    #[test]
+    fn legacy_no_pr_membership_is_unverified_until_a_full_refresh() -> Result<()> {
+        let (mut reader, mut writer, _, source) = snapshot_fixture()?;
+        let filter = available_filter();
+        let key = scope_key(&filter.plan("program".into(), None, Sort::Updated, true))?;
+        let now = Utc::now();
+        let legacy = ScopeState {
+            generation: 1,
+            as_of: Some(now),
+            full_at: Some(now),
+            high_water: Some(now),
+            ..ScopeState::default()
+        };
+        let row = json!({"id":"hidden","state":"open","assignedApplicant":null,
+                         "prLink":null,"updatedAt":"2020-01-01T00:00:00Z"});
+        writer.commit_page(&key, "program", &[row], (1, 0), &legacy, now)?;
+        let mut engine = Engine::new(&mut reader, &source, EngineConfig::default());
+        for freshness in [Freshness::Default, Freshness::Offline] {
+            let listing = engine.list(
+                "stellar",
+                &filter,
+                ListingOptions {
+                    freshness,
+                    all: true,
+                    ..ListingOptions::default()
+                },
+            )?;
+            assert!(listing.partial && !listing.total_exact);
+            assert!(listing
+                .warnings
+                .iter()
+                .any(|w| w.contains("--fresh --full")));
+        }
+        Ok(())
     }
 
     #[test]

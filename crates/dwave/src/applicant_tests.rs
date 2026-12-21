@@ -42,6 +42,14 @@ fn wave_query(app: &mut App, selector: &str, extra: &[&str]) -> Result<Report> {
     app.run(&cli.command, "stellar")
 }
 
+fn open_node(comments: Value) -> Value {
+    json!({
+        "state":"OPEN", "assignees":{"nodes":[]}, "closedByPullRequestsReferences":{"nodes":[]},
+        "timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]},
+        "comments":{"pageInfo":{"hasPreviousPage":false},"nodes":comments}
+    })
+}
+
 #[test]
 fn carryover_issues_share_one_read_but_not_discovery_queues() -> Result<()> {
     let config = Config::default();
@@ -53,13 +61,6 @@ fn carryover_issues_share_one_read_but_not_discovery_queues() -> Result<()> {
     carry["id"] = json!("b3fc2d82-1fdf-4da3-8be6-bac0982cf43d");
     let comment = json!({"createdAt":"2020-01-01T00:00:00Z", "body":"has applied to work on this issue",
         "author":{"__typename":"User", "login":"alice"}});
-    let node = |comments: Value| {
-        json!({
-            "state":"OPEN", "assignees":{"nodes":[]}, "closedByPullRequestsReferences":{"nodes":[]},
-            "timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]},
-            "comments":{"pageInfo":{"hasPreviousPage":false},"nodes":comments}
-        })
-    };
     let fake = FakeGitHub::new(
         vec![
             (WAVE_PROGRAM, json!({"id":"program-id", "slug":"stellar"})),
@@ -72,7 +73,7 @@ fn carryover_issues_share_one_read_but_not_discovery_queues() -> Result<()> {
             (WAVE_ISSUES, wave_page(vec![carry.clone(), wave_issue(2)])),
             (WAVE_ISSUES, wave_page(vec![carry, wave_issue(2)])),
         ],
-        vec![json!({"data":{"r0":{"i1":node(json!([comment])), "i2":node(json!([]))}}})],
+        vec![json!({"data":{"r0":{"i1":open_node(json!([comment])), "i2":open_node(json!([]))}}})],
     );
     let mut app = App::new(
         &config,
@@ -219,6 +220,107 @@ fn seed(app: &App, number: usize, state: &str, applicants: &[&str]) {
         .map(|login| (Some(app.now), login.to_string()));
     status.applications = Some(Box::new(summarize(found, false)));
     cache_status(&app.store, "o/r", number as u64, Some(&status), app.now).unwrap();
+}
+
+#[test]
+fn wave_candidates_agree_across_refresh_modes_and_applicant_limits() -> Result<()> {
+    let config = Config::default();
+    let schedule = wave_page(vec![json!({
+        "id":"current", "waveNumber":2, "startDate":"2021-01-01T00:00:00Z",
+        "endDate":"2100-01-01T00:00:00Z"
+    })]);
+    let candidate = |n| {
+        let mut row = wave_issue(n);
+        row["assignedApplicant"] = Value::Null;
+        row["prLink"] = Value::Null;
+        row["updatedAt"] = json!("2025-01-01T00:00:00Z");
+        row
+    };
+    let mut carry = candidate(1);
+    carry["createdAt"] = json!("2020-01-01T00:00:00Z");
+    carry["completedAt"] = Value::Null;
+    let narrow = wave_page(vec![carry, candidate(2), candidate(3), candidate(4)]);
+    let mut settled = candidate(5);
+    settled["pointsEarned"] = json!(0);
+    let mut broad = narrow["data"].as_array().unwrap().clone();
+    broad.push(settled);
+    let mut repo = json!({});
+    for number in 1..=4 {
+        let comments = (1..number)
+            .map(|i| {
+                json!({
+                    "createdAt":"2025-01-01T00:00:00Z", "body":"has applied to work on this issue",
+                    "author":{"__typename":"User", "login":format!("user-{i}")}
+                })
+            })
+            .collect();
+        repo[format!("i{number}")] = open_node(Value::Array(comments));
+    }
+    let fake = FakeGitHub::new(
+        vec![
+            (WAVE_PROGRAM, json!({"id":"program-id", "slug":"stellar"})),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                schedule,
+            ),
+            (WAVE_ISSUES, narrow.clone()),
+            (WAVE_ISSUES, narrow.clone()),
+            (WAVE_ISSUES, wave_page(vec![candidate(6)])),
+            (WAVE_ISSUES, wave_page(broad)),
+            (WAVE_ISSUES, narrow.clone()),
+            (WAVE_ISSUES, narrow),
+        ],
+        vec![
+            json!({"data":{"r0":repo}}),
+            json!({"data":{"r0":{"i5":open_node(json!([]))}}}),
+        ],
+    );
+    let mut app = App::new(
+        &config,
+        Store::memory()?,
+        Some(9),
+        Freshness::Default,
+        Utc::now(),
+    )?;
+    app.github_token = Some(Some("test".into()));
+    app.gateway = Arc::new(Gateway::with_transport(9, HostPolicy::default(), fake)?);
+    app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+
+    // Expire only the listing. Every pass sees the same GitHub and schedule data.
+    app.engine_config.listing_ttl = Duration::ZERO;
+    let flags = ["--unassigned", "--no-pr", "--all"];
+    for (mode, requests) in [("cold", 5), ("incremental", 7), ("full", 9)] {
+        app.freshness = Freshness::Default;
+        let mut args = flags.to_vec();
+        if mode == "full" {
+            args.push("--full");
+        }
+        let online = wave_query(&mut app, "current", &args)?;
+        assert!(!online.meta.partial, "{:?}", online.meta.warnings);
+        app.freshness = Freshness::Offline;
+        for (cap, expected) in [
+            (Some("0"), vec!["wave-1"]),
+            (Some("1"), vec!["wave-1", "wave-2"]),
+            (Some("2"), vec!["wave-1", "wave-2", "wave-3"]),
+            (None, vec!["wave-1", "wave-2", "wave-3", "wave-4"]),
+        ] {
+            let mut args = flags.to_vec();
+            if let Some(max) = cap {
+                args.extend(["--max-applicants", max]);
+            }
+            let offline = wave_query(&mut app, "current", &args)?;
+            assert!(!offline.meta.partial, "{:?}", offline.meta.warnings);
+            if cap.is_none() {
+                assert_eq!(offline.data, online.data);
+            }
+            let rows = offline.data.as_array().unwrap();
+            assert!(rows.iter().all(|row| row["github"]["available"] == true));
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, expected, "{mode} cap {cap:?}");
+        }
+        assert_eq!(app.gateway.metrics().requests, requests);
+    }
+    Ok(())
 }
 
 #[test]

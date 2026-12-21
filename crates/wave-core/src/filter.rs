@@ -352,12 +352,24 @@ impl Filter {
         filter
     }
 
+    /// Open issues requested without an assignee or a PR, and neither opposite.
+    pub fn asks_for_availability(&self) -> bool {
+        self.constrained_state()
+            .is_some_and(|state| state.eq_ignore_ascii_case("open"))
+            && self.has_pr != Some(true)
+            && self.assigned != Some(true)
+            && (self.has_pr == Some(false) || self.assigned == Some(false))
+    }
+
     pub(crate) fn matches(&self, issue: &Value, now: DateTime<Utc>) -> bool {
         let state = issue["state"].as_str();
         let pending = issue["pendingApplicationsCount"].as_u64();
         let label_rows = issue["labels"].as_array();
         self.constrained_state()
             .is_none_or(|value| state.is_some_and(|state| state.eq_ignore_ascii_case(value)))
+            // Broad incremental pages and shared caches can include completed
+            // work even when the GitHub mirror is open and unassigned.
+            && !(self.asks_for_availability() && wave_completed(issue))
             && self
                 .pending
                 .is_none_or(|range| pending.is_some_and(|value| range.contains(value)))
@@ -488,6 +500,20 @@ pub(crate) fn issue_time(issue: &Value, field: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(issue[field].as_str()?)
         .ok()
         .map(|value| value.with_timezone(&Utc))
+}
+
+/// Positive Wave evidence only. A zero award counts, but a listed point
+/// value, applicants or malformed completion fields prove nothing.
+pub fn wave_completed(issue: &Value) -> bool {
+    let resolved = &issue["resolvedInWave"];
+    issue["pointsEarned"].is_number()
+        || issue_time(issue, "completedAt").is_some()
+        || resolved == true
+        || resolved.as_u64().is_some_and(|n| n > 0)
+        || resolved["waveNumber"].as_u64().is_some_and(|n| n > 0)
+        || resolved["id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
 }
 
 pub fn assigned(issue: &Value) -> Option<bool> {

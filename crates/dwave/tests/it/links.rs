@@ -10,6 +10,7 @@ use std::{
 use wave_core::{
     engine::{Engine, EngineConfig, Freshness, ListingOptions},
     filter::Filter,
+    github::{cache_status, GhIssueStatus},
     source::{Issue, Page, Program, RemoteQuery, Wave, WaveSource},
     store::Store,
 };
@@ -143,6 +144,13 @@ fn issue_show_links_only_to_a_verified_program_offline() -> Result<()> {
     // A UUID can be resolved without a program in the cache.
     let uncached = fixture.records(&["issue", "show", ISSUE_ID, "--json"], PROGRAM_SLUG);
     assert_no_links(&uncached[0]["data"]);
+    let output = fixture.run(&["issue", "show", ISSUE_ID], PROGRAM_SLUG);
+    assert_status(&output, 0);
+    let cold_human = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !cold_human.contains("https://www.drips.network/"),
+        "{cold_human}"
+    );
 
     let mut store = fixture.store();
     let source = Source(Vec::new());
@@ -170,15 +178,117 @@ fn issue_show_links_only_to_a_verified_program_offline() -> Result<()> {
         "{human}"
     );
     assert!(
-        human.contains(&format!("Apply: {WAVE_URL}/apply")),
+        human.contains("Application unavailable: issue is closed"),
         "{human}"
     );
+    assert!(
+        cold_human.contains("Application unavailable: issue is closed"),
+        "{cold_human}"
+    );
+    assert!(!human.contains("/apply"), "{human}");
     assert!(human.contains("GitHub issue: https://github.com/org/project/issues/77"));
 
     for program in ["stellar", STALE_SLUG] {
         let other = fixture.records(&["issue", "show", ISSUE_ID, "--json"], program);
         assert_eq!(other[0]["data"]["id"], ISSUE_ID);
         assert_no_links(&other[0]["data"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_show_blocks_a_settled_issue_even_when_github_is_open() -> Result<()> {
+    let fixture = Fixture::new("settled");
+    let mut store = fixture.store();
+    Engine::new(&mut store, &Source(Vec::new()), EngineConfig::default())
+        .program(PROGRAM_SLUG, Freshness::Default)?;
+    let mut row = issue(ISSUE_ID, 77);
+    row["pointsEarned"] = json!(0);
+    store.upsert_issue(&row, Utc::now())?;
+    cache_status(
+        &store,
+        "org/project",
+        77,
+        Some(&GhIssueStatus::new("org/project", "open", [], [])),
+        Utc::now(),
+    )?;
+
+    for format in ["--json", "--ndjson"] {
+        let records = fixture.records(
+            &["issue", "show", ISSUE_ID, "--github", format],
+            PROGRAM_SLUG,
+        );
+        let data = &records[0]["data"];
+        assert_eq!(data["github"]["available"], true);
+        assert_links(data);
+    }
+    let output = fixture.run(&["issue", "show", ISSUE_ID, "--github"], PROGRAM_SLUG);
+    assert_status(&output, 0);
+    let human = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        human.contains(&format!("Wave issue: {WAVE_URL}")),
+        "{human}"
+    );
+    assert!(
+        human.contains("Application unavailable: Wave records completion or settlement"),
+        "{human}"
+    );
+    assert!(!human.contains("/apply"), "{human}");
+    Ok(())
+}
+
+#[test]
+fn issue_show_blocks_an_issue_closed_on_github() -> Result<()> {
+    let fixture = Fixture::new("github-closed");
+    let mut store = fixture.store();
+    Engine::new(&mut store, &Source(Vec::new()), EngineConfig::default())
+        .program(PROGRAM_SLUG, Freshness::Default)?;
+    store.upsert_issue(&issue(ISSUE_ID, 77), Utc::now())?;
+    cache_status(
+        &store,
+        "org/project",
+        77,
+        Some(&GhIssueStatus::new("org/project", "closed", [], [])),
+        Utc::now(),
+    )?;
+
+    let output = fixture.run(&["issue", "show", ISSUE_ID, "--github"], PROGRAM_SLUG);
+    assert_status(&output, 0);
+    let human = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        human.contains(&format!("Wave issue: {WAVE_URL}")),
+        "{human}"
+    );
+    assert!(
+        human.contains("Application unavailable: issue is closed"),
+        "{human}"
+    );
+    assert!(!human.contains("/apply"), "{human}");
+    Ok(())
+}
+
+#[test]
+fn issue_show_labels_the_form_neutrally_without_a_confirmed_blocker() -> Result<()> {
+    let fixture = Fixture::new("form");
+    let mut store = fixture.store();
+    Engine::new(&mut store, &Source(Vec::new()), EngineConfig::default())
+        .program(PROGRAM_SLUG, Freshness::Default)?;
+    let open = issue(ISSUE_ID, 77);
+    let mut ambiguous = open.clone();
+    ambiguous["completedAt"] = json!("unknown");
+    ambiguous["resolvedInWave"] = json!({ "status": "unknown" });
+    ambiguous["pointsEarned"] = json!("0");
+
+    for row in [open, ambiguous] {
+        store.upsert_issue(&row, Utc::now())?;
+        let output = fixture.run(&["issue", "show", ISSUE_ID], PROGRAM_SLUG);
+        assert_status(&output, 0);
+        let human = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            human.contains(&format!("Application form: {WAVE_URL}/apply")),
+            "{human}"
+        );
+        assert!(!human.contains("Application unavailable"), "{human}");
     }
     Ok(())
 }

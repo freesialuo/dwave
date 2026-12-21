@@ -356,7 +356,7 @@ impl<'a> App<'a> {
         let mut filter = self.filter(args.preset.as_deref(), &args.filter)?;
         // The bound participates in the discovery key, never the Wave query.
         filter.max_applicants = args.max_applicants;
-        let available = args.github && asks_for_availability(&filter);
+        let available = args.github && filter.asks_for_availability();
         let verify = available || args.max_applicants.is_some();
         if args.github && args.group_by.is_some() && !verify {
             return Err(usage(anyhow!(
@@ -527,7 +527,7 @@ impl<'a> App<'a> {
             // run, even when the requested page is empty on a repeat.
             total_exact = false;
             Counted::Candidates
-        } else if verify || filter.search.is_some() {
+        } else if verify || filter.search.is_some() || filter.asks_for_availability() {
             Counted::Confirmed
         } else if !args.new_since_last
             && !whole
@@ -1215,18 +1215,6 @@ impl<'a> App<'a> {
             partial: refresh.partial,
         })
     }
-}
-
-/// Whether a filter asks for open issues nobody has taken: no PR, no
-/// assignee, or both, and neither of the opposites.
-fn asks_for_availability(filter: &Filter) -> bool {
-    filter
-        .state
-        .as_deref()
-        .is_some_and(|state| state.eq_ignore_ascii_case("open"))
-        && filter.has_pr != Some(true)
-        && filter.assigned != Some(true)
-        && (filter.has_pr == Some(false) || filter.assigned == Some(false))
 }
 
 /// Where what GitHub reported disagrees with the Wave record `issue`;

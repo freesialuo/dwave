@@ -945,6 +945,232 @@ fn incremental_unassigned_sync_sees_newly_assigned_issues() -> Result<()> {
 }
 
 #[test]
+fn hidden_pr_membership_survives_budget_resume_and_reentry() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut hidden = issue("hidden", 100, false, RECENT);
+    hidden["pendingApplicationsCount"] = json!(1);
+    let mut free = issue("free", 100, false, RECENT);
+    free["pendingApplicationsCount"] = json!(1);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![free.clone()]),
+        page(100, None, None, 2, vec![free.clone(), hidden.clone()]),
+        // Wave alone knows that "hidden" now has a PR. Its prLink is still null.
+        page(100, None, None, 1, vec![hidden.clone()]),
+        page(100, None, None, 1, vec![free.clone()]),
+        // On the next refresh the issue genuinely becomes available again.
+        page(100, None, None, 0, vec![]),
+        page(100, None, None, 2, vec![free, hidden]),
+    ]);
+    let filter = unassigned();
+    Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &filter,
+        whole_set(),
+    )?;
+    let tight = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        max_requests: 1,
+        ..EngineConfig::default()
+    };
+    let paused = Engine::new(&mut store, &source, tight).list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&paused), ["free"]);
+    assert!(paused.partial && !paused.total_exact);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let resumed = engine.list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&resumed), ["free"]);
+    assert!(!resumed.partial);
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..whole_set()
+    };
+    assert_eq!(ids(&engine.list("stellar", &filter, offline)?), ["free"]);
+    let stale = EngineConfig {
+        listing_ttl: Duration::ZERO,
+        ..EngineConfig::default()
+    };
+    let again = Engine::new(&mut store, &source, stale).list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&again), ["free", "hidden"]);
+    let predicates: Vec<_> = source.queries().iter().map(|q| q.has_pr).collect();
+    assert_eq!(
+        &predicates[2..],
+        &[Some(true), Some(false), Some(true), Some(false)]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn incremental_candidates_keep_carryovers_but_not_wave_completions() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut carry = issue("carry", 100, false, "2025-01-01T00:00:00Z");
+    carry["pendingApplicationsCount"] = json!(2);
+    carry["pointsEarned"] = Value::Null;
+    carry["resolvedInWave"] = Value::Null;
+    let new = issue("new", 200, false, RECENT);
+    let mut settled = issue("settled", 300, false, RECENT);
+    settled["pointsEarned"] = json!(0);
+    let mut completed = issue("completed", 300, false, RECENT);
+    completed["completedAt"] = json!(RECENT);
+    let mut resolved = issue("resolved", 300, false, RECENT);
+    resolved["resolvedInWave"] = json!({"waveNumber": 1});
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![carry.clone()]),
+        page(100, None, None, 1, vec![carry.clone()]),
+        Reply::Program,
+        page(100, None, None, 0, vec![]),
+        // A broader incremental scan discovers a genuine addition alongside
+        // GitHub-open issues that have already been completed on Wave.
+        page(
+            100,
+            None,
+            None,
+            4,
+            vec![completed, new.clone(), resolved, settled],
+        ),
+        Reply::Program,
+        page(1, None, None, 2, vec![new.clone()]),
+        page(100, None, None, 2, vec![new, carry]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let filter = unassigned();
+    let discovery = ListingOptions {
+        new_since_last: true,
+        ..ListingOptions::default()
+    };
+    let cold = engine.list("stellar", &filter, whole_set())?;
+    assert_eq!(ids(&cold), ["carry"]);
+    assert!(engine.list("stellar", &filter, discovery)?.data.is_empty());
+    let fresh = ListingOptions {
+        freshness: Freshness::Fresh,
+        ..whole_set()
+    };
+    let incremental = engine.list("stellar", &filter, fresh)?;
+    assert_eq!(ids(&incremental), ["new", "carry"]);
+    assert_eq!(incremental.total, 2);
+    assert!(incremental.total_exact && !incremental.partial);
+    let groups = wave_core::rollup::group_by_repo(&incremental.data);
+    assert_eq!((groups[0].issues, groups[0].points), (2, 300));
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        limit: 1,
+        page: 2,
+        ..ListingOptions::default()
+    };
+    let second = engine.list("stellar", &filter, offline)?;
+    assert_eq!(ids(&second), ["carry"]);
+    assert_eq!(second.total, 2);
+    assert_eq!(ids(&engine.list("stellar", &filter, discovery)?), ["new"]);
+    let full = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            full: true,
+            ..fresh
+        },
+    )?;
+    assert_eq!(ids(&full), ids(&incremental));
+    assert!(!full.partial);
+    let queries = source.queries();
+    assert_eq!(queries[2].assigned_applicant, None);
+    assert_eq!(queries[2].has_pr, Some(true));
+    assert_eq!(queries[3].has_pr, Some(false));
+    assert_eq!(queries[5].assigned_applicant, Some(false));
+    assert_eq!(
+        store.cached_issue("settled")?.unwrap().data["pointsEarned"],
+        0
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn no_pr_pagination_counts_only_confirmed_candidates() -> Result<()> {
+    let mut store = Store::memory()?;
+    let paid = |n| {
+        let mut row = issue(&format!("paid-{n}"), 1, false, RECENT);
+        row["pointsEarned"] = json!(100);
+        row
+    };
+    // Only one more match is needed, but 99 completed rows precede it.
+    let mut refill: Vec<_> = (1..100).map(paid).collect();
+    refill.push(issue("b", 1, false, RECENT));
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            2,
+            None,
+            Some("next"),
+            103,
+            vec![issue("a", 1, false, RECENT), paid(0)],
+        ),
+        page(100, Some("next"), Some("last"), 103, refill),
+    ]);
+    let config = EngineConfig {
+        max_requests: 3,
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config);
+    let filter = Filter {
+        has_pr: Some(false),
+        ..Filter::default()
+    };
+    let options = ListingOptions {
+        limit: 1,
+        ..ListingOptions::default()
+    };
+    let first = engine.list("stellar", &filter, options)?;
+    assert_eq!(ids(&first), ["a"]);
+    assert_eq!(first.total, 2);
+    assert!(!first.total_exact && !first.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn cached_wave_evidence_only_removes_open_availability_matches() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut ambiguous = issue("ambiguous", 1, false, RECENT);
+    ambiguous["completedAt"] = json!("unknown");
+    ambiguous["resolvedInWave"] = json!({});
+    ambiguous["pointsEarned"] = json!("0");
+    let mut paid = issue("paid", 1, false, RECENT);
+    paid["pointsEarned"] = json!(100);
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 2, vec![paid.clone()]),
+        page(100, None, None, 2, vec![paid, ambiguous]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let history = Filter {
+        state: None,
+        ..Filter::default()
+    };
+    let all = engine.list("stellar", &history, whole_set())?;
+    assert_eq!(ids(&all), ["ambiguous", "paid"]);
+    let offline = ListingOptions {
+        freshness: Freshness::Offline,
+        ..whole_set()
+    };
+    for (assigned, has_pr) in [(None, Some(false)), (Some(false), None)] {
+        let filter = Filter {
+            assigned,
+            has_pr,
+            ..Filter::default()
+        };
+        assert_eq!(
+            ids(&engine.list("stellar", &filter, offline)?),
+            ["ambiguous"]
+        );
+    }
+    let open = engine.list("stellar", &Filter::default(), offline)?;
+    assert_eq!(ids(&open), ids(&all));
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn incremental_sync_sees_issues_that_close_or_gain_a_pr() -> Result<()> {
     let mut store = Store::memory()?;
     let closing = issue("closing", 300, false, RECENT);
@@ -963,7 +1189,8 @@ fn incremental_sync_sees_issues_that_close_or_gain_a_pr() -> Result<()> {
             3,
             vec![closing, gaining_pr, staying.clone()],
         ),
-        page(100, None, None, 3, vec![closed, with_pr, staying]),
+        page(100, None, None, 1, vec![with_pr]),
+        page(100, None, None, 2, vec![closed, staying]),
     ]);
     let config = EngineConfig {
         listing_ttl: Duration::ZERO,
@@ -980,10 +1207,17 @@ fn incremental_sync_sees_issues_that_close_or_gain_a_pr() -> Result<()> {
         .iter()
         .map(|query| (query.state.clone(), query.has_pr))
         .collect();
-    // Probe and full page stay narrow; the incremental page drops the state
-    // and PR predicates so departures are seen and filtered locally.
+    // Both incremental partitions include changes of state.
     let narrow = (Some("open".to_owned()), Some(false));
-    assert_eq!(pushed, [narrow.clone(), narrow, (None, None)]);
+    assert_eq!(
+        pushed,
+        [
+            narrow.clone(),
+            narrow,
+            (None, Some(true)),
+            (None, Some(false))
+        ]
+    );
     source.complete();
     Ok(())
 }
@@ -1190,7 +1424,7 @@ fn offline_local_filters_can_use_a_complete_broader_listing() -> Result<()> {
         ..ListingOptions::default()
     };
     let result = engine.list("stellar", &filters, options)?;
-    assert!(!result.partial);
+    assert!(result.partial && !result.total_exact);
     assert_eq!(result.as_of, cached.as_of);
     assert_eq!(result.total, 2);
     assert_eq!(ids(&result), ["a", "b"]);
@@ -1421,6 +1655,7 @@ fn repo_shortlist_uses_a_newer_complete_program_sync_and_preserves_discovery() -
         page(100, None, None, 2, vec![other, row]),
         // --fresh still refreshes the repository itself.
         Reply::Program,
+        page(100, None, None, 0, vec![]),
         page(100, None, None, 1, vec![repo_issue("later", 150)]),
     ]);
     let repo = Filter {
@@ -1475,7 +1710,7 @@ fn repo_shortlist_uses_a_newer_complete_program_sync_and_preserves_discovery() -
 }
 
 #[test]
-fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> Result<()> {
+fn repo_shortlist_keeps_no_pr_membership_over_a_wider_program_sync() -> Result<()> {
     let paged = ListingOptions::default();
     for (seed, options) in [
         (paged, paged),
@@ -1483,8 +1718,7 @@ fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> R
         (whole_set(), paged),
     ] {
         let mut store = Store::memory()?;
-        let mut taken = repo_issue("taken", 400);
-        taken["prLink"] = json!("pr");
+        let taken = repo_issue("hidden-pr", 400);
         let mut closed = repo_issue("closed", 400);
         closed["state"] = json!("closed");
         let row = repo_issue("open", 100);
@@ -1497,7 +1731,7 @@ fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> R
                 false,
                 vec![repo_record(REPO, REPO_UUID, 0, 0)],
             ),
-            page(if seed.all { 1 } else { 20 }, None, None, 0, vec![]),
+            page(if seed.all { 1 } else { 21 }, None, None, 0, vec![]),
             page(1, None, None, 3, vec![row.clone()]),
             page(100, None, None, 3, vec![row, taken, closed]),
         ]);
@@ -1507,27 +1741,26 @@ fn repo_shortlist_rechecks_state_and_pr_when_reusing_a_wider_program_sync() -> R
             has_pr: Some(false),
             ..Filter::default()
         };
-        assert!(engine.list("stellar", &repo, seed)?.data.is_empty());
+        let exact = engine.list("stellar", &repo, seed)?;
+        assert!(exact.data.is_empty());
         let all_states = Filter {
             state: None,
             ..Filter::default()
         };
         let broad = engine.list("stellar", &all_states, whole_set())?;
+        assert_eq!(broad.total, 3);
         for freshness in [Freshness::Default, Freshness::Offline] {
             let options = ListingOptions {
                 freshness,
                 ..options
             };
             let result = engine.list("stellar", &repo, options)?;
-            assert_eq!(ids(&result), ["open"]);
-            assert_eq!(result.as_of, broad.as_of);
+            assert_eq!(ids(&result), ids(&exact));
+            assert_eq!(result.as_of, exact.as_of);
             assert!(result.total_exact && !result.partial);
             let plan = engine.explain("stellar", &repo, options)?;
-            assert_eq!(plan.remote, broad.plan.remote);
+            assert_eq!(plan.remote, exact.plan.remote);
             assert_eq!(plan.next_sync, Some(NextSync::Cached));
-            let local = serde_json::to_value(&plan.local)?;
-            assert_eq!(local["state"], "open");
-            assert_eq!(local["has_pr"], false);
         }
         source.complete();
     }
@@ -3838,7 +4071,7 @@ fn offline_whole_set_can_use_a_complete_broader_listing() -> Result<()> {
         (Some(false), Some(false), Some(NextSync::Full))
     );
     let listing = engine.list("stellar", &filter, offline)?;
-    assert!(!listing.partial);
+    assert!(listing.partial && !listing.total_exact);
     assert_eq!(listing.total, 2);
     assert_eq!(ids(&listing), ["a", "b"]);
     source.complete();
@@ -4676,13 +4909,12 @@ fn explain_reports_an_incremental_sync_for_a_stale_complete_scope() -> Result<()
     assert!(serde_json::to_value(&explained)?
         .get("page_budget")
         .is_none());
-    // The full-sync size stays one page; the refresh reads at least one page
-    // of recent updates and sends no probe.
+    // The full sync stays one page. Refresh reads both PR partitions.
     assert_eq!(explained.estimated_requests, Some(1));
     let next = explained.next_run.expect("explain forecasts the next run");
     assert_eq!(
         (next.probe, next.pages, next.requests),
-        (0, Some(1), Some(1))
+        (0, Some(2), Some(2))
     );
     assert_eq!(next.bound, Bound::AtLeast);
     source.complete();
@@ -4777,7 +5009,8 @@ fn unfinished_incremental_refresh_warns_and_a_full_explain_replaces_it() -> Resu
         Reply::Program,
         page(1, None, None, 1, vec![a.clone()]),
         page(100, None, None, 1, vec![a]),
-        // The incremental refresh reads one page before the budget runs out.
+        // The PR check finishes before the budget runs out.
+        page(100, None, None, 0, vec![]),
         page(
             100,
             None,
@@ -4794,7 +5027,7 @@ fn unfinished_incremental_refresh_warns_and_a_full_explain_replaces_it() -> Resu
     )?;
     let tight = EngineConfig {
         listing_ttl: Duration::ZERO,
-        max_requests: 1,
+        max_requests: 2,
         ..EngineConfig::default()
     };
     let listing = Engine::new(&mut store, &source, tight).list("stellar", &filter, whole_set())?;

@@ -6,6 +6,12 @@
 - `dwave cache prune [--older-than <dur>]` prunes cached entries older than `<dur>` (default `30d`). This includes `--new-since-last` baselines last observed before then, together with their undelivered matches; the next complete query seeds a fresh baseline.
 - `dwave cache doctor` and `dwave cache rebuild` inspect and recover a damaged cache, as described below.
 
+## Refreshing older candidate listings
+
+After upgrading from 0.8.2 or earlier, run each affected `--no-pr` query once online with `--fresh --full`. Keep the same program, repository and filters. For example, run `dwave issues --repo owner/repo --unassigned --no-pr --all --fresh --full --json` and check that `meta.partial` is false before relying on the result offline.
+
+Older incremental scans could include issues Wave classifies as having a PR even when `prLink` is null. A warm or offline read can exclude recorded completions, but the cached issue alone cannot recover that PR classification. When only an older listing or a broader offline listing is available, `--no-pr` reports `meta.partial = true`. A normal incremental refresh only revisits recent updates. A full refresh verifies the affected listing while preserving your notes, watches and history.
+
 ## Inspecting and recovering the cache
 
 ```sh

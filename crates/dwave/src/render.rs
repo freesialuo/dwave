@@ -10,7 +10,7 @@ use wave_core::{
     applications::ApplicantWave,
     drift::Drift,
     engine::IssueReference,
-    filter::{assigned, github_issue_number, has_pr, repo_name},
+    filter::{assigned, github_issue_number, has_pr, repo_name, wave_completed},
     gateway::Metrics,
     github::{GhIssueStatus, GhPr, CLOSING_PRS, COMMENTS, TIMELINE_EVENTS},
     health::{HealthCheck, HEALTH_FIELD},
@@ -665,8 +665,22 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             if let Some(url) = data["wave_url"].as_str() {
                 writeln!(out, "Wave issue: {url}")?;
             }
-            if let Some(url) = data["apply_url"].as_str() {
-                writeln!(out, "Apply: {url}")?;
+            if [&data["state"], &data["github"]["state"]]
+                .iter()
+                .any(|state| {
+                    state
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("closed"))
+                })
+            {
+                writeln!(out, "Application unavailable: issue is closed")?;
+            } else if wave_completed(data) {
+                writeln!(
+                    out,
+                    "Application unavailable: Wave records completion or settlement"
+                )?;
+            } else if let Some(url) = data["apply_url"].as_str() {
+                writeln!(out, "Application form: {url}")?;
             }
             if let (Some(repo), Some(number)) = (repo_name(data), github_issue_number(data)) {
                 writeln!(
