@@ -57,7 +57,7 @@ With `--explain`, `data` is the plan. `estimated_requests` is the page requests 
 
 ## Issue links
 
-When dwave can verify program membership and the issue UUID, `issue show` and individual `issues` records include `wave_url` for details and `apply_url` for the application form. Grouped rows omit both. These fields are optional even on success and say nothing about eligibility.
+When dwave can verify program membership and the issue UUID, `issue show` and individual `issues` records include `wave_url` for details and `apply_url` for the application form, even when the issue is closed or Wave records completion (human output then says why the application is unavailable). Grouped rows omit both. These fields are optional even on success and say nothing about eligibility.
 
 ## GitHub fields
 

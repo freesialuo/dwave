@@ -18,7 +18,7 @@ Issue references (`<ref>`) accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue
 | `dwave issues [filters] --group-by repo` | Count matching issues, points, and weighted points (points × multiplier) per repository over the whole matching set (with `--github`, only confirmed matches) |
 | `dwave issues [filters] --all` | Return every matching issue at once (pair with `--ndjson`) |
 | `dwave sync [--scope <preset>] [filters] [--full] [--explain]` | Populate or refresh the local cache for a scope |
-| `dwave issue show <ref> [--github] [--body]` | Inspect one issue with labels, weighted points and verified Drips page and application links. Include the description with `--body` and verify availability with `--github`. See [Inspecting one issue](issues.md#inspecting-one-issue). |
+| `dwave issue show <ref> [--github] [--body]` | Inspect one issue with labels, weighted points, its verified Drips page, and either the application form or why the application is unavailable. Include the description with `--body` and verify availability with `--github`. See [Inspecting one issue](issues.md#inspecting-one-issue). |
 | `dwave watch add <ref>... [--note <text>]` | Add one or more issues to the local watchlist |
 | `dwave watch rm <ref>...` | Remove one or more issues from the watchlist |
 | `dwave watch list` | List watched issues and their notes |

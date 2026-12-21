@@ -120,7 +120,7 @@ The selector requires `--github`. Passing `current` when no wave is active, a nu
 
 ## Inspecting one issue
 
-`dwave issue show <ref>` shows one issue with its points, labels and, when verified, links to its Drips page and application form. `--body` adds the description to human output. The JSON record already includes the body when Wave provides one. `--github` verifies availability (see [GitHub cross-checking](github.md)).
+`dwave issue show <ref>` shows one issue with its points, labels and, when verified, a link to its Drips page. It adds the application form for open work, or says why the application is unavailable. `--body` adds the description to human output. The JSON record already includes the body when Wave provides one. `--github` verifies availability (see [GitHub cross-checking](github.md)).
 
 `<ref>` is a Wave UUID, `OWNER/REPO#N` or a GitHub issue URL. Human output shows the verified Wave page. If Wave or a requested GitHub check reports closure, or Wave records completion or settlement, the detail view explains why the application is unavailable. Otherwise it labels the link `Application form`. Check eligibility on Drips, including any assignment restrictions.
 
