@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "dwave"
-version = "0.8.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "wave-core"
-version = "0.8.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
