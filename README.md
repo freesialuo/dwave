@@ -110,3 +110,9 @@ See [CONTRIBUTING.md](https://github.com/freesialuo/dwave/blob/main/CONTRIBUTING
 ## License
 
 Licensed under either the [MIT License](https://github.com/freesialuo/dwave/blob/main/LICENSE-MIT) or the [Apache License, Version 2.0](https://github.com/freesialuo/dwave/blob/main/LICENSE-APACHE), at your option.
+
+### Disclaimer
+
+`dwave` is an independent, community-maintained project. It is not an official Drips product and is not affiliated with, endorsed by, or supported by Drips or the operators of any Wave program. "Drips" and "Wave" are used only to describe what the tool works with.
+
+The software is provided "as is", without warranty of any kind, as set out in the licenses above. Wave data, applicant counts, slot and point estimates, and every other result it reports may be incomplete, stale, or wrong, and they are not an authoritative record of any program. Always confirm on Drips and GitHub before you act on them. You use `dwave` at your own risk, and you are responsible for following the terms and rate limits of Drips, GitHub, and any Wave program you take part in. The authors are not liable for any claim, damages, or other liability arising from its use, including missed or rejected applications and lost rewards.
