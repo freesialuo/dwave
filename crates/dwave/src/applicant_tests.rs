@@ -1,4 +1,7 @@
-use super::{tests::FakeGitHub, *};
+use super::{
+    tests::{wave_issue, wave_page, FakeGitHub, WAVE_ISSUES, WAVE_PROGRAM},
+    *,
+};
 use wave_core::{
     applications::summarize,
     github::{cache_status, GhIssueStatus},
@@ -28,6 +31,185 @@ fn rows(count: usize) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn wave_query(app: &mut App, selector: &str, extra: &[&str]) -> Result<Report> {
+    let cli = Cli::try_parse_from(
+        ["dwave", "issues", "--github", "--applicants-wave", selector]
+            .into_iter()
+            .chain(extra.iter().copied()),
+    )?;
+    app.run(&cli.command, "stellar")
+}
+
+#[test]
+fn carryover_issues_share_one_read_but_not_discovery_queues() -> Result<()> {
+    let config = Config::default();
+    let schedule = wave_page(vec![
+        json!({"id":"w1","waveNumber":1, "startDate":"2020-01-01T00:00:00Z", "endDate":"2021-01-01T00:00:00Z"}),
+        json!({"id":"w2","waveNumber":2, "startDate":"2021-01-01T00:00:00Z", "endDate":"2100-01-01T00:00:00Z"}),
+    ]);
+    let mut carry = wave_issue(1);
+    carry["id"] = json!("b3fc2d82-1fdf-4da3-8be6-bac0982cf43d");
+    let comment = json!({"createdAt":"2020-01-01T00:00:00Z", "body":"has applied to work on this issue",
+        "author":{"__typename":"User", "login":"alice"}});
+    let node = |comments: Value| {
+        json!({
+            "state":"OPEN", "assignees":{"nodes":[]}, "closedByPullRequestsReferences":{"nodes":[]},
+            "timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]},
+            "comments":{"pageInfo":{"hasPreviousPage":false},"nodes":comments}
+        })
+    };
+    let fake = FakeGitHub::new(
+        vec![
+            (WAVE_PROGRAM, json!({"id":"program-id", "slug":"stellar"})),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                schedule,
+            ),
+            (WAVE_ISSUES, wave_page(vec![carry.clone()])),
+            (WAVE_ISSUES, wave_page(vec![carry.clone()])),
+            (WAVE_ISSUES, wave_page(vec![carry.clone(), wave_issue(2)])),
+            (WAVE_ISSUES, wave_page(vec![carry, wave_issue(2)])),
+        ],
+        vec![json!({"data":{"r0":{"i1":node(json!([comment])), "i2":node(json!([]))}}})],
+    );
+    let mut app = App::new(
+        &config,
+        Store::memory()?,
+        Some(7),
+        Freshness::Default,
+        Utc::now(),
+    )?;
+    app.github_token = Some(Some("test".into()));
+    app.gateway = Arc::new(Gateway::with_transport(7, HostPolicy::default(), fake)?);
+    app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+    let new = &["--new-since-last", "--max-applicants", "0"];
+    for selector in ["1", "current"] {
+        assert_eq!(wave_query(&mut app, selector, new)?.data, json!([]));
+    }
+    let all = wave_query(
+        &mut app,
+        "current",
+        &["--full", "--all", "--max-applicants", "0"],
+    )?;
+    assert!(!all.meta.partial, "{:?}", all.meta.warnings);
+    assert_eq!(all.meta.applicants_wave.unwrap().number, 2);
+    let carry = all
+        .data
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["gitHubIssueNumber"] == 1)
+        .unwrap();
+    assert_eq!(carry["github"]["applications"]["count"], 1);
+    assert_eq!(carry["github"]["wave_applications"]["count"], 0);
+    assert_eq!(
+        carry["apply_url"],
+        format!("{}/apply", carry["wave_url"].as_str().unwrap())
+    );
+    assert_eq!(app.gateway.metrics().requests, 7);
+    app.freshness = Freshness::Offline;
+    let page = wave_query(
+        &mut app,
+        "2",
+        &["--limit", "1", "--page", "2", "--max-applicants", "0"],
+    )?;
+    assert_eq!(page.data.as_array().unwrap().len(), 1);
+    let group = wave_query(
+        &mut app,
+        "1",
+        &["--group-by", "repo", "--max-applicants", "0"],
+    )?;
+    assert_eq!(group.data[0]["issues"], 1);
+    let plan = wave_query(&mut app, "current", &["--explain", "--max-applicants", "0"])?;
+    assert_eq!(plan.data["next_run"]["github"]["requests"], 0);
+    for selector in ["1", "2"] {
+        let found = wave_query(&mut app, selector, new)?;
+        assert!(found.changed);
+        assert_eq!(found.data[0]["gitHubIssueNumber"], 2);
+    }
+    assert!(!wave_query(&mut app, "current", new)?.changed);
+    let annotated = wave_query(&mut app, "1", &["--all"])?;
+    assert_eq!(annotated.data.as_array().unwrap().len(), 2);
+    assert!(!annotated.meta.partial);
+    app.now = "2100-01-01T00:00:00Z".parse()?;
+    assert!(wave_query(&mut app, "current", &[])
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("no wave is active"));
+    assert_eq!(app.gateway.metrics().requests, 7);
+    Ok(())
+}
+
+#[test]
+fn an_unread_schedule_is_not_a_gap_between_waves() {
+    let config = Config::default();
+    let mut app = app(
+        &config,
+        Some("test"),
+        FakeGitHub::new(
+            vec![(WAVE_PROGRAM, json!({"id":"program-id", "slug":"stellar"}))],
+            vec![],
+        ),
+    );
+    for (mode, reason) in [
+        (Freshness::Default, "request budget"),
+        (Freshness::Offline, "no cached waves"),
+    ] {
+        app.freshness = mode;
+        let error = wave_query(&mut app, "current", &[]).err().unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(error.downcast_ref::<UsageError>().is_none());
+    }
+    assert_eq!(app.gateway.metrics().requests, 1);
+}
+
+#[test]
+fn explain_accounts_for_schedule_reads_and_the_next_runs_full_budget() -> Result<()> {
+    let config = Config::default();
+    for freshness in [Freshness::Default, Freshness::Fresh] {
+        let fake = FakeGitHub::new(
+            vec![
+                (WAVE_PROGRAM, json!({"id":"program-id", "slug":"stellar"})),
+                (
+                    "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                    wave_page(vec![
+                        json!({"id":"w1","waveNumber":1,"startDate":"2020-01-01T00:00:00Z","endDate":"2021-01-01T00:00:00Z"}),
+                    ]),
+                ),
+                (WAVE_ISSUES, wave_page(vec![wave_issue(1)])),
+            ],
+            vec![],
+        );
+        let mut app = App::new(&config, Store::memory()?, Some(3), freshness, Utc::now())?;
+        app.github_token = Some(Some("test".into()));
+        app.gateway = Arc::new(Gateway::with_transport(3, HostPolicy::default(), fake)?);
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        let plan = wave_query(&mut app, "1", &["--explain", "--max-applicants", "0"])?;
+        assert_eq!(app.gateway.metrics().requests, 3);
+        assert_eq!(plan.data["measured"]["requests"], 3);
+        assert_eq!(plan.data["measured"]["program"], true);
+        assert_eq!(plan.data["measured"]["schedule"], true);
+        let next = &plan.data["next_run"];
+        let forced = u64::from(freshness == Freshness::Fresh);
+        assert_eq!(next["schedule"], forced);
+        assert_eq!(next["requests"], 1 + 2 * forced);
+        assert_eq!(plan.data["page_budget"], 3 - 2 * forced);
+    }
+    Ok(())
+}
+
+#[test]
+fn wave_history_requires_github_and_a_positive_wave_or_current() {
+    for flags in [
+        &["issues", "--applicants-wave", "current"][..],
+        &["issues", "--github", "--applicants-wave", "0"],
+        &["issues", "--github", "--applicants-wave", "last"],
+    ] {
+        assert!(Cli::try_parse_from(["dwave"].into_iter().chain(flags.iter().copied())).is_err());
+    }
 }
 
 fn seed(app: &App, number: usize, state: &str, applicants: &[&str]) {
@@ -62,7 +244,8 @@ fn exhausted_graphql_budget_keeps_later_cached_matches_and_defers_only_unknowns(
             CheckScope::New,
             None,
             Some(ApplicantFilter {
-                max: 0,
+                max: Some(0),
+                wave: None,
                 available: false,
             }),
             &mut warnings,
@@ -99,7 +282,8 @@ fn rest_budget_spent_before_the_timeline_cannot_certify_zero_applicants() {
             CheckScope::New,
             None,
             Some(ApplicantFilter {
-                max: 0,
+                max: Some(0),
+                wave: None,
                 available: true,
             }),
             &mut warnings,
@@ -131,7 +315,11 @@ fn offline_lookahead_counts_only_matches_and_stops_before_the_next_gap() {
                 rows(5),
                 CheckScope::Matching,
                 Some(2),
-                Some(ApplicantFilter { max: 0, available }),
+                Some(ApplicantFilter {
+                    max: Some(0),
+                    wave: None,
+                    available,
+                }),
                 &mut warnings,
             )
             .unwrap();
@@ -159,7 +347,8 @@ fn an_applicant_only_page_does_not_require_availability_or_fetch_beyond_lookahea
                 CheckScope::Matching,
                 Some(2),
                 Some(ApplicantFilter {
-                    max: 1,
+                    max: Some(1),
+                    wave: None,
                     available: false,
                 }),
                 &mut warnings,

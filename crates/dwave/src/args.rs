@@ -308,6 +308,13 @@ pub struct IssuesArgs {
     #[arg(long, requires = "github", value_name = "N")]
     pub max_applicants: Option<u64>,
 
+    /// Count visible GitHub application comments within wave N or the
+    /// current wave, from its start up to (excluding) its end. Applies to
+    /// --max-applicants too. By default all visible history counts.
+    /// This does not indicate pending status or limit issue creation dates.
+    #[arg(long, requires = "github", value_name = "N|current", value_parser = wave_arg)]
+    pub applicants_wave: Option<WaveSelector>,
+
     /// Start a full scoped sync instead of an incremental refresh.
     #[arg(long, conflicts_with = "offline")]
     pub full: bool,
@@ -481,7 +488,7 @@ pub struct SyncArgs {
 
 #[derive(Subcommand)]
 pub enum IssueCommand {
-    /// Show an issue with its labels, base points and weighted points.
+    /// Show an issue with its points, labels and verified Wave and Apply links.
     Show {
         /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
         reference: String,

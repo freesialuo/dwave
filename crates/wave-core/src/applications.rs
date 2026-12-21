@@ -15,6 +15,26 @@ use serde::{Deserialize, Serialize};
 /// The words of a Drips application comment, compared in lower case.
 pub const APPLICATION_PHRASE: &str = "has applied to work on this issue";
 
+/// A resolved Wave. The end is exclusive, including for historical waves.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ApplicantWave {
+    pub number: u64,
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+}
+
+impl ApplicantWave {
+    /// An observation made before the wave began (or before its end once
+    /// it is over) cannot establish an upper bound for that wave.
+    pub(crate) fn earliest_sample(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        if now >= self.until {
+            self.until
+        } else {
+            self.since
+        }
+    }
+}
+
 /// The application comments found on one GitHub issue.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct GhApplications {
@@ -99,17 +119,54 @@ pub(crate) fn unidentified_applicant(comment: &Comment<'_>) -> bool {
 /// `truncated` says that only the most recent comments were given.
 pub fn scan<'a>(
     comments: impl IntoIterator<Item = Comment<'a>>,
-    mut truncated: bool,
+    truncated: bool,
 ) -> GhApplications {
-    let mut found = Vec::new();
+    let mut evidence = Evidence {
+        truncated,
+        ..Evidence::default()
+    };
     for comment in comments {
+        evidence.record(Some(comment));
+    }
+    evidence.summary()
+}
+
+/// Retain every application, including reapplications by the same user.
+/// Only login and time are needed to reproject the cache for another wave.
+pub(crate) type Events = Vec<(Option<DateTime<Utc>>, String)>;
+
+#[derive(Default)]
+pub(crate) struct Evidence {
+    pub events: Events,
+    pub truncated: bool,
+}
+
+impl Evidence {
+    pub fn record(&mut self, comment: Option<Comment<'_>>) {
+        let Some(comment) = comment else {
+            self.truncated = true;
+            return;
+        };
         if let Some(login) = applicant(&comment) {
-            found.push((comment.created_at, login.to_owned()));
+            self.events.push((comment.created_at, login.to_owned()));
         } else {
-            truncated |= unidentified_applicant(&comment);
+            self.truncated |= unidentified_applicant(&comment);
         }
     }
-    summarize(found, truncated)
+
+    pub fn summary(&self) -> GhApplications {
+        summarize(self.events.iter().cloned(), self.truncated)
+    }
+}
+
+pub(crate) fn in_wave(events: &Events, wave: ApplicantWave, truncated: bool) -> GhApplications {
+    // A missing timestamp affects only the windowed count. Its author
+    // still contributes to the all-history count.
+    let incomplete = truncated || events.iter().any(|(at, _)| at.is_none());
+    let visible = events
+        .iter()
+        .filter(|(at, _)| at.is_some_and(|at| (wave.since..wave.until).contains(&at)));
+    summarize(visible.cloned(), incomplete)
 }
 
 /// The applications from `(posted at, applicant)` pairs already found by
@@ -216,6 +273,34 @@ mod tests {
             }
         );
         assert_eq!(scan([], false), GhApplications::default());
+    }
+
+    #[test]
+    fn waves_filter_each_application_before_deduplicating() {
+        let start = at("2026-03-02T00:00:00Z");
+        let later = at("2026-03-02T01:00:00Z");
+        let end = at("2026-03-03T00:00:00Z");
+        let wave = ApplicantWave {
+            number: 2,
+            since: start.unwrap(),
+            until: end.unwrap(),
+        };
+        let mut events = vec![
+            (end, "bob".into()),
+            (at("2026-03-01T23:59:59Z"), "alice".into()),
+            (later, "alice".into()),
+            (start, "Alice".into()),
+        ];
+        let scoped = in_wave(&events, wave, false);
+        assert_eq!(scoped.applicants, ["Alice"]);
+        assert_eq!((scoped.first_at, scoped.latest_at), (start, later));
+        assert_eq!(scoped.at_most(1), Some(true));
+        assert_eq!(in_wave(&events, wave, true).at_most(1), None);
+        events.push((None, "carol".into()));
+        let undated = in_wave(&events, wave, false);
+        assert_eq!(undated.at_most(1), None);
+        assert_eq!(undated.at_most(0), Some(false));
+        assert_eq!(summarize(events, false).at_most(3), Some(true));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::{
     io::{self, IsTerminal, Write},
 };
 use wave_core::{
+    applications::ApplicantWave,
     drift::Drift,
     engine::IssueReference,
     filter::{assigned, github_issue_number, has_pr, repo_name},
@@ -61,6 +62,8 @@ pub struct Meta {
     pub as_of: Option<DateTime<Utc>>,
     pub partial: bool,
     pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applicants_wave: Option<ApplicantWave>,
     /// What `issues --github` found, when it checked anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_check: Option<GitHubCheck>,
@@ -83,6 +86,9 @@ pub struct GitHubCheck {
     /// Applied an availability or applicant filter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applicants: Option<ApplicantCheck>,
+    /// Missing or incomplete annotations when no upper bound was requested.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub incomplete_wave_histories: u64,
     /// GitHub decided which issues stayed in the result.
     pub filtered: bool,
     /// Which issues were handed to the check.
@@ -189,6 +195,10 @@ pub struct Page {
     /// What `total` counts while it is not exact.
     #[serde(skip)]
     pub counted: Counted,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn is_true(value: &bool) -> bool {
@@ -385,6 +395,13 @@ fn machine(output: &mut impl Write, report: &Report, data: EnvelopeData<'_>) -> 
 
 fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
     let data = &report.data;
+    if let Some(wave) = report.meta.applicants_wave {
+        writeln!(
+            out,
+            "Visible GitHub applicants in wave {} · {} to {} (exclusive)",
+            wave.number, wave.since, wave.until
+        )?;
+    }
     let rows = data.as_array().map(Vec::as_slice).unwrap_or_default();
     match report.view {
         View::Fields => fields(out, data),
@@ -511,19 +528,34 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     fit(&assignee(row), 15),
                     pr_label(row),
                     fit(&cell(&row["title"]), 80),
-                    github_label(row),
+                    github_label(row, report.meta.applicants_wave.is_none()),
                 )?;
-                if report
-                    .meta
-                    .github_check
-                    .as_ref()
-                    .is_some_and(|check| check.applicants.is_some())
+                if report.meta.applicants_wave.is_some()
+                    || report
+                        .meta
+                        .github_check
+                        .as_ref()
+                        .is_some_and(|check| check.applicants.is_some())
                 {
-                    let history = &row["github"]["applications"];
+                    let key = if report.meta.applicants_wave.is_some() {
+                        "wave_applications"
+                    } else {
+                        "applications"
+                    };
+                    let history = &row["github"][key];
+                    if history.is_null() {
+                        writeln!(out, "  Visible applicants: unknown")?;
+                        continue;
+                    }
                     writeln!(
                         out,
-                        "  Visible applicants: {} · first {} · latest {}",
+                        "  Visible applicants: {}{} · first {} · latest {}",
                         cell(&history["count"]),
+                        if history["truncated"] == true {
+                            " (incomplete history)"
+                        } else {
+                            ""
+                        },
                         cell(&history["first_at"]),
                         cell(&history["latest_at"])
                     )?;
@@ -630,6 +662,12 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     .and_then(Value::as_str)
                     .map_or_else(|| pr_label(data).to_owned(), clean,)
             )?;
+            if let Some(url) = data["wave_url"].as_str() {
+                writeln!(out, "Wave issue: {url}")?;
+            }
+            if let Some(url) = data["apply_url"].as_str() {
+                writeln!(out, "Apply: {url}")?;
+            }
             if let (Some(repo), Some(number)) = (repo_name(data), github_issue_number(data)) {
                 writeln!(
                     out,
@@ -1077,6 +1115,9 @@ fn measured(plan: &Value) -> Option<String> {
     if measured["program"].as_bool() == Some(true) {
         parts.push("program record");
     }
+    if measured["schedule"] == true {
+        parts.push("wave schedule");
+    }
     if measured["repo_lookup"]
         .as_u64()
         .is_some_and(|spent| spent > 0)
@@ -1114,6 +1155,7 @@ fn next_run(next: &str, plan: &Value) -> String {
     let mut parts = Vec::new();
     for (key, label) in [
         ("program", "program record"),
+        ("schedule", "wave schedule"),
         ("repo_lookup", "repository lookup"),
         ("probe", "probe"),
     ] {
@@ -1383,7 +1425,7 @@ fn issue_ref(issue: &Value) -> String {
 /// The verdict on an issue row: `[GitHub: available]`, `[GitHub: taken:
 /// open PR #12]`, `[GitHub: not found]` when GitHub has no such issue, or
 /// `[GitHub unavailable]` when the check failed.
-fn github_label(issue: &Value) -> String {
+fn github_label(issue: &Value, show_history: bool) -> String {
     let Some(github) = issue.get("github") else {
         return String::new();
     };
@@ -1395,7 +1437,10 @@ fn github_label(issue: &Value) -> String {
         Some(verdict) => format!(
             " [GitHub: {}{}]",
             clean(&verdict.replace(" on GitHub", "")),
-            status.as_ref().map_or_else(String::new, applicants_note)
+            status
+                .as_ref()
+                .filter(|_| show_history)
+                .map_or_else(String::new, applicants_note)
         ),
         None if issue["github_missing"] == true => " [GitHub: not found]".into(),
         None if github.is_null() => " [GitHub unavailable]".into(),
@@ -2569,13 +2614,13 @@ mod tests {
             }
             row
         };
-        let label = |github: Option<Value>| github_label(&row(github));
+        let label = |github: Option<Value>| github_label(&row(github), true);
         assert_eq!(label(None), "");
         assert_eq!(label(Some(Value::Null)), " [GitHub unavailable]");
         // GitHub's answer that there is no such issue is not a failure.
         let mut gone = row(Some(Value::Null));
         gone["github_missing"] = json!(true);
-        assert_eq!(github_label(&gone), " [GitHub: not found]");
+        assert_eq!(github_label(&gone, true), " [GitHub: not found]");
         assert_eq!(
             label(Some(github("open", &[], vec![]))),
             " [GitHub: available]"
@@ -3175,15 +3220,15 @@ mod tests {
             })
         };
         assert_eq!(
-            github_label(&row(applied(2, false))),
+            github_label(&row(applied(2, false)), true),
             " [GitHub: available · 2 applicants]"
         );
         assert_eq!(
-            github_label(&row(applied(1, false))),
+            github_label(&row(applied(1, false)), true),
             " [GitHub: available · 1 applicant]"
         );
         assert_eq!(
-            github_label(&row(applied(0, false))),
+            github_label(&row(applied(0, false)), true),
             " [GitHub: available]"
         );
         assert_eq!(

@@ -4077,6 +4077,7 @@ fn explain_measures_an_unsynced_scope_and_the_run_reuses_the_probe() -> Result<(
     assert_eq!(
         plan.measured,
         Some(Measured {
+            schedule: None,
             requests: 2,
             program: true,
             repo_lookup: 0,
@@ -4223,6 +4224,7 @@ fn explain_bounds_an_unsynced_scope_by_a_broader_one_until_it_is_measured() -> R
     assert_eq!(
         measured.measured,
         Some(Measured {
+            schedule: None,
             requests: 1,
             program: false,
             repo_lookup: 0,
@@ -4270,6 +4272,7 @@ fn explain_resolves_the_repository_before_measuring_its_scope() -> Result<()> {
     assert_eq!(
         plan.measured,
         Some(Measured {
+            schedule: None,
             requests: 3,
             program: true,
             repo_lookup: 1,
@@ -4352,6 +4355,7 @@ fn explain_reports_a_failed_probe_without_claiming_a_measurement() -> Result<()>
     assert_eq!(
         plan.measured,
         Some(Measured {
+            schedule: None,
             requests: 2,
             program: true,
             repo_lookup: 0,
@@ -4410,6 +4414,7 @@ fn explain_probe_respects_the_request_budget() -> Result<()> {
     assert_eq!(
         plan.measured,
         Some(Measured {
+            schedule: None,
             requests: 1,
             program: true,
             repo_lookup: 0,
@@ -5738,6 +5743,64 @@ fn issue_show_finds_an_issue_whose_cached_uuid_wave_no_longer_has() -> Result<()
         cached.data.as_ref().map(|issue| &issue["id"]),
         Some(&json!("new-uuid"))
     );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn issue_show_rejects_a_refreshed_uuid_that_changed_identity() -> Result<()> {
+    let row = issue("known-id", 1, false, RECENT);
+    for (field, value) in [
+        ("waveProgramId", json!("another-program")),
+        ("repo", json!({"gitHubRepoFullName": "other/repo"})),
+        ("gitHubIssueNumber", json!(8)),
+        ("gitHubIssueNumber", Value::Null),
+    ] {
+        let mut store = Store::memory()?;
+        store.upsert_issue(&row, Utc::now())?;
+        let mut changed = row.clone();
+        changed[field] = value;
+        let source = Fixture::new([Reply::Program, Reply::Issue(Some(changed))]);
+        let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+        engine.program("stellar", Freshness::Default)?;
+        let result = engine.issue("owner/repo#7", Freshness::Fresh, "stellar");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("does not match owner/repo#7"));
+        source.complete();
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_show_uses_a_plain_fragment_only_after_a_program_page_miss() -> Result<()> {
+    let mut store = Store::memory()?;
+    let expected = issue("seven", 1, false, RECENT);
+    let source = Fixture::new([
+        Reply::Program,
+        Reply::Title("fix: rebuild documentation indexes!".into()),
+        last_page(
+            20,
+            Some("fix: rebuild documentation indexes!"),
+            Some(0),
+            Vec::new(),
+        ),
+        page(100, None, Some("more"), 500, vec![other_repo_issue("x")]),
+        last_page(
+            100,
+            Some("documentation indexes"),
+            Some(1),
+            vec![expected.clone()],
+        ),
+    ]);
+    let result = Engine::new(&mut store, &source, EngineConfig::default()).issue(
+        "owner/repo#7",
+        Freshness::Default,
+        "stellar",
+    )?;
+    assert_eq!(result.data, Some(expected));
+    assert!(!result.partial);
     source.complete();
     Ok(())
 }

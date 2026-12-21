@@ -11,7 +11,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::applications::{self, Comment, GhApplications};
+use crate::applications::{self, ApplicantWave, Comment, Evidence, GhApplications};
 use crate::engine::Freshness;
 use crate::filter::{github_issue_number, repo_name};
 use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpStatus};
@@ -178,6 +178,10 @@ pub struct GhIssueStatus {
     /// in records written before they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applications: Option<Box<GhApplications>>,
+    /// The requested wave only. The full history above still drives drift
+    /// and watch comparisons. Never trust a projection from an older query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_applications: Option<Box<GhApplications>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -185,6 +189,23 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl GhIssueStatus {
+    /// The requested projection. A missing wave summary must never fall
+    /// back to the unscoped count, even when that count is zero.
+    pub fn applicant_history(&self, wave: Option<ApplicantWave>) -> Option<&GhApplications> {
+        if wave.is_some() {
+            self.wave_applications.as_deref()
+        } else {
+            self.applications.as_deref()
+        }
+    }
+
+    fn project_wave(&mut self, wave: Option<ApplicantWave>, events: &applications::Events) {
+        if let (Some(wave), Some(all)) = (wave, &self.applications) {
+            self.wave_applications =
+                Some(Box::new(applications::in_wave(events, wave, all.truncated)));
+        }
+    }
+
     /// Derives availability for an issue of `repo` (`owner/name`).
     pub fn new(
         repo: &str,
@@ -257,6 +278,7 @@ impl GhIssueStatus {
             taken_by,
             truncated,
             applications: None,
+            wave_applications: None,
         }
     }
 
@@ -450,8 +472,7 @@ struct PrLinks {
     listed: BTreeSet<String>,
     /// Drips application comments among the REST timeline's events: when
     /// each was posted and by whom.
-    applied: Vec<(Option<DateTime<Utc>>, String)>,
-    incomplete_applications: bool,
+    applied: Evidence,
 }
 
 impl PrLinks {
@@ -595,7 +616,7 @@ enum PageMatch {
 }
 
 impl PageMatch {
-    fn decide(&self, result: &GitHubResult) -> Option<bool> {
+    fn decide(&self, result: &GitHubResult, wave: Option<ApplicantWave>) -> Option<bool> {
         if result.missing {
             return Some(false);
         }
@@ -611,7 +632,7 @@ impl PageMatch {
                 } else {
                     Some(true)
                 };
-                let bound = status.applications.as_ref().and_then(|a| a.at_most(*max));
+                let bound = status.applicant_history(wave).and_then(|a| a.at_most(*max));
                 if availability == Some(false) || bound == Some(false) {
                     Some(false)
                 } else {
@@ -680,6 +701,44 @@ struct RestRead {
     now: DateTime<Utc>,
     /// Pages older than an interrupted refresh require revalidation.
     retry_since: Option<DateTime<Utc>>,
+}
+
+/// Coverage required of both cached and newly fetched GitHub observations.
+#[derive(Clone, Copy)]
+struct StatusRead {
+    now: DateTime<Utc>,
+    applicants: bool,
+    wave: Option<ApplicantWave>,
+}
+
+impl StatusRead {
+    fn ordinary(now: DateTime<Utc>) -> Self {
+        Self {
+            now,
+            applicants: false,
+            wave: None,
+        }
+    }
+
+    fn applicants(now: DateTime<Utc>, wave: Option<ApplicantWave>) -> Result<Self> {
+        if let Some(wave) = wave {
+            ensure!(
+                wave.number > 0 && wave.since < wave.until,
+                "invalid applicant wave"
+            );
+            ensure!(wave.since <= now, "applicant wave has not started");
+        }
+        Ok(Self {
+            now,
+            applicants: true,
+            wave,
+        })
+    }
+
+    fn covers(self, at: DateTime<Utc>) -> bool {
+        self.wave
+            .is_none_or(|wave| at >= wave.earliest_sample(self.now) && at <= self.now)
+    }
 }
 
 /// The `owner/repo` and issue number a Wave issue points at on GitHub.
@@ -759,7 +818,7 @@ impl GitHubClient {
         needed: Option<usize>,
     ) -> Result<StatusBatch> {
         let page = needed.map(|needed| (needed, PageMatch::Available));
-        self.check_page(store, issues, freshness, now, page, false)
+        self.check_page(store, issues, freshness, StatusRead::ordinary(now), page)
     }
 
     /// Checks applicant evidence and refreshes statuses that predate it.
@@ -783,7 +842,44 @@ impl GitHubClient {
                 },
             )
         });
-        self.check_page(store, issues, freshness, now, page, true)
+        self.check_page(
+            store,
+            issues,
+            freshness,
+            StatusRead::applicants(now, None)?,
+            page,
+        )
+    }
+
+    /// As [`Self::statuses_for_applicants`], with a separate projection
+    /// for `wave`. An availability-only page can omit the applicant limit.
+    pub fn statuses_for_wave(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        wave: ApplicantWave,
+        page: Option<(usize, Option<u64>, bool)>,
+    ) -> Result<StatusBatch> {
+        let page = page.and_then(|(remaining, max, requires_available)| {
+            let matcher = match max {
+                Some(max) => PageMatch::Applicants {
+                    max,
+                    requires_available,
+                },
+                None if requires_available => PageMatch::Available,
+                None => return None,
+            };
+            Some((remaining, matcher))
+        });
+        self.check_page(
+            store,
+            issues,
+            freshness,
+            StatusRead::applicants(now, Some(wave))?,
+            page,
+        )
     }
 
     fn check_page(
@@ -791,10 +887,10 @@ impl GitHubClient {
         store: &Store,
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
-        now: DateTime<Utc>,
+        read: StatusRead,
         mut page: Option<(usize, PageMatch)>,
-        applicants: bool,
     ) -> Result<StatusBatch> {
+        let now = read.now;
         let mut results: Vec<Option<GitHubResult>> = Vec::new();
         results.resize_with(issues.len(), || None);
         // Issues to fetch, by cache key; one fetch answers every duplicate.
@@ -822,9 +918,7 @@ impl GitHubClient {
                 continue;
             }
             let cached = read_status(store, &key)?;
-            let eligible = cached
-                .as_ref()
-                .and_then(|cached| cached.fresh_at(applicants));
+            let eligible = cached.as_ref().and_then(|cached| cached.fresh_at(read));
             if freshness.allows_fetch(eligible, self.ttl, now) {
                 queued.insert(key.clone(), queue.len());
                 queue.push((key, repo.clone(), *number, vec![index]));
@@ -832,7 +926,7 @@ impl GitHubClient {
             }
             results[index] = Some(match cached {
                 Some(cached) => {
-                    let mut result = cached.result_for(repo, *number, applicants);
+                    let mut result = cached.result_for(repo, *number, read);
                     if Freshness::Default.allows_fetch(Some(cached.fetched_at), self.ttl, now) {
                         result.warn(format!(
                             "using stale GitHub cache from {}",
@@ -842,7 +936,7 @@ impl GitHubClient {
                     result
                 }
                 // Offline: responses cached by the REST path may still answer.
-                None => self.issue_status(store, repo, *number, freshness, now)?,
+                None => self.rest_status(store, repo, *number, freshness, read)?.0,
             });
         }
 
@@ -854,7 +948,7 @@ impl GitHubClient {
                 return false;
             };
             while let Some(Some(result)) = results.get(checked) {
-                let matches = matcher.decide(result);
+                let matches = matcher.decide(result, read.wave);
                 if *remaining == 0 && matches.is_none() {
                     break;
                 }
@@ -886,7 +980,7 @@ impl GitHubClient {
                         break;
                     }
                     let mut slots = vec![None; chunk.len()];
-                    self.fetch_batch(store, token, chunk, &mut slots, now, &mut batch)?;
+                    self.fetch_batch(store, token, chunk, &mut slots, read, &mut batch)?;
                     for ((_, _, _, indexes), result) in chunk.iter().zip(slots) {
                         if let Some(result) = result {
                             for &index in indexes {
@@ -894,7 +988,7 @@ impl GitHubClient {
                             }
                         }
                     }
-                    if applicants && page_full(&mut results) {
+                    if read.applicants && page_full(&mut results) {
                         break;
                     }
                 }
@@ -905,7 +999,7 @@ impl GitHubClient {
                         break;
                     }
                     let (mut result, facts) =
-                        self.rest_status(store, repo, *number, freshness, now)?;
+                        self.rest_status(store, repo, *number, freshness, read)?;
                     // Nothing more can be asked once the budget is spent. A
                     // read that completed, and left the verdict open or
                     // found no such issue, did not fail for want of requests.
@@ -914,7 +1008,11 @@ impl GitHubClient {
                         failed && self.gateway.remaining() == 0 && self.halted.get().is_none();
                     let as_of = result.as_of.unwrap_or(now);
                     if let (Some(status), false) = (&result.status, result.partial) {
-                        write_status(store, key, &CachedStatus::found(status.clone(), as_of))?;
+                        let cached = CachedStatus {
+                            application_events: facts.and_then(|facts| facts.application_events),
+                            ..CachedStatus::found(status.clone(), as_of)
+                        };
+                        write_status(store, key, &cached)?;
                     } else if result.missing {
                         // No older status may outlive GitHub's answer that
                         // the issue is gone.
@@ -945,7 +1043,7 @@ impl GitHubClient {
                             // The check stopped at this issue: a status
                             // cached within the TTL stands in for the read
                             // that failed, never for one that succeeded.
-                            result = cached.stand_in(repo, *number, result.warnings, applicants);
+                            result = cached.stand_in(repo, *number, result.warnings, read);
                         }
                     }
                     // REST requests are per issue. Its answer, together
@@ -974,7 +1072,7 @@ impl GitHubClient {
                 _ => BUDGET_WARNING.into(),
             };
             let result = match self.cached_within_ttl(store, &key, now)? {
-                Some(cached) => cached.stand_in(&repo, number, vec![reason], applicants),
+                Some(cached) => cached.stand_in(&repo, number, vec![reason], read),
                 None => GitHubResult::failed(reason),
             };
             for index in indexes {
@@ -983,7 +1081,7 @@ impl GitHubClient {
                 }
             }
         }
-        if applicants {
+        if read.applicants {
             page_full(&mut results);
         }
         batch.results = results
@@ -1030,7 +1128,7 @@ impl GitHubClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<Pending> {
-        self.pending_for(store, issues, freshness, now, false)
+        self.pending_for(store, issues, freshness, StatusRead::ordinary(now))
     }
 
     /// The cache-only forecast for an applicant check.
@@ -1041,7 +1139,24 @@ impl GitHubClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<Pending> {
-        self.pending_for(store, issues, freshness, now, true)
+        self.pending_for(store, issues, freshness, StatusRead::applicants(now, None)?)
+    }
+
+    /// Cache-only forecast including any refresh needed for a wave projection.
+    pub fn pending_for_wave(
+        &self,
+        store: &Store,
+        issues: &[Option<(String, u64)>],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        wave: ApplicantWave,
+    ) -> Result<Pending> {
+        self.pending_for(
+            store,
+            issues,
+            freshness,
+            StatusRead::applicants(now, Some(wave))?,
+        )
     }
 
     fn pending_for(
@@ -1049,8 +1164,7 @@ impl GitHubClient {
         store: &Store,
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
-        now: DateTime<Utc>,
-        applicants: bool,
+        read: StatusRead,
     ) -> Result<Pending> {
         let mut keys = BTreeSet::new();
         let mut pending = Pending {
@@ -1066,10 +1180,8 @@ impl GitHubClient {
                 continue;
             }
             let cached = read_status(store, &key)?;
-            let as_of = cached
-                .as_ref()
-                .and_then(|cached| cached.fresh_at(applicants));
-            if freshness.allows_fetch(as_of, self.ttl, now) {
+            let as_of = cached.as_ref().and_then(|cached| cached.fresh_at(read));
+            if freshness.allows_fetch(as_of, self.ttl, read.now) {
                 pending.fetch += 1;
             } else if cached.is_some() {
                 pending.cached += 1;
@@ -1085,9 +1197,10 @@ impl GitHubClient {
         token: &str,
         chunk: &[(String, String, u64, Vec<usize>)],
         slots: &mut [Option<GitHubResult>],
-        now: DateTime<Utc>,
+        read: StatusRead,
         batch: &mut StatusBatch,
     ) -> Result<()> {
+        let now = read.now;
         let issues: Vec<_> = chunk
             .iter()
             .map(|(_, repo, number, _)| (repo.as_str(), *number))
@@ -1192,13 +1305,16 @@ impl GitHubClient {
                         !name.eq_ignore_ascii_case(repo) && valid_repo(name).is_ok()
                     });
                     match parse_issue(renamed.unwrap_or(repo), node) {
-                        Some(status) => {
+                        Some(mut status) => {
+                            let evidence = parse_applications(&node["comments"]);
+                            status.applications = evidence.as_ref().map(|e| Box::new(e.summary()));
                             let cached = CachedStatus {
+                                application_events: evidence.map(|e| e.events),
                                 renamed: renamed.map(str::to_owned),
                                 ..CachedStatus::found(status, now)
                             };
                             write_status(store, key, &cached)?;
-                            cached.result(repo, *number)
+                            cached.result_for(repo, *number, read)
                         }
                         None => GitHubResult::failed(format!(
                             "GitHub returned unexpected content for {repo}#{number}"
@@ -1353,7 +1469,8 @@ impl GitHubSource for GitHubClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<GitHubResult> {
-        let (result, _) = self.rest_status(store, repo, number, freshness, now)?;
+        let (result, _) =
+            self.rest_status(store, repo, number, freshness, StatusRead::ordinary(now))?;
         Ok(result)
     }
 }
@@ -1364,6 +1481,7 @@ struct IssueFacts {
     assignees: BTreeSet<String>,
     fetched_at: DateTime<Utc>,
     timeline_read: bool,
+    application_events: Option<applications::Events>,
 }
 
 impl IssueFacts {
@@ -1402,8 +1520,9 @@ impl GitHubClient {
         repo: &str,
         number: u64,
         freshness: Freshness,
-        now: DateTime<Utc>,
+        check: StatusRead,
     ) -> Result<(GitHubResult, Option<IssueFacts>)> {
+        let now = check.now;
         let mut result = GitHubResult::default();
         let issue_url = issue_url(repo, number)?;
         // A direct REST read can also name numbers outside GraphQL's range,
@@ -1413,6 +1532,13 @@ impl GitHubClient {
                 .filter(|page| page.body["retry"] == true)
                 .map(|page| page.fetched_at),
             Err(_) => None,
+        };
+        // A still-fresh REST page may predate the requested wave. Reuse
+        // its ETag but revalidate it before counting applications.
+        let retry_since = if freshness == Freshness::Offline {
+            retry_since
+        } else {
+            retry_since.max(check.wave.map(|wave| wave.earliest_sample(now)))
         };
         let read = RestRead {
             freshness,
@@ -1448,11 +1574,12 @@ impl GitHubClient {
         let read_at = result.as_of;
         let (links, timeline_read) =
             self.timeline(store, &issue_url, (repo, number), read, &mut result)?;
-        let facts = current.then(|| IssueFacts {
+        let mut facts = current.then(|| IssueFacts {
             state: state.to_ascii_lowercase(),
             assignees: assignees.clone(),
             fetched_at: issue.fetched_at,
             timeline_read,
+            application_events: None,
         });
         // The pull requests were not all read as they are now. A closed or
         // assigned issue is taken all the same, and that much is an answer.
@@ -1469,15 +1596,18 @@ impl GitHubClient {
         let Some(mut links) = links else {
             return Ok((result, facts));
         };
-        let applied = applications::summarize(
-            std::mem::take(&mut links.applied),
-            links.incomplete_applications,
-        );
+        let evidence = std::mem::take(&mut links.applied);
         let (prs, listed) = links.finish();
-        let status = GhIssueStatus {
-            applications: Some(Box::new(applied)),
+        let mut status = GhIssueStatus {
+            applications: Some(Box::new(evidence.summary())),
             ..GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), false)
         };
+        if !result.partial && result.as_of.is_some_and(|at| check.covers(at)) {
+            status.project_wave(check.wave, &evidence.events);
+        }
+        if let Some(facts) = &mut facts {
+            facts.application_events = Some(evidence.events);
+        }
         // REST does not say whether a cross-reference closes the issue, so
         // an open pull request elsewhere leaves the answer open.
         if let Some(doubt) = status.doubt(repo, number) {
@@ -1524,19 +1654,9 @@ impl GitHubClient {
             for event in events {
                 apply_pr_event(event, &mut links);
                 if !event["event"].is_string() {
-                    links.incomplete_applications = true;
+                    links.applied.truncated = true;
                 } else if event["event"] == "commented" {
-                    match rest_comment(event) {
-                        Some(comment) => {
-                            if let Some(login) = applications::applicant(&comment) {
-                                links.applied.push((comment.created_at, login.to_owned()));
-                            } else {
-                                links.incomplete_applications |=
-                                    applications::unidentified_applicant(&comment);
-                            }
-                        }
-                        None => links.incomplete_applications = true,
-                    }
+                    links.applied.record(rest_comment(event));
                 }
             }
             next = page.next;
@@ -1724,10 +1844,14 @@ fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
         links.closes(pull_request(node, true)?);
     }
     let (prs, listed) = links.finish();
-    Some(GhIssueStatus {
-        applications: parse_applications(&node["comments"]).map(Box::new),
-        ..GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), truncated)
-    })
+    Some(GhIssueStatus::derive(
+        repo,
+        state,
+        assignees,
+        prs,
+        Some(listed),
+        truncated,
+    ))
 }
 
 /// The Drips applications among the last [`COMMENTS`] comments of a batch
@@ -1744,12 +1868,17 @@ fn graphql_comment(comment: &Value) -> Option<Comment<'_>> {
     })
 }
 
-fn parse_applications(comments: &Value) -> Option<GhApplications> {
+fn parse_applications(comments: &Value) -> Option<Evidence> {
     let truncated = comments["pageInfo"]["hasPreviousPage"].as_bool()?;
     let nodes = comments["nodes"].as_array()?;
-    let comments = nodes.iter().filter_map(graphql_comment);
-    let incomplete = truncated || nodes.iter().any(|comment| !comment["body"].is_string());
-    Some(applications::scan(comments, incomplete))
+    let mut evidence = Evidence {
+        truncated,
+        ..Evidence::default()
+    };
+    for node in nodes {
+        evidence.record(graphql_comment(node));
+    }
+    Some(evidence)
 }
 
 /// The readable text and author of a REST timeline comment event.
@@ -1985,6 +2114,8 @@ struct CachedStatus {
     /// application comments with missing authors. Older cached counts lack
     /// that coverage even when they show `truncated: false`.
     applicants_checked: bool,
+    /// Absent in older caches, even when the all-history count was checked.
+    application_events: Option<applications::Events>,
     /// The repository's current name when Wave still lists an older one.
     renamed: Option<String>,
     fetched_at: DateTime<Utc>,
@@ -1993,21 +2124,25 @@ struct CachedStatus {
 impl CachedStatus {
     /// Refresh statuses that lack an applicant projection or predate the
     /// coverage check. A known bounded read keeps the normal TTL.
-    fn fresh_at(&self, applicants: bool) -> Option<DateTime<Utc>> {
-        if applicants
-            && self
-                .status
-                .as_ref()
-                .is_some_and(|status| !self.applicants_checked || status.applications.is_none())
-        {
-            return None;
+    fn fresh_at(&self, read: StatusRead) -> Option<DateTime<Utc>> {
+        if let Some(status) = self.status.as_ref().filter(|_| read.applicants) {
+            if !self.applicants_checked || status.applications.is_none() {
+                return None;
+            }
+            if read.wave.is_some()
+                && (self.application_events.is_none() || !read.covers(self.fetched_at))
+            {
+                return None;
+            }
         }
         Some(self.fetched_at)
     }
 
-    fn found(status: GhIssueStatus, fetched_at: DateTime<Utc>) -> Self {
+    fn found(mut status: GhIssueStatus, fetched_at: DateTime<Utc>) -> Self {
+        status.wave_applications = None;
         Self {
             applicants_checked: status.applications.is_some(),
+            application_events: None,
             status: Some(status),
             renamed: None,
             fetched_at,
@@ -2018,6 +2153,7 @@ impl CachedStatus {
         Self {
             status: None,
             applicants_checked: false,
+            application_events: None,
             renamed: None,
             fetched_at,
         }
@@ -2047,11 +2183,15 @@ impl CachedStatus {
         result.without_unverified_verdict()
     }
 
-    fn result_for(&self, repo: &str, number: u64, applicants: bool) -> GitHubResult {
+    fn result_for(&self, repo: &str, number: u64, read: StatusRead) -> GitHubResult {
         let mut result = self.result(repo, number);
-        if applicants && !self.applicants_checked {
+        if read.applicants && !self.applicants_checked {
             if let Some(found) = result.status.as_mut().and_then(|s| s.applications.as_mut()) {
                 found.truncated = true;
+            }
+        } else if self.fresh_at(read).is_some() {
+            if let (Some(status), Some(events)) = (&mut result.status, &self.application_events) {
+                status.project_wave(read.wave, events);
             }
         }
         result
@@ -2067,9 +2207,9 @@ impl CachedStatus {
         repo: &str,
         number: u64,
         reasons: Vec<String>,
-        applicants: bool,
+        read: StatusRead,
     ) -> GitHubResult {
-        let mut result = self.result_for(repo, number, applicants);
+        let mut result = self.result_for(repo, number, read);
         let own = std::mem::replace(&mut result.warnings, reasons);
         result.warn(CACHED_AFTER_STOP.into());
         for warning in own {
@@ -2101,6 +2241,23 @@ fn read_status(store: &Store, key: &str) -> Result<Option<CachedStatus>> {
             let mut status: Option<GhIssueStatus> =
                 serde_json::from_value(page.body["status"].clone())
                     .context("invalid cached GitHub status")?;
+            if let Some(status) = &mut status {
+                status.wave_applications = None;
+            }
+            // A malformed or incomplete event list must not turn visible
+            // applicants into a certified zero. Keep the ordinary status.
+            let application_events = page
+                .body
+                .get("application_events")
+                .and_then(|events| applications::Events::deserialize(events).ok())
+                .filter(|events| {
+                    status
+                        .as_ref()
+                        .and_then(|s| s.applications.as_deref())
+                        .is_some_and(|all| {
+                            applications::summarize(events.iter().cloned(), all.truncated) == *all
+                        })
+                });
             // Older projections did not request pageInfo on closing links.
             // A full page may have hidden more PRs, even on a short timeline.
             if page.body["closing_page_checked"] != true {
@@ -2116,6 +2273,7 @@ fn read_status(store: &Store, key: &str) -> Result<Option<CachedStatus>> {
             }
             Ok(CachedStatus {
                 status,
+                application_events,
                 applicants_checked: page.body["applicants_checked"] == true,
                 renamed: page.body["renamed"].as_str().map(str::to_owned),
                 fetched_at: page.fetched_at,
@@ -2128,6 +2286,9 @@ fn write_status(store: &Store, key: &str, cached: &CachedStatus) -> Result<()> {
     let mut body = json!({ "status": cached.status, "closing_page_checked": true });
     if cached.applicants_checked {
         body["applicants_checked"] = json!(true);
+    }
+    if let Some(events) = &cached.application_events {
+        body["application_events"] = json!(events);
     }
     if let Some(renamed) = &cached.renamed {
         body["renamed"] = json!(renamed);
@@ -5016,6 +5177,228 @@ mod tests {
     }
 
     #[test]
+    fn applicant_waves_share_one_batch_and_refresh_only_legacy_summaries() -> Result<()> {
+        let store = Store::memory()?;
+        let now = time();
+        let wave = ApplicantWave {
+            number: 2,
+            since: now - TimeDelta::hours(1),
+            until: now + TimeDelta::hours(1),
+        };
+        let mut carryover = untouched();
+        carryover["comments"] = json!({"pageInfo":{"hasPreviousPage":false},"nodes":[
+            {"author":{"login":"alice"}, "body":applications::APPLICATION_PHRASE,
+             "createdAt": now - TimeDelta::hours(2)}
+        ]});
+        let mut incomplete = carryover.clone();
+        incomplete["comments"]["nodes"][0]["createdAt"] = json!("invalid");
+        let mut truncated = carryover.clone();
+        truncated["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        let github = scripted(
+            1,
+            Some("fixture-token"),
+            [graphql(json!({"data":{"r0":{
+                "i1":carryover, "i2":incomplete, "i3":truncated
+            }}}))],
+        )?;
+        let issues = [1, 2, 3, 4].map(|n| Some(("o/r".into(), n)));
+        // Even an ordinary read keeps the evidence. An old summary,
+        // however, cannot answer the scoped question.
+        let original = github
+            .client
+            .statuses(&store, &issues[..3], Freshness::Default, now)?;
+        let old = original.results[0].observed().unwrap();
+        assert_eq!(old.applicant_history(None).unwrap().count, 1);
+        assert!(old.wave_applications.is_none());
+        cache_status(&store, "o/r", 4, Some(old), now)?;
+        let pending =
+            github
+                .client
+                .pending_for_wave(&store, &issues, Freshness::Default, now, wave)?;
+        assert_eq!(
+            (pending.fetch, pending.cached, pending.requests()),
+            (1, 3, 1)
+        );
+        for freshness in [Freshness::Offline, Freshness::Default] {
+            let batch = github
+                .client
+                .statuses_for_wave(&store, &issues, freshness, now, wave, None)?;
+            let scoped = |i: usize| {
+                batch.results[i]
+                    .observed()
+                    .unwrap()
+                    .applicant_history(Some(wave))
+            };
+            assert_eq!(scoped(0).unwrap().at_most(0), Some(true));
+            assert_eq!(scoped(1).unwrap().at_most(0), None);
+            assert_eq!(scoped(2).unwrap().at_most(0), None);
+            assert!(scoped(3).is_none());
+            assert_eq!(batch.budget_exhausted, freshness == Freshness::Default);
+        }
+        assert_eq!(github.requests(), 1);
+        let refresh = scripted(
+            1,
+            Some("fixture-token"),
+            [graphql(json!({"data":{"r0":{"i4":carryover}}}))],
+        )?;
+        let refreshed = refresh.client.statuses_for_wave(
+            &store,
+            &issues,
+            Freshness::Default,
+            now,
+            wave,
+            None,
+        )?;
+        assert_eq!(
+            refreshed.results[3]
+                .observed()
+                .unwrap()
+                .wave_applications
+                .as_ref()
+                .unwrap()
+                .count,
+            0
+        );
+        assert_eq!(refresh.requests(), 1);
+        assert_eq!(refresh.posted(0).0.matches(":issue(").count(), 1);
+        let previous = ApplicantWave {
+            number: 1,
+            since: now - TimeDelta::days(1),
+            until: wave.since,
+        };
+        let warm = refresh.client.statuses_for_wave(
+            &store,
+            &issues,
+            Freshness::Default,
+            now,
+            previous,
+            None,
+        )?;
+        assert_eq!(
+            warm.results[3]
+                .observed()
+                .unwrap()
+                .applicant_history(Some(previous))
+                .unwrap()
+                .applicants,
+            ["alice"]
+        );
+        assert_eq!(refresh.requests(), 1);
+        let published = serde_json::to_value(&warm.results[3])?;
+        assert!(published.get("application_events").is_none());
+        assert!(published["status"].get("application_events").is_none());
+        let key = status_key("o/r", 4)?;
+        let mut broken = read_cache(&store, &key)?.unwrap();
+        broken.body["application_events"] = json!([]);
+        write_cache(&store, &key, &broken)?;
+        let offline = refresh.client.statuses_for_wave(
+            &store,
+            &issues[3..],
+            Freshness::Offline,
+            now,
+            previous,
+            None,
+        )?;
+        let partial = offline.results[0].observed().unwrap();
+        assert!(partial.wave_applications.is_none());
+        assert_eq!(partial.applicant_history(None), old.applicant_history(None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recent_rest_sample_cannot_cross_a_wave_boundary() -> Result<()> {
+        let store = Store::memory()?;
+        let now = time();
+        let issues = [Some(("o/r".into(), 17)), Some(("o/r".into(), 18))];
+        let wave = ApplicantWave {
+            number: 1,
+            since: now,
+            until: now + TimeDelta::seconds(1),
+        };
+        let github = scripted(
+            6,
+            None,
+            [
+                exchange(ISSUE, 200, None, Some("i"), None, json!({"state":"open"})),
+                exchange(
+                    TIMELINE,
+                    200,
+                    None,
+                    Some("t"),
+                    None,
+                    json!([{
+                        "event": "commented", "created_at": now - TimeDelta::days(1),
+                        "user": {"login":"alice"}, "body": applications::APPLICATION_PHRASE
+                    }]),
+                ),
+                exchange(ISSUE, 304, Some("i"), None, None, Value::Null),
+                exchange(TIMELINE, 304, Some("t"), None, None, Value::Null),
+                exchange(ISSUE, 304, Some("i"), None, None, Value::Null),
+                exchange(TIMELINE, 304, Some("t"), None, None, Value::Null),
+            ],
+        )?;
+        github.client.statuses(
+            &store,
+            &issues[..1],
+            Freshness::Default,
+            now - TimeDelta::seconds(1),
+        )?;
+        for at in [wave.since, wave.until] {
+            let offline = github.client.statuses_for_wave(
+                &store,
+                &issues[..1],
+                Freshness::Offline,
+                at,
+                wave,
+                None,
+            )?;
+            assert!(offline.results[0]
+                .observed()
+                .unwrap()
+                .wave_applications
+                .is_none());
+            let pending = github.client.pending_for_wave(
+                &store,
+                &issues[..1],
+                Freshness::Default,
+                at,
+                wave,
+            )?;
+            assert_eq!(pending.fetch, 1);
+            let online = github.client.statuses_for_wave(
+                &store,
+                &issues,
+                Freshness::Default,
+                at,
+                wave,
+                Some((1, Some(0), true)),
+            )?;
+            assert_eq!(online.results.len(), 1);
+            assert!(!online.budget_exhausted);
+            assert_eq!(
+                online.results[0]
+                    .observed()
+                    .unwrap()
+                    .applicant_history(None)
+                    .unwrap()
+                    .count,
+                1
+            );
+            assert_eq!(
+                online.results[0]
+                    .observed()
+                    .unwrap()
+                    .applicant_history(Some(wave))
+                    .unwrap()
+                    .at_most(0),
+                Some(true)
+            );
+        }
+        assert_eq!(github.requests(), 6);
+        Ok(())
+    }
+
+    #[test]
     fn applicant_bound_waits_for_all_rest_pages_and_resumes_after_exhaustion() -> Result<()> {
         let store = Store::memory()?;
         let issues = [Some(("o/r".into(), 17))];
@@ -5205,7 +5588,7 @@ mod tests {
     fn an_incomplete_comment_connection_cannot_establish_zero() {
         for nodes in [json!([null]), json!([{"author": {"login": "alice"}}])] {
             let comments = json!({"pageInfo": {"hasPreviousPage": false}, "nodes": nodes});
-            let found = parse_applications(&comments).unwrap();
+            let found = parse_applications(&comments).unwrap().summary();
             assert_eq!(found.at_most(0), None);
         }
     }

@@ -17,7 +17,7 @@ use wave_core::{
     },
     config::parse_duration,
     engine::{Freshness, Refresh, WaveLookup},
-    filter::{Bound, Filter},
+    filter::{Bound, Filter, Measured},
     github::issue_reference,
     rollup::weighted_points,
 };
@@ -149,6 +149,7 @@ impl Exclusion {
 }
 
 pub(crate) struct SelectedWave {
+    pub(crate) measured: Measured,
     pub(crate) resolved: Refresh<Value>,
     pub(crate) program_id: String,
     pub(crate) wave: Value,
@@ -485,11 +486,30 @@ impl App<'_> {
     ) -> Result<SelectedWave> {
         let freshness = self.freshness;
         let now = self.now;
+        let gateway = std::sync::Arc::clone(&self.gateway);
+        let start = gateway.metrics().requests;
+        let mut measured = Measured::default();
         let mut engine = self.engine();
         let mut schedule = |policy| -> Result<_> {
             let resolved = engine.program(program, policy)?;
+            if resolved.as_of.is_none() {
+                anyhow::bail!(
+                    "cannot resolve the program: {}",
+                    resolved.warnings.join(", ")
+                );
+            }
+            let before_waves = gateway.metrics().requests;
+            measured.program |=
+                before_waves > start && !resolved.partial && policy != Freshness::Offline;
             let id = issue_id(&resolved.data).context("program response missing its ID")?;
             let waves = engine.waves(id, policy)?;
+            if waves.as_of.is_none() {
+                anyhow::bail!(
+                    "cannot resolve the wave schedule: {}",
+                    waves.warnings.join(", ")
+                );
+            }
+            measured.schedule = Some(gateway.metrics().requests > before_waves && !waves.partial);
             Ok((id.to_owned(), resolved, waves))
         };
         // If the forced read failed before issue lookup, only a cached
@@ -550,7 +570,9 @@ impl App<'_> {
                     ))
                 }),
         }?;
+        measured.requests = u64::from(gateway.metrics().requests - start);
         Ok(SelectedWave {
+            measured,
             resolved,
             program_id,
             wave: selected,
