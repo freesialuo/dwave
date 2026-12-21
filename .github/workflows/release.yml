@@ -46,14 +46,26 @@ jobs:
   pack:
     name: Assemble and verify release tarball
     needs: [version, native]
-    runs-on: ubuntu-22.04
+    # Smoke the exact tarball on the Ubuntu 22.04 userland it promises to
+    # support; the ubuntu-22.04 runner retires on 2027-04-17.
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     outputs:
       integrity: ${{ steps.verify.outputs.integrity }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARBALL: ${{ needs.version.outputs.tarball }}
     steps:
+      - name: Prepare Ubuntu 22.04 container
+        run: |
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

@@ -21,20 +21,31 @@ env:
   # Keep file and line numbers in backtraces but skip full debug info: faster
   # dev/test builds and smaller caches. Release builds have no debug info.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Linux binaries must run on Ubuntu 22.04 (README promise), so they are built
+  # and tested in an Ubuntu 22.04 container and checked against its glibc.
+  GLIBC_BASELINE: '2.35'
+  PWSH_VERSION: 7.6.11
 
 jobs:
   native:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # Empty for macOS and Windows, which then run on the host.
+    container: ${{ matrix.container }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
+          # GitHub retires the ubuntu-22.04 runners on 2027-04-17
+          # (actions/runner-images#14254); the 22.04 userland now comes from
+          # a container, so the glibc baseline does not depend on the host.
           - target: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
           - target: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
           - target: darwin-x64
             runner: macos-15-intel
           - target: darwin-arm64
@@ -50,6 +61,36 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # The bare image lacks what the hosted runners preinstall: a C compiler
+      # (bundled SQLite, ring) with binutils for the glibc check, git for
+      # checkout, zstd for actions/cache, PowerShell for the steps, and rustup.
+      - name: Prepare Ubuntu 22.04 container
+        if: ${{ matrix.container }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git xz-utils zstd \
+            libgssapi-krb5-2 libicu70 libssl3 zlib1g
+          case "$(uname -m)" in
+            x86_64) arch=x64 sha=8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798 ;;
+            aarch64) arch=arm64 sha=92e565d57588b625d3f086b94101bc5b1250cc22d07f50b02b1f7313fee7ebb0 ;;
+            *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="powershell-$PWSH_VERSION-linux-$arch.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "/tmp/$archive" \
+            "https://github.com/PowerShell/PowerShell/releases/download/v$PWSH_VERSION/$archive"
+          echo "$sha  /tmp/$archive" | sha256sum --check --strict -
+          mkdir -p /opt/microsoft/powershell/7
+          tar -xzf "/tmp/$archive" -C /opt/microsoft/powershell/7
+          chmod +x /opt/microsoft/powershell/7/pwsh
+          ln -s /opt/microsoft/powershell/7/pwsh /usr/local/bin/pwsh
+          pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -82,12 +123,13 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          # Bump the version prefix when a change alters what target/ holds.
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}
+          # Bump the version prefix when a change alters what target/ holds
+          # (v3: Linux builds moved into the Ubuntu 22.04 container).
+          key: cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}
           # Pull requests fall back to the newest cache for this compiler. Runs
           # that save take an exact match only, so a Cargo.lock change saves a
           # fresh target/ instead of piling new dependency builds onto old ones.
-          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('cargo-v2-{0}-{1}-{2}-', runner.os, runner.arch, steps.rust.outputs.rustc) || '' }}
+          restore-keys: ${{ env.SAVE_CACHE != 'true' && format('cargo-v3-{0}-{1}-{2}-', runner.os, runner.arch, steps.rust.outputs.rustc) || '' }}
       # Integration tests use CARGO_BIN_EXE_dwave, so this also builds the debug
       # target/debug/dwave binary that the npm smoke test below packs. A separate
       # `cargo build` would recompile rusqlite, wave-core, and dwave without the
@@ -97,6 +139,22 @@ jobs:
       - name: Build optimized binary
         if: ${{ inputs.release }}
         run: cargo +stable build --locked --release -p dwave --bin dwave
+      - name: Check the glibc baseline
+        if: ${{ runner.os == 'Linux' }}
+        env:
+          PROFILE: ${{ inputs.release && 'release' || 'debug' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $binary = Join-Path 'target' $env:PROFILE 'dwave'
+          $required = @(objdump -T $binary | Select-String -AllMatches 'GLIBC_(\d+(?:\.\d+)+)' |
+            ForEach-Object { $_.Matches } | ForEach-Object { [version]$_.Groups[1].Value } |
+            Sort-Object -Unique)
+          if ($required.Count -eq 0) { throw "No GLIBC symbol versions found in $binary" }
+          $highest = $required[-1]
+          "$binary requires GLIBC $highest (baseline $env:GLIBC_BASELINE)"
+          if ($highest -gt [version]$env:GLIBC_BASELINE) {
+            throw "$binary needs GLIBC $highest, newer than the $env:GLIBC_BASELINE baseline"
+          }
       - name: Stage native npm smoke package
         env:
           PROFILE: ${{ inputs.release && 'release' || 'debug' }}
