@@ -54,7 +54,7 @@ dwave applied --wave current --changes
 dwave applied --wave 3 --changes --user example-user --ndjson
 ```
 
-The first check saves a local baseline per program, resolved wave number and case-insensitive GitHub login, independently of the watchlist. It needs a complete search, dated applications and current evidence of Wave membership. If one issue has conflicting assignees or an uncertain slot, the other confirmed applications can still start tracking. A check with only unresolved issues cannot start a baseline. Repeat to compare.
+The first check saves a local baseline per program, resolved wave number and case-insensitive GitHub login, independently of the watchlist. It needs a complete search, dated applications and current evidence of Wave membership. If one issue has conflicting assignees or an uncertain slot, the other confirmed applications can still start tracking. A check with only unresolved issues cannot start a baseline. If the first check is incomplete, it confirms nothing but remembers the unresolved issues it found, so a later check cannot mistake them for new changes. Repeat to compare.
 
 For example, if GitHub issue status disagrees with GitHub search on one of three applications, the first check saves the two confirmed ones. It exits with code `1`, `meta.partial=true`, `meta.applications.changes.seeded=true` and `complete=false`. When present, `meta.applications.changes.pending` lists each unresolved issue by `repo`, `number` and `reason` (for example, `github_assignees_conflict`). Read `meta.warnings` for the sources. Remaining capacity stays unknown until the application check is complete.
 

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -48,6 +48,19 @@ struct Baseline {
 
 pub(crate) fn valid_baseline(body: &str) -> bool {
     serde_json::from_str::<Baseline>(body).is_ok()
+}
+
+fn save_baseline(
+    conn: &Connection,
+    (program_id, wave_number, login): (&str, i64, &str),
+    body: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO applied_baselines(program_id,wave_number,login,body) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(program_id,wave_number,login) DO UPDATE SET body=excluded.body",
+        params![program_id, wave_number, login, body],
+    )?;
+    Ok(())
 }
 
 fn consistent_assignees(app: &Application, issue: &Value) -> bool {
@@ -318,6 +331,14 @@ impl ChangeScan {
         self.reconcile_pending(&mut baseline);
         let pending = self.pending(warnings);
         if baseline.awaiting_first && self.scope_incomplete {
+            // Nothing is confirmed yet, but the next check must still know
+            // which issues had conflicting or missing evidence.
+            if !baseline.pending.is_empty() {
+                baseline.search_as_of = search_as_of;
+                let body = serde_json::to_string(&baseline)?;
+                save_baseline(&tx, (program_id, wave_number, &login), &body)?;
+                tx.commit()?;
+            }
             return Ok((
                 ApplicationChanges {
                     github: self.prs.map(|scan| scan.coverage),
@@ -415,11 +436,7 @@ impl ChangeScan {
             .map(|scan| scan.record(&mut baseline.prs, complete, &mut events));
         let body = serde_json::to_string(&baseline)?;
         if previous.as_ref() != Some(&body) {
-            tx.execute(
-                "INSERT INTO applied_baselines(program_id,wave_number,login,body) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(program_id,wave_number,login) DO UPDATE SET body=excluded.body",
-                params![program_id, wave_number, login, body],
-            )?;
+            save_baseline(&tx, (program_id, wave_number, &login), &body)?;
         }
         tx.commit()?;
         Ok((

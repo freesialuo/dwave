@@ -993,6 +993,49 @@ fn partial_baseline_remembers_conflicts_before_and_after_initialization() {
 }
 
 #[test]
+fn an_incomplete_first_check_remembers_a_github_conflict() {
+    let fixture = change_fixture("partial-baseline-scope");
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    // The Wave record of #2 is missing, so nothing can be confirmed yet.
+    let first = github_changes(&fixture, 1);
+    let check = &first["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], false);
+    assert_eq!(check["pending"][0]["reason"], "github_assignees_conflict");
+    assert_eq!(first["data"], json!([]));
+
+    // The scope completes, but the status that disagreed is unavailable.
+    observe(&fixture, 2, Value::Null, json!(false));
+    wave_core::github::cache_status(&fixture.store(), "org/project", 1, None, Utc::now()).unwrap();
+    let second = changes(&fixture, LOGIN, "12", 1);
+    let check = &second["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], true);
+    assert_eq!(
+        check["pending"],
+        json!([{"repo": "org/project", "number": 1, "reason": "github_status_unconfirmed"}])
+    );
+    assert_eq!(second["data"], json!([]));
+
+    // Search catches up with an assignment the first check already saw.
+    search_with_owner(&fixture, LOGIN, &[1, 2], &["other"]);
+    observe(&fixture, 1, json!("other"), json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    save_pr(&fixture, 2, "open", false, vec![]);
+    assert_eq!(github_changes(&fixture, 0)["data"], json!([]));
+
+    // Another incomplete check leaves the reliable baseline in place.
+    search_with_owner(&fixture, LOGIN, &[1, 2, 3], &["other"]);
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    save_pr(&fixture, 1, "open", false, vec![]);
+    let released = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(released["data"][0]["type"], "unassigned");
+    assert_eq!(released["data"][0]["from"], "other");
+}
+
+#[test]
 fn partial_pr_checks_seed_and_recover_each_issue_independently() {
     let fixture = change_fixture("application-pr-recovery");
     search(&fixture, LOGIN, &[1, 2]);
