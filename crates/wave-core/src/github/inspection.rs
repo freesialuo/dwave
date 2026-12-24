@@ -156,6 +156,7 @@ impl GitHubClient {
         data.matched_files = candidates.len();
         data.truncated = tree["truncated"] != false || candidates.len() > FILE_LIMIT;
         let mut files = Vec::new();
+        let mut skipped = Vec::new();
         let mut failure = None;
         for (path, entry) in candidates.into_iter().take(FILE_LIMIT) {
             let text = if stack::name_only(path) {
@@ -165,7 +166,14 @@ impl GitHubClient {
                 continue;
             } else {
                 match self.read_blob(&base, entry) {
-                    Ok(text) => text,
+                    // The same commit yields the same content: skip it and cache the rest.
+                    Ok(blob) => match decode_blob(entry, &blob) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            skipped.push(format!("skipped {path}: {e}"));
+                            continue;
+                        }
+                    },
                     Err(e) => {
                         failure = Some(e.context(format!("reading {path}")));
                         break;
@@ -182,29 +190,35 @@ impl GitHubClient {
                     .into(),
             );
         }
+        data.truncated |= !skipped.is_empty();
+        data.analysis.warnings.extend(skipped);
         if let Some(error) = failure {
             return Err(error);
         }
         Ok(())
     }
 
-    fn read_blob(&self, base: &str, entry: &Value) -> Result<String> {
+    fn read_blob(&self, base: &str, entry: &Value) -> Result<Value> {
         let id = sha(&entry["sha"])?;
         let blob = self.inspection_get(base, &format!("/git/blobs/{id}"))?;
         ensure!(
             blob["sha"] == id && blob["encoding"] == "base64",
             "unexpected Git blob"
         );
-        let encoded = blob["content"]
-            .as_str()
-            .filter(|s| s.len() <= 2 * BYTE_LIMIT as usize)
-            .context("missing or oversized blob")?;
-        let bytes = BASE64_STANDARD
-            .decode(encoded.replace(['\r', '\n'], ""))
-            .context("invalid Git blob")?;
-        ensure!(entry["size"] == bytes.len(), "Git blob size mismatch");
-        String::from_utf8(bytes).context("file is not UTF-8")
+        Ok(blob)
     }
+}
+
+fn decode_blob(entry: &Value, blob: &Value) -> Result<String> {
+    let encoded = blob["content"]
+        .as_str()
+        .filter(|s| s.len() <= 2 * BYTE_LIMIT as usize)
+        .context("missing or oversized blob")?;
+    let bytes = BASE64_STANDARD
+        .decode(encoded.replace(['\r', '\n'], ""))
+        .context("invalid Git blob")?;
+    ensure!(entry["size"] == bytes.len(), "Git blob size mismatch");
+    String::from_utf8(bytes).context("file is not UTF-8")
 }
 
 fn sha(value: &Value) -> Result<&str> {
@@ -367,6 +381,88 @@ mod tests {
             .inspect(&Store::memory()?, "o/r", Freshness::Fresh, now)?;
         assert_eq!(report.data.status, "empty");
         assert_eq!(script.requests(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_skips_undecodable_files_and_caches_the_rest() -> Result<()> {
+        let store = Store::memory()?;
+        let now = Utc::now();
+        let text = "Soroban contracts";
+        let encoded = |bytes: &[u8]| BASE64_STANDARD.encode(bytes);
+        let blobs = [
+            ("a/README.md", 4, encoded(b"caf\xe9")),
+            ("b/README.md", 3, "!!!!".into()),
+            ("c/README.md", 5, encoded(b"text")),
+            ("d/README.md", 4, "A".repeat(2 * BYTE_LIMIT as usize + 1)),
+            ("e/README.md", text.len(), encoded(text.as_bytes())),
+        ];
+        let tree: Vec<_> = blobs
+            .iter()
+            .map(|(path, size, _)| {
+                json!({"type":"blob","mode":"100644","path":path,"sha":FILE,"size":size})
+            })
+            .collect();
+        let mut replies = snapshot();
+        replies.truncate(2);
+        replies.push(response(TREE, 200, json!({"truncated":false,"tree":tree})));
+        replies.extend(blobs.into_iter().map(|(_, _, content)| {
+            let body = json!({"sha":FILE,"encoding":"base64","content":content});
+            response(BLOB, 200, body)
+        }));
+        let script = scripted(8, None, replies)?;
+        let report = script
+            .client
+            .inspect(&store, "o/r", Freshness::Default, now)?;
+        assert_eq!(script.requests(), 8);
+        assert_eq!(
+            report.warnings,
+            [
+                "skipped a/README.md: file is not UTF-8",
+                "skipped b/README.md: invalid Git blob",
+                "skipped c/README.md: Git blob size mismatch",
+                "skipped d/README.md: missing or oversized blob",
+            ]
+        );
+        assert!(report.partial && report.data.truncated);
+        assert_eq!(report.data.status, "inspected");
+        assert_eq!(report.data.matched_files, 5);
+        assert_eq!(report.data.files, ["e/README.md"]);
+        assert_eq!(report.data.analysis.evidence[0].name, "soroban");
+        // The partial snapshot answers later reads without another request.
+        for mode in [Freshness::Default, Freshness::Offline] {
+            let cached = script.client.inspect(&store, "o/r", mode, now)?;
+            assert_eq!(cached.warnings, report.warnings);
+            assert!(cached.partial);
+            assert_eq!(
+                serde_json::to_value(cached.data)?,
+                serde_json::to_value(&report.data)?
+            );
+        }
+        assert_eq!(script.requests(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_aborts_on_request_failures_without_caching() -> Result<()> {
+        for status in [403, 429] {
+            let store = Store::memory()?;
+            let now = Utc::now();
+            let mut replies = snapshot();
+            replies[3] = response(BLOB, status, json!({}));
+            let script = scripted(4, None, replies)?;
+            let report = script
+                .client
+                .inspect(&store, "o/r", Freshness::Default, now)?;
+            assert!(report.partial && report.data.truncated);
+            assert!(report.data.files.is_empty());
+            assert!(report.warnings[0].starts_with("GitHub inspection incomplete"));
+            let offline = script
+                .client
+                .inspect(&store, "o/r", Freshness::Offline, now)?;
+            assert_eq!(offline.data.status, "unavailable");
+            assert_eq!(script.requests(), 4);
+        }
         Ok(())
     }
 }
