@@ -117,7 +117,12 @@ fn version_check(tool: &str, raw: &str, required: Option<&str>) -> (&'static str
     let Some(token) = token else {
         return ("unknown", None);
     };
-    let (number, channel) = token.split_once('-').unwrap_or((token, "stable"));
+    let (number, suffix) = token.split_once('-').unwrap_or((token, "stable"));
+    // Beta toolchains are numbered, such as `1.87.0-beta.4`.
+    let channel = match suffix.strip_prefix("beta.") {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => "beta",
+        _ => suffix,
+    };
     if number != token
         && (!matches!(tool, "rustc" | "cargo") || !matches!(channel, "nightly" | "beta"))
     {
@@ -444,6 +449,27 @@ mod tests {
                 "rustc 1.86.0-nightly",
                 "mismatch",
                 Some("1.86.0-nightly"),
+            ),
+            (
+                "rustc",
+                Some("beta"),
+                "rustc 1.87.0-beta.4 (secret)",
+                "satisfied",
+                Some("1.87.0-beta.4"),
+            ),
+            (
+                "cargo",
+                Some("stable"),
+                "cargo 1.87.0-beta.12",
+                "mismatch",
+                Some("1.87.0-beta.12"),
+            ),
+            (
+                "rustc",
+                Some("beta"),
+                "rustc 1.87.0-beta.secret",
+                "unknown",
+                None,
             ),
             (
                 "cargo",
