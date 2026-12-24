@@ -2455,6 +2455,16 @@ mod tests {
         }
     }
 
+    /// A GraphQL query refused with `status`, and how long to stay away.
+    pub(super) fn refused(status: u16, retry_after: Option<u64>) -> Exchange {
+        let mut exchange = exchange(GRAPHQL, status, None, None, None, json!({}));
+        if let Some(seconds) = retry_after {
+            let headers = &mut exchange.response.headers;
+            headers.insert(header::RETRY_AFTER, seconds.into());
+        }
+        exchange
+    }
+
     /// The response to one GraphQL query.
     pub(super) fn graphql(body: Value) -> Exchange {
         exchange(GRAPHQL, 200, None, None, None, body)

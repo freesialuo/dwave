@@ -420,10 +420,16 @@ impl Gateway {
                             if let Some(delay) = retry_after {
                                 self.defer_host(host, status, delay);
                             }
+                            // Any 5xx may name a delay. Only a 503's paces
+                            // the retries, but callers can tell them apart.
+                            let named = (500..=599)
+                                .contains(&status)
+                                .then(|| header_delay(&response.headers, SystemTime::now()))
+                                .flatten();
                             let error = HttpStatus {
                                 status,
                                 host: host.to_owned(),
-                                retry_after,
+                                retry_after: retry_after.or(named),
                             };
                             if !retryable {
                                 return Err(error.into());
@@ -552,10 +558,7 @@ fn retry_status(
     let retry_after = if policy.honor_retry_after
         && (matches!(status, 429 | 503) || github_limited || github_cooldown)
     {
-        headers
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| parse_retry_after(value, now))
+        header_delay(headers, now)
     } else {
         None
     };
@@ -570,6 +573,10 @@ fn retry_status(
         None
     };
     (retryable, retry_after.max(reset_delay))
+}
+
+fn header_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    parse_retry_after(headers.get(RETRY_AFTER)?.to_str().ok()?, now)
 }
 
 fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {

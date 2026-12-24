@@ -7,8 +7,11 @@ use std::ops::Range;
 use super::*;
 use crate::gateway::Fetched;
 
-/// Issues in a row that GitHub may fail to answer alone before triage stops.
-const MAX_FAILED_ISSUES: usize = 3;
+/// Triage queries GitHub may fail in a row before the check stops. One bad
+/// issue in a full batch never causes that many.
+const MAX_FAILED_QUERIES: usize = 8;
+/// Issues that have not failed yet are not asked for in smaller batches.
+const MIN_FIRST_BATCH: usize = 25;
 
 #[derive(Default, Debug, Serialize)]
 pub struct ActivitySummary {
@@ -253,6 +256,29 @@ fn saved_snapshot(page: &CachedPage) -> Option<(triage::Snapshot, DateTime<Utc>)
     Some((snapshot?, at.unwrap_or(page.fetched_at)))
 }
 
+/// The next batch size for an issue whose last triage batch failed, 0 once
+/// it failed alone.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Failure {
+    limit: usize,
+    at: DateTime<Utc>,
+}
+
+/// An issue to ask GitHub about.
+struct Pending {
+    number: u64,
+    key: String,
+    saved: Option<(triage::Snapshot, DateTime<Utc>)>,
+    failure: Option<Failure>,
+    tried: bool,
+}
+
+impl Pending {
+    fn limit(&self) -> usize {
+        self.failure.map_or(BATCH_SIZE, |failure| failure.limit)
+    }
+}
+
 /// Why GitHub gave up on a query that a smaller one could still answer: a
 /// server error, or a failed execution that names no cause or a resource
 /// limit. Refusals, rate limits and missing repositories stay final.
@@ -368,7 +394,13 @@ impl GitHubClient {
             if freshness.allows_fetch(as_of, self.ttl, now)
                 || (missing_snapshot && freshness != Freshness::Offline)
             {
-                pending.push((number, key, saved));
+                pending.push(Pending {
+                    number,
+                    key,
+                    saved,
+                    failure: None,
+                    tried: false,
+                });
             } else if let Some(page) = page {
                 let mut history: History = serde_json::from_value(page.body)
                     .context("invalid cached assignment history")?;
@@ -386,12 +418,68 @@ impl GitHubClient {
             }
         }
 
-        let mut rest = pending.as_slice();
-        let mut size = BATCH_SIZE;
+        // Triage reads pull requests and reviews too, which GitHub cannot
+        // always finish for a full batch. Every failure halves the batches of
+        // the issues in it, and that is saved like the answers: a rerun goes
+        // on from there even if this run has no budget left to do so.
+        let failures_key = format!("triage-failed:v1:{repo}");
+        let mut failures: BTreeMap<u64, Failure> = if triage && !pending.is_empty() {
+            read_cache(store, &failures_key)?
+                .and_then(|page| serde_json::from_value(page.body).ok())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        failures.retain(|_, failure| {
+            failure.at <= now && !Freshness::Default.allows_fetch(Some(failure.at), self.ttl, now)
+        });
+        for issue in &mut pending {
+            issue.failure = failures.get(&issue.number).copied();
+        }
+        let save_failures = |failures: &BTreeMap<u64, Failure>| -> Result<()> {
+            let page = CachedPage {
+                body: serde_json::to_value(failures)?,
+                fetched_at: now,
+                etag: None,
+                next: None,
+            };
+            write_cache(store, &failures_key, &page)
+        };
+        let mut first_size = BATCH_SIZE;
         let mut failing = 0;
-        let mut unanswered: Option<(usize, String)> = None;
-        while !rest.is_empty() {
-            let (chunk, tail) = rest.split_at(rest.len().min(size));
+        let mut alone = 0;
+        let mut reason = String::new();
+        while !pending.is_empty() {
+            if failing >= MAX_FAILED_QUERIES
+                && pending
+                    .iter()
+                    .all(|issue| issue.tried || issue.limit() == 0)
+            {
+                batch.warnings.push(format!(
+                    "GitHub kept failing the triage query ({reason}); the check stopped with {} issue(s) left, rerun to continue in smaller batches",
+                    pending.len()
+                ));
+                break;
+            }
+            // Largest batches first: they hold the issues least likely to
+            // fail. Issues that failed alone take turns at the end.
+            pending.sort_by_key(|issue| {
+                (
+                    std::cmp::Reverse(issue.limit()),
+                    issue.failure.map(|failure| failure.at),
+                )
+            });
+            let limit = pending[0].limit();
+            let size = if limit == BATCH_SIZE {
+                first_size
+            } else {
+                limit.max(1)
+            };
+            let same = pending
+                .iter()
+                .take(size)
+                .take_while(|issue| issue.limit() == limit)
+                .count();
             if let Some(reason) = self.halted.get() {
                 batch.warnings.push(reason.clone());
                 break;
@@ -400,9 +488,10 @@ impl GitHubClient {
                 batch.warnings.push("GitHub assignment activity needs a token; set GITHUB_TOKEN or GH_TOKEN, or run 'gh auth login'".into());
                 break;
             };
+            let mut chunk: Vec<_> = pending.drain(..same).collect();
             let issues: Vec<_> = chunk
                 .iter()
-                .map(|(number, _, _)| (repo.as_str(), *number))
+                .map(|issue| (repo.as_str(), issue.number))
                 .collect();
             let (body, aliases) = query_with_fields(&issues, &fields(triage));
             let request = GraphQlRequest {
@@ -410,21 +499,31 @@ impl GitHubClient {
                 body: serde_json::to_vec(&body)?,
             };
             let response = self.gateway.github_graphql::<Value>(&request);
-            // Triage reads pull requests and reviews too, which GitHub cannot
-            // always finish for a full batch. Answered batches are cached, so
-            // a rerun resumes with the rest.
-            if let Some(reason) = overloaded(&response).filter(|_| triage) {
-                if chunk.len() > 1 {
-                    size = chunk.len().div_ceil(2);
-                    continue;
-                }
-                // The issue itself may be at fault: go on without it.
-                unanswered = Some((unanswered.map_or(0, |(count, _)| count) + 1, reason));
+            if let Some(cause) = overloaded(&response).filter(|_| triage) {
+                reason = cause;
                 failing += 1;
-                if failing == MAX_FAILED_ISSUES {
-                    break;
+                let half = match chunk.len() {
+                    1 => 0,
+                    count => count.div_ceil(2),
+                };
+                if limit == BATCH_SIZE {
+                    first_size = half.max(MIN_FIRST_BATCH);
                 }
-                rest = tail;
+                for issue in &mut chunk {
+                    let failure = Failure {
+                        limit: half,
+                        at: now,
+                    };
+                    issue.failure = Some(failure);
+                    issue.tried = true;
+                    failures.insert(issue.number, failure);
+                }
+                save_failures(&failures)?;
+                if half == 0 {
+                    alone += 1;
+                } else {
+                    pending.append(&mut chunk);
+                }
                 continue;
             }
             let body = match response {
@@ -468,7 +567,8 @@ impl GitHubClient {
                 ));
                 break;
             }
-            for ((number, key, saved), (_, alias)) in chunk.iter().zip(aliases) {
+            let known = failures.len();
+            for (issue, (_, alias)) in chunk.iter().zip(aliases) {
                 if errors.iter().any(|error| error["path"][1] == alias) {
                     continue;
                 }
@@ -476,27 +576,26 @@ impl GitHubClient {
                     continue;
                 };
                 // A plain refresh neither reads nor redates triage evidence.
-                if let Some((snapshot, at)) = saved.clone().filter(|_| !triage) {
+                if let Some((snapshot, at)) = issue.saved.clone().filter(|_| !triage) {
                     history.snapshot = Some(snapshot);
                     history.snapshot_at = Some(at);
                 }
-                write_history(store, key, &history, now)?;
+                write_history(store, &issue.key, &history, now)?;
+                failures.remove(&issue.number);
                 let (sample, row) = history.observe(&window, now, &mut batch.summary);
                 samples.extend(sample);
                 if let Some(rows) = &mut observations {
-                    rows.insert(*number, row);
+                    rows.insert(issue.number, row);
                 }
             }
-            failing = 0;
-            rest = tail;
-            // A skipped issue explains the small batches before it.
-            if unanswered.is_some() {
-                size = (size * 2).min(BATCH_SIZE);
+            if failures.len() < known {
+                save_failures(&failures)?;
             }
+            failing = 0;
         }
-        if let Some((count, reason)) = unanswered {
+        if alone > 0 {
             batch.warnings.push(format!(
-                "GitHub could not answer the triage query for {count} issue(s) even one at a time ({reason}); check them on GitHub or rerun later"
+                "GitHub could not answer the triage query for {alone} issue(s) even one at a time ({reason}); check them on GitHub or rerun later"
             ));
         }
         let summary = &mut batch.summary;
@@ -534,8 +633,10 @@ impl GitHubClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::tests::{exchange, graphql, scripted};
+    use crate::gateway::{HostPolicy, HttpResponse, HttpTransport, TransportError};
+    use crate::github::tests::{graphql, refused, scripted};
     use chrono::TimeDelta;
+    use std::sync::Mutex;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         "2026-05-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::seconds(seconds)
@@ -690,16 +791,7 @@ mod tests {
 
     #[test]
     fn triage_retries_a_batch_github_cannot_finish_in_smaller_ones() -> Result<()> {
-        let bad_gateway = || {
-            exchange(
-                "https://api.github.com/graphql",
-                502,
-                None,
-                None,
-                None,
-                json!({}),
-            )
-        };
+        let bad_gateway = || refused(502, None);
         // GitHub names a field of one issue although the whole query was too
         // expensive, and nulls what it did not reach.
         let mut limited = triage_answer(1..2);
@@ -714,7 +806,8 @@ mod tests {
             let store = Store::memory()?;
             let failed = failure.len();
             let mut exchanges = failure;
-            for range in [1..51, 51..101, 101..131] {
+            // Issues that have not failed yet come first.
+            for range in [101..131, 1..51, 51..101] {
                 exchanges.push(graphql(triage_answer(range)));
             }
             let script = scripted(6, Some("fixture"), exchanges)?;
@@ -732,7 +825,7 @@ mod tests {
                 .map(|i| script.posted(i).0.matches(":issue(").count())
                 .collect();
             assert_eq!(sizes[..failed], vec![100; failed]);
-            assert_eq!(sizes[failed..], [50, 50, 30]);
+            assert_eq!(sizes[failed..], [30, 50, 50]);
         }
         Ok(())
     }
@@ -794,15 +887,15 @@ mod tests {
             Ok((batch, script.requests()))
         };
         let fail = || graphql(overload());
-        // #1 fails alone. The batch size recovers for the issues after it.
+        // #1 fails alone, after the others were answered.
         let (batch, requests) = read(
             4,
             vec![
                 fail(),
                 fail(),
+                graphql(triage_answer([3, 4])),
                 fail(),
                 graphql(triage_answer([2])),
-                graphql(triage_answer([3, 4])),
             ],
         )?;
         assert_eq!(requests, 5);
@@ -816,13 +909,209 @@ mod tests {
                 && warnings.contains("Something went wrong"),
             "{warnings}"
         );
-        // Several in a row mean GitHub is not answering at all.
-        let (batch, requests) = read(5, (0..6).map(|_| fail()).collect())?;
-        assert_eq!(requests, 6);
+        // Many failures in a row mean GitHub is not answering at all.
+        let (batch, requests) = read(5, (0..8).map(|_| fail()).collect())?;
+        assert_eq!(requests, 8);
+        let warnings = batch.activity.warnings.join("; ");
+        assert!(warnings.contains("kept failing"), "{warnings}");
         assert_eq!(batch.data["counts"], json!({"unknown":5}));
         // A smaller query cannot find a missing repository.
         let missing = json!({"errors":[{"type":"NOT_FOUND","path":["r0"],"message":"gone"}]});
         assert_eq!(read(10, vec![graphql(missing)])?.1, 1);
+        Ok(())
+    }
+
+    /// GitHub failing every query that holds one of the `bad` issues.
+    struct Flaky {
+        bad: BTreeSet<u64>,
+        status: u16,
+        posted: Arc<Mutex<Vec<Vec<u64>>>>,
+    }
+
+    impl HttpTransport for Flaky {
+        fn get(
+            &self,
+            _: &GetRequest,
+            _: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            unreachable!("triage reads GraphQL only")
+        }
+
+        fn post_graphql(
+            &self,
+            request: &GraphQlRequest,
+            _: &Url,
+            _: Duration,
+        ) -> std::result::Result<HttpResponse, TransportError> {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let numbers: Vec<u64> = body["query"]
+                .as_str()
+                .unwrap()
+                .split(":issue(number:")
+                .skip(1)
+                .map(|rest| rest.split(')').next().unwrap().parse().unwrap())
+                .collect();
+            let failed = numbers.iter().any(|number| self.bad.contains(number));
+            self.posted.lock().unwrap().push(numbers.clone());
+            let (status, body) = if failed {
+                (self.status, overload())
+            } else {
+                (200, triage_answer(numbers))
+            };
+            Ok(HttpResponse {
+                status,
+                headers: header::HeaderMap::new(),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }
+
+    /// One CLI run: a new client and budget over the same cache.
+    fn flaky_run(
+        store: &Store,
+        count: u64,
+        budget: u32,
+        status: u16,
+        bad: &[u64],
+    ) -> Result<(triage::TriageBatch, Vec<Vec<u64>>)> {
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let gateway = Gateway::with_transport(
+            budget,
+            HostPolicy::default(),
+            Flaky {
+                bad: bad.iter().copied().collect(),
+                status,
+                posted: Arc::clone(&posted),
+            },
+        )?;
+        let client = GitHubClient::with_token(
+            Arc::new(gateway),
+            Duration::from_secs(1800),
+            Some("fixture".into()),
+        );
+        let batch = client.triage(
+            store,
+            "o/r",
+            &open_issues(count),
+            at(0)..at(90_000),
+            Freshness::Default,
+            at(100),
+        )?;
+        let posted = std::mem::take(&mut *posted.lock().unwrap());
+        Ok((batch, posted))
+    }
+
+    #[test]
+    fn a_failing_first_issue_cannot_stall_reruns_on_a_small_budget() -> Result<()> {
+        let store = Store::memory()?;
+        // The gateway sends each failing query three times. Five of them (100,
+        // 50, 25, 13 and 7 issues), four answers and one cut-off attempt.
+        let (first, posted) = flaky_run(&store, 100, 20, 502, &[1])?;
+        assert_eq!(posted.len(), 20);
+        assert_eq!(
+            first.data["counts"],
+            json!({"no_applications":93,"unknown":7})
+        );
+        assert!(first.activity.partial);
+        // The rerun starts from the size that failed, not from scratch.
+        let (second, posted) = flaky_run(&store, 100, 20, 502, &[1])?;
+        assert_eq!(posted[0], [1, 2, 3, 4]);
+        // #1 fails with 4, 2 and 1 issues; #5-7, #3-4 and #2 are answered.
+        assert_eq!(posted.len(), 12);
+        assert_eq!(
+            second.data["counts"],
+            json!({"no_applications":99,"unknown":1})
+        );
+        let warnings = second.activity.warnings.join("; ");
+        assert!(
+            warnings.contains("triage query for 1 issue(s)") && warnings.contains("HTTP 502"),
+            "{warnings}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reruns_converge_with_room_for_a_single_failing_query() -> Result<()> {
+        let store = Store::memory()?;
+        let mut unknown = vec![8];
+        while unknown.len() < 9 && *unknown.last().unwrap() > 1 {
+            let (batch, _) = flaky_run(&store, 8, 3, 502, &[1])?;
+            unknown.push(batch.data["counts"]["unknown"].as_u64().unwrap());
+        }
+        assert_eq!(unknown.last(), Some(&1), "{unknown:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn failing_issues_left_from_another_run_do_not_hide_the_rest() -> Result<()> {
+        let store = Store::memory()?;
+        let bad = [3, 40, 80];
+        for number in (1..=100).filter(|number| !bad.contains(number)) {
+            cache_activity(&store, "o/r", number, &triage_node(&[], json!([])), at(100))?;
+        }
+        // An execution error comes with HTTP 200 and is not sent again.
+        let (first, posted) = flaky_run(&store, 300, 10, 200, &bad)?;
+        assert_eq!(posted.len(), 10);
+        assert_eq!(
+            first.data["counts"],
+            json!({"no_applications":287,"unknown":13})
+        );
+        let (second, _) = flaky_run(&store, 300, 10, 200, &bad)?;
+        assert_eq!(
+            second.data["counts"],
+            json!({"no_applications":297,"unknown":3})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_and_plain_activity_are_never_split() -> Result<()> {
+        let limited = || graphql(json!({"errors":[{"type":"RATE_LIMITED","message":"slow"}]}));
+        let repeat = |status, delay| (0..3).map(|_| refused(status, delay)).collect::<Vec<_>>();
+        for (triage, exchanges, warning) in [
+            (true, vec![refused(503, Some(60))], "HTTP 503"),
+            (true, repeat(502, Some(60)), "HTTP 502; the check stopped"),
+            (true, vec![refused(403, None)], "HTTP 403"),
+            (true, vec![refused(404, None)], "HTTP 404"),
+            (true, vec![limited()], "rate limit"),
+            (false, repeat(502, None), "HTTP 502; the check stopped"),
+            (
+                false,
+                vec![graphql(overload())],
+                "query failed: Something went wrong",
+            ),
+        ] {
+            let store = Store::memory()?;
+            let sent = exchanges.len();
+            // Another query would end on the budget instead.
+            let script = scripted(sent as u32, Some("fixture"), exchanges)?;
+            let window = at(0)..at(90_000);
+            let batch = if triage {
+                let issues = open_issues(100);
+                let mode = Freshness::Default;
+                script
+                    .client
+                    .triage(&store, "o/r", &issues, window, mode, at(100))?
+                    .activity
+            } else {
+                let numbers: Vec<_> = (1..=100).collect();
+                script.client.activity(
+                    &store,
+                    "o/r",
+                    &numbers,
+                    window,
+                    Freshness::Default,
+                    at(100),
+                )?
+            };
+            assert!(batch.partial);
+            assert_eq!(script.requests(), sent as u32);
+            for i in 0..sent {
+                assert_eq!(script.posted(i).0.matches(":issue(").count(), 100);
+            }
+            assert!(batch.warnings[0].contains(warning), "{:?}", batch.warnings);
+        }
         Ok(())
     }
 
