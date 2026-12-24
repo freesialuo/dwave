@@ -142,6 +142,23 @@ fn mentions(text: &str, term: &str) -> bool {
     })
 }
 
+/// A one-line YAML scalar without its quotes or trailing comment.
+fn yaml_scalar(raw: &str) -> &str {
+    let raw = raw.trim();
+    for quote in ['\'', '"'] {
+        if let Some((value, _)) = raw
+            .strip_prefix(quote)
+            .and_then(|rest| rest.split_once(quote))
+        {
+            return value;
+        }
+    }
+    let comment = raw
+        .match_indices('#')
+        .find(|&(at, _)| at == 0 || raw[..at].ends_with([' ', '\t']));
+    raw[..comment.map_or(raw.len(), |(at, _)| at)].trim_end()
+}
+
 struct Source<'a> {
     path: &'a str,
     report: &'a mut Analysis,
@@ -462,12 +479,13 @@ impl Source<'_> {
             if let Some(run) = step.strip_prefix("run:") {
                 let raw = run.trim();
                 if raw.starts_with(['|', '>']) {
-                    block = Some(indent);
+                    // The block is indented past `run` itself, not past its `- `.
+                    block = Some(line.len() - step.len());
                 } else {
                     self.command(raw.trim_matches(['\'', '"']));
                 }
             } else if let Some((key, value)) = step.split_once(':') {
-                let value = value.trim().trim_matches(['\'', '"']);
+                let value = yaml_scalar(value);
                 match key {
                     "uses" => {
                         if let Some(channel) = value
@@ -1102,5 +1120,32 @@ targets = ["x86_64-unknown-linux-gnu"]
         ] {
             assert_eq!(hints(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn workflow_values_ignore_trailing_comments() {
+        let ci = ".github/workflows/ci.yml";
+        let a = inspect(&[(
+            ci,
+            "- uses: dtolnay/rust-toolchain@1.85.0 # pinned\n  with:\n    targets: wasm32v1-none # contract\n- with:\n    node-version: 20 # LTS\n- with:\n    node-version: '22' # current\n- env:\n    RPC_URL: # unset\n",
+        )]);
+        assert!(a.needs("rustc", Some("1.85.0"), ci));
+        assert!(a.needs("wasm32v1-none", None, ci));
+        assert!(a.needs("node", Some("20"), ci));
+        assert!(a.needs("node", Some("22"), ci));
+        assert!(!a.evidence.iter().any(|e| e.kind == "config"));
+    }
+
+    #[test]
+    fn workflow_run_block_ends_at_sibling_keys() {
+        let ci = ".github/workflows/ci.yml";
+        let a = inspect(&[(
+            ci,
+            "steps:\n  - run: |\n      npm test\n    env:\n      STELLAR_NETWORK: testnet\n  - name: build\n    run: |\n      stellar contract build\n    env:\n      RPC_URL: https://example.invalid\n",
+        )]);
+        assert!(a.has("command", "test", "npm test", ci));
+        assert!(a.has("command", "build", "stellar contract build", ci));
+        assert!(a.has("network", "network", "testnet", ci));
+        assert!(a.has("config", "RPC", "configured", ci));
     }
 }
