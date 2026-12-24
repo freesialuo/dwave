@@ -1,4 +1,7 @@
-use crate::render::{clean, Report};
+use crate::{
+    render::{clean, Report},
+    wave_time,
+};
 use serde_json::Value;
 use std::io::{self, Write};
 
@@ -52,6 +55,19 @@ pub(crate) fn human(out: &mut impl Write, report: &Report) -> io::Result<()> {
         )?;
         if row["due_soon"] == true {
             write!(out, " · due soon")?;
+        }
+        // Completion can belong to a later wave than the selected one.
+        if let Some(number) = row["resolved_wave_number"]
+            .as_u64()
+            .filter(|number| data["wave_number"] != *number)
+        {
+            write!(out, " · resolved in Wave {number}")?;
+        }
+        if wave_time(&row["completed_at"])
+            .zip(wave_time(&data["end_date"]))
+            .is_some_and(|(at, end)| at >= end)
+        {
+            write!(out, " · completed {}", text(&row["completed_at"]))?;
         }
         for flag in ["carryover", "revoked", "reassigned"] {
             if row[flag] == true {

@@ -5,6 +5,10 @@
 use std::ops::Range;
 
 use super::*;
+use crate::gateway::Fetched;
+
+/// Issues in a row that GitHub may fail to answer alone before triage stops.
+const MAX_FAILED_ISSUES: usize = 3;
 
 #[derive(Default, Debug, Serialize)]
 pub struct ActivitySummary {
@@ -60,6 +64,9 @@ pub(crate) struct History {
     // still answer the historical part of an offline triage report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<triage::Snapshot>,
+    // Set when a plain refresh kept a snapshot older than the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_at: Option<DateTime<Utc>>,
 }
 
 impl History {
@@ -114,6 +121,7 @@ impl History {
             applications,
             applications_truncated,
             snapshot: triage::Snapshot::parse(repo, node),
+            snapshot_at: None,
         })
     }
 
@@ -191,6 +199,10 @@ impl History {
                 first_assignment_at: first,
                 first_application_at: applied,
                 prior: self.applications.iter().any(|date| *date < window.start),
+                later: self
+                    .applications
+                    .iter()
+                    .any(|date| *date >= window.end && *date <= at),
                 comments_complete: !self.applications_truncated,
                 timeline_complete: !self.events_truncated,
                 snapshot: self.snapshot.clone(),
@@ -231,6 +243,54 @@ fn write_history(store: &Store, key: &str, history: &History, at: DateTime<Utc>)
             next: None,
         },
     )
+}
+
+/// The cached triage evidence and the time GitHub showed it, whatever wave
+/// the page was read for.
+fn saved_snapshot(page: &CachedPage) -> Option<(triage::Snapshot, DateTime<Utc>)> {
+    let snapshot: Option<_> = serde_json::from_value(page.body["snapshot"].clone()).ok()?;
+    let at: Option<_> = serde_json::from_value(page.body["snapshot_at"].clone()).ok()?;
+    Some((snapshot?, at.unwrap_or(page.fetched_at)))
+}
+
+/// Why GitHub gave up on a query that a smaller one could still answer: a
+/// server error, or a failed execution that names no cause or a resource
+/// limit. Refusals, rate limits and missing repositories stay final.
+fn overloaded(response: &Result<Fetched<Value>>) -> Option<String> {
+    let body = match response {
+        Ok(response) => response.body.as_ref()?,
+        Err(error) => {
+            return error
+                .downcast_ref::<HttpStatus>()
+                .filter(|e| (500..=599).contains(&e.status) && e.retry_after.is_none())
+                .map(|e| format!("HTTP {}", e.status))
+        }
+    };
+    let errors = body["errors"].as_array()?;
+    if errors.iter().any(rate_limited) {
+        return None;
+    }
+    errors
+        .iter()
+        .find(|error| match error["type"].as_str() {
+            // The path only names the field that crossed the limit.
+            Some("RESOURCE_LIMITS_EXCEEDED" | "MAX_NODE_LIMIT_EXCEEDED") => true,
+            Some(_) => false,
+            None => query_failed(error),
+        })
+        .map(error_message)
+}
+
+fn rate_limited(error: &Value) -> bool {
+    error["type"] == "RATE_LIMITED"
+        || error["message"]
+            .as_str()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("rate limit"))
+}
+
+/// The error concerns the whole query instead of one issue.
+fn query_failed(error: &Value) -> bool {
+    error["path"].as_array().is_none_or(|path| path.len() < 2)
 }
 
 fn fields(triage: bool) -> String {
@@ -281,30 +341,42 @@ impl GitHubClient {
         let mut samples = Vec::new();
         let mut pending = Vec::new();
         let mut stale = 0;
+        let triage = observations.is_some();
         let numbers: BTreeSet<_> = numbers.iter().copied().collect();
         batch.summary.verified_issues = numbers.len();
         for number in numbers {
             let key = activity_key(&repo, number)?;
-            let page = read_cache(store, &key)?
-                .filter(|page| page.fetched_at >= window.start && page.fetched_at <= now);
+            let page = read_cache(store, &key)?;
+            // Look for the snapshot before the page is ruled out for this
+            // window: a refresh rewrites the page for every wave.
+            let saved = page.as_ref().and_then(saved_snapshot);
+            let page =
+                page.filter(|page| page.fetched_at >= window.start && page.fetched_at <= now);
+            // A plain refresh may have kept an older snapshot. Triage reads
+            // the whole page as of that snapshot so its evidence agrees.
+            let snapshot_at = saved
+                .as_ref()
+                .map(|(_, at)| *at)
+                .filter(|at| triage && *at >= window.start);
             // A sample taken just before the wave ended can still be within
             // the TTL. It cannot establish what happened in the final gap.
             let as_of = page
                 .as_ref()
-                .map(|page| page.fetched_at)
+                .map(|page| snapshot_at.unwrap_or(page.fetched_at))
                 .filter(|at| now < window.end || *at >= window.end);
-            let has_snapshot = page
-                .as_ref()
-                .is_some_and(|page| !page.body["snapshot"].is_null());
-            let missing_snapshot = observations.is_some() && !has_snapshot;
+            let missing_snapshot = triage && snapshot_at.is_none();
             if freshness.allows_fetch(as_of, self.ttl, now)
                 || (missing_snapshot && freshness != Freshness::Offline)
             {
-                pending.push((number, key, has_snapshot));
+                pending.push((number, key, saved));
             } else if let Some(page) = page {
-                let history: History = serde_json::from_value(page.body)
+                let mut history: History = serde_json::from_value(page.body)
                     .context("invalid cached assignment history")?;
-                let (sample, row) = history.observe(&window, page.fetched_at, &mut batch.summary);
+                if snapshot_at.is_none() {
+                    history.snapshot = None;
+                }
+                let at = snapshot_at.unwrap_or(page.fetched_at);
+                let (sample, row) = history.observe(&window, at, &mut batch.summary);
                 samples.extend(sample);
                 if let Some(rows) = &mut observations {
                     rows.insert(number, row);
@@ -314,7 +386,12 @@ impl GitHubClient {
             }
         }
 
-        for chunk in pending.chunks(BATCH_SIZE) {
+        let mut rest = pending.as_slice();
+        let mut size = BATCH_SIZE;
+        let mut failing = 0;
+        let mut unanswered: Option<(usize, String)> = None;
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(rest.len().min(size));
             if let Some(reason) = self.halted.get() {
                 batch.warnings.push(reason.clone());
                 break;
@@ -327,16 +404,30 @@ impl GitHubClient {
                 .iter()
                 .map(|(number, _, _)| (repo.as_str(), *number))
                 .collect();
-            // Refresh the richer projection in the same request if a prior
-            // triage read populated it. A plain activity refresh must not
-            // erase review evidence or redate an old snapshot.
-            let rich = observations.is_some() || chunk.iter().any(|(_, _, saved)| *saved);
-            let (body, aliases) = query_with_fields(&issues, &fields(rich));
+            let (body, aliases) = query_with_fields(&issues, &fields(triage));
             let request = GraphQlRequest {
                 bearer_token: token.clone(),
                 body: serde_json::to_vec(&body)?,
             };
-            let body = match self.gateway.github_graphql::<Value>(&request) {
+            let response = self.gateway.github_graphql::<Value>(&request);
+            // Triage reads pull requests and reviews too, which GitHub cannot
+            // always finish for a full batch. Answered batches are cached, so
+            // a rerun resumes with the rest.
+            if let Some(reason) = overloaded(&response).filter(|_| triage) {
+                if chunk.len() > 1 {
+                    size = chunk.len().div_ceil(2);
+                    continue;
+                }
+                // The issue itself may be at fault: go on without it.
+                unanswered = Some((unanswered.map_or(0, |(count, _)| count) + 1, reason));
+                failing += 1;
+                if failing == MAX_FAILED_ISSUES {
+                    break;
+                }
+                rest = tail;
+                continue;
+            }
+            let body = match response {
                 Ok(response) => response.body.unwrap_or(Value::Null),
                 Err(error) if error.is::<BudgetExhausted>() => {
                     batch.warnings.push(BUDGET_WARNING.into());
@@ -350,12 +441,7 @@ impl GitHubClient {
                 }
             };
             let errors = body["errors"].as_array().map_or(&[][..], Vec::as_slice);
-            if errors.iter().any(|error| {
-                error["type"] == "RATE_LIMITED"
-                    || error["message"]
-                        .as_str()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("rate limit"))
-            }) {
+            if errors.iter().any(rate_limited) {
                 batch.warnings.push(
                     self.halted
                         .get_or_init(|| {
@@ -365,10 +451,7 @@ impl GitHubClient {
                 );
                 break;
             }
-            if let Some(error) = errors
-                .iter()
-                .find(|error| error["path"].as_array().is_none_or(|path| path.len() < 2))
-            {
+            if let Some(error) = errors.iter().find(|error| query_failed(error)) {
                 batch.warnings.push(format!(
                     "GitHub activity query failed: {}",
                     error_message(error)
@@ -385,13 +468,18 @@ impl GitHubClient {
                 ));
                 break;
             }
-            for ((number, key, _), (_, alias)) in chunk.iter().zip(aliases) {
+            for ((number, key, saved), (_, alias)) in chunk.iter().zip(aliases) {
                 if errors.iter().any(|error| error["path"][1] == alias) {
                     continue;
                 }
-                let Some(history) = History::parse(&repo, &repository[&alias]) else {
+                let Some(mut history) = History::parse(&repo, &repository[&alias]) else {
                     continue;
                 };
+                // A plain refresh neither reads nor redates triage evidence.
+                if let Some((snapshot, at)) = saved.clone().filter(|_| !triage) {
+                    history.snapshot = Some(snapshot);
+                    history.snapshot_at = Some(at);
+                }
                 write_history(store, key, &history, now)?;
                 let (sample, row) = history.observe(&window, now, &mut batch.summary);
                 samples.extend(sample);
@@ -399,6 +487,17 @@ impl GitHubClient {
                     rows.insert(*number, row);
                 }
             }
+            failing = 0;
+            rest = tail;
+            // A skipped issue explains the small batches before it.
+            if unanswered.is_some() {
+                size = (size * 2).min(BATCH_SIZE);
+            }
+        }
+        if let Some((count, reason)) = unanswered {
+            batch.warnings.push(format!(
+                "GitHub could not answer the triage query for {count} issue(s) even one at a time ({reason}); check them on GitHub or rerun later"
+            ));
         }
         let summary = &mut batch.summary;
         summary.requests = self.gateway.metrics().requests.saturating_sub(before);
@@ -435,7 +534,7 @@ impl GitHubClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::tests::{graphql, scripted};
+    use crate::github::tests::{exchange, graphql, scripted};
     use chrono::TimeDelta;
 
     fn at(seconds: i64) -> DateTime<Utc> {
@@ -472,6 +571,292 @@ mod tests {
             repo[format!("i{number}")] = node(&[(10, "AssignedEvent", "sam")], &[5]);
         }
         json!({"data":{"r0":repo}})
+    }
+
+    /// An open, unassigned issue as the triage query selects it.
+    fn triage_node(applications: &[i64], prs: Value) -> Value {
+        let mut issue = node(&[], applications);
+        issue["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
+        issue["state"] = json!("OPEN");
+        issue["assignees"] = json!({"nodes":[]});
+        issue["closedByPullRequestsReferences"] =
+            json!({"nodes":prs,"pageInfo":{"hasNextPage":false}});
+        issue
+    }
+
+    fn triage_answer(numbers: impl IntoIterator<Item = u64>) -> Value {
+        let mut repo = json!({"nameWithOwner":"O/R"});
+        for number in numbers {
+            repo[format!("i{number}")] = triage_node(&[], json!([]));
+        }
+        json!({"data":{"r0":repo}})
+    }
+
+    fn open_issues(count: u64) -> BTreeMap<u64, Value> {
+        (1..=count).map(|n| (n, json!({"state":"open"}))).collect()
+    }
+
+    fn overload() -> Value {
+        json!({"errors":[{"message":"Something went wrong while executing your query."}]})
+    }
+
+    fn reviewed_pr() -> Value {
+        json!([{"url":"https://github.com/O/R/pull/9","state":"OPEN","isDraft":false,
+            "reviewDecision":"APPROVED"}])
+    }
+
+    #[test]
+    fn a_plain_refresh_in_a_later_window_keeps_the_triage_snapshot() -> Result<()> {
+        let store = Store::memory()?;
+        let issues = open_issues(1);
+        cache_activity(&store, "o/r", 1, &triage_node(&[5], reviewed_pr()), at(100))?;
+        let mut later = triage_answer([1]);
+        later["data"]["r0"]["i1"]["state"] = json!("CLOSED");
+        let script = scripted(2, Some("fixture"), [graphql(answer([1])), graphql(later)])?;
+        let next = at(200)..at(400);
+        let plain = script.client.activity(
+            &store,
+            "o/r",
+            &[1],
+            next.clone(),
+            Freshness::Default,
+            at(250),
+        )?;
+        assert_eq!(plain.summary.observed_at, Some(at(250)));
+        assert!(!script.posted(0).0.contains("reviewDecision"));
+        let read = |window, mode| {
+            script
+                .client
+                .triage(&store, "o/r", &issues, window, mode, at(300))
+        };
+        let earlier = read(at(0)..at(200), Freshness::Offline)?;
+        let row = &earlier.data["issues"][0];
+        assert_eq!(row["group"], "open_pr", "{row}");
+        assert_eq!(row["prs"][0]["review"], "approved");
+        // Neither redated by the refresh nor mixed with its newer events.
+        assert_eq!(row["observed_at"], json!(at(100)));
+        assert!(earlier.activity.partial, "read before the window ended");
+        // In the later window that snapshot is too old to describe the issue.
+        let unread = read(next.clone(), Freshness::Offline)?;
+        assert_eq!(unread.data["issues"][0]["group"], "unknown");
+        assert_eq!(unread.data["issues"][0]["observed_at"], json!(at(250)));
+        assert_eq!(script.requests(), 1);
+        let current = read(next, Freshness::Default)?;
+        assert_eq!(current.data["issues"][0]["group"], "closed_unconfirmed");
+        assert_eq!(script.requests(), 2);
+        assert!(script.posted(1).0.contains("reviewDecision"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_refresh_never_sends_the_triage_query_and_keeps_its_evidence() -> Result<()> {
+        let store = Store::memory()?;
+        let window = at(0)..at(90_000);
+        cache_activity(&store, "o/r", 1, &triage_node(&[5], reviewed_pr()), at(100))?;
+        let script = scripted(
+            2,
+            Some("fixture"),
+            [graphql(answer([1, 2])), graphql(answer([1, 2]))],
+        )?;
+        // Twice: a kept snapshot must survive the next refresh too.
+        for (i, now) in [at(150), at(200)].into_iter().enumerate() {
+            script.client.activity(
+                &store,
+                "o/r",
+                &[1, 2],
+                window.clone(),
+                Freshness::Fresh,
+                now,
+            )?;
+            let query = script.posted(i).0;
+            for field in ["reviewDecision", "closedByPullRequestsReferences", "links:"] {
+                assert!(!query.contains(field), "{query}");
+            }
+        }
+        let triage = script.client.triage(
+            &store,
+            "o/r",
+            &open_issues(2),
+            window,
+            Freshness::Offline,
+            at(200),
+        )?;
+        let rows = &triage.data["issues"];
+        assert_eq!(rows[0]["group"], "open_pr");
+        assert_eq!(rows[0]["observed_at"], json!(at(100)));
+        assert_eq!(rows[1]["group"], "unknown");
+        Ok(())
+    }
+
+    #[test]
+    fn triage_retries_a_batch_github_cannot_finish_in_smaller_ones() -> Result<()> {
+        let bad_gateway = || {
+            exchange(
+                "https://api.github.com/graphql",
+                502,
+                None,
+                None,
+                None,
+                json!({}),
+            )
+        };
+        // GitHub names a field of one issue although the whole query was too
+        // expensive, and nulls what it did not reach.
+        let mut limited = triage_answer(1..2);
+        limited["data"]["r0"]["i1"] = Value::Null;
+        limited["errors"] = json!([{"type":"RESOURCE_LIMITS_EXCEEDED",
+            "path":["r0","i1","timelineItems"],"message":"Resource limits exceeded."}]);
+        for failure in [
+            vec![graphql(overload())],
+            vec![graphql(limited)],
+            vec![bad_gateway(), bad_gateway(), bad_gateway()],
+        ] {
+            let store = Store::memory()?;
+            let failed = failure.len();
+            let mut exchanges = failure;
+            for range in [1..51, 51..101, 101..131] {
+                exchanges.push(graphql(triage_answer(range)));
+            }
+            let script = scripted(6, Some("fixture"), exchanges)?;
+            let batch = script.client.triage(
+                &store,
+                "o/r",
+                &open_issues(130),
+                at(0)..at(90_000),
+                Freshness::Default,
+                at(100),
+            )?;
+            assert!(!batch.activity.partial, "{:?}", batch.activity.warnings);
+            assert_eq!(batch.data["counts"], json!({"no_applications":130}));
+            let sizes: Vec<_> = (0..failed + 3)
+                .map(|i| script.posted(i).0.matches(":issue(").count())
+                .collect();
+            assert_eq!(sizes[..failed], vec![100; failed]);
+            assert_eq!(sizes[failed..], [50, 50, 30]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_budget_stop_while_splitting_is_partial_and_resumes() -> Result<()> {
+        let store = Store::memory()?;
+        let issues = open_issues(100);
+        let read = |client: &GitHubClient| {
+            client.triage(
+                &store,
+                "o/r",
+                &issues,
+                at(0)..at(90_000),
+                Freshness::Default,
+                at(100),
+            )
+        };
+        let first = scripted(
+            2,
+            Some("fixture"),
+            [graphql(overload()), graphql(triage_answer(1..51))],
+        )?;
+        let stopped = read(&first.client)?;
+        assert!(stopped.activity.partial);
+        assert!(
+            stopped
+                .activity
+                .warnings
+                .iter()
+                .any(|s| s.contains("budget")),
+            "{:?}",
+            stopped.activity.warnings
+        );
+        assert_eq!(
+            stopped.data["counts"],
+            json!({"no_applications":50,"unknown":50})
+        );
+        let retry = scripted(1, Some("fixture"), [graphql(triage_answer(51..101))])?;
+        let resumed = read(&retry.client)?;
+        assert!(!resumed.activity.partial, "{:?}", resumed.activity.warnings);
+        assert_eq!(retry.posted(0).0.matches(":issue(").count(), 50);
+        Ok(())
+    }
+
+    #[test]
+    fn an_issue_github_cannot_answer_does_not_hold_up_the_others() -> Result<()> {
+        let read = |count, exchanges: Vec<_>| -> Result<_> {
+            let script = scripted(10, Some("fixture"), exchanges)?;
+            let batch = script.client.triage(
+                &Store::memory()?,
+                "o/r",
+                &open_issues(count),
+                at(0)..at(90_000),
+                Freshness::Default,
+                at(100),
+            )?;
+            assert!(batch.activity.partial);
+            Ok((batch, script.requests()))
+        };
+        let fail = || graphql(overload());
+        // #1 fails alone. The batch size recovers for the issues after it.
+        let (batch, requests) = read(
+            4,
+            vec![
+                fail(),
+                fail(),
+                fail(),
+                graphql(triage_answer([2])),
+                graphql(triage_answer([3, 4])),
+            ],
+        )?;
+        assert_eq!(requests, 5);
+        assert_eq!(
+            batch.data["counts"],
+            json!({"no_applications":3,"unknown":1})
+        );
+        let warnings = batch.activity.warnings.join("; ");
+        assert!(
+            warnings.contains("triage query for 1 issue(s)")
+                && warnings.contains("Something went wrong"),
+            "{warnings}"
+        );
+        // Several in a row mean GitHub is not answering at all.
+        let (batch, requests) = read(5, (0..6).map(|_| fail()).collect())?;
+        assert_eq!(requests, 6);
+        assert_eq!(batch.data["counts"], json!({"unknown":5}));
+        // A smaller query cannot find a missing repository.
+        let missing = json!({"errors":[{"type":"NOT_FOUND","path":["r0"],"message":"gone"}]});
+        assert_eq!(read(10, vec![graphql(missing)])?.1, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn no_review_decision_is_an_answer_but_a_missing_one_is_a_gap() -> Result<()> {
+        for (decision, review, partial) in [
+            (Some(Value::Null), "no_decision", false),
+            (None, "unknown", true),
+        ] {
+            let mut prs = reviewed_pr();
+            match decision {
+                Some(value) => prs[0]["reviewDecision"] = value,
+                None => {
+                    prs[0].as_object_mut().unwrap().remove("reviewDecision");
+                }
+            }
+            let store = Store::memory()?;
+            cache_activity(&store, "o/r", 1, &triage_node(&[5], prs), at(100))?;
+            let script = scripted(1, None, [])?;
+            let batch = script.client.triage(
+                &store,
+                "o/r",
+                &open_issues(1),
+                at(0)..at(90_000),
+                Freshness::Offline,
+                at(100),
+            )?;
+            let row = &batch.data["issues"][0];
+            assert_eq!(row["group"], "open_pr");
+            assert_eq!(row["prs"][0]["review"], review);
+            assert_eq!(batch.activity.partial, partial);
+            assert_eq!(batch.activity.warnings.is_empty(), !partial);
+        }
+        Ok(())
     }
 
     #[test]
@@ -537,11 +922,13 @@ mod tests {
         )?;
         assert!(!regular.partial);
         assert_eq!(retry.requests(), 1);
-        let refresh = scripted(1, Some("fixture"), [response(1..2)])?;
+        let mut lean = json!({"nameWithOwner":"O/R"});
+        lean["i1"] = node(&[], &[0]);
+        let refresh = scripted(1, Some("fixture"), [graphql(json!({"data":{"r0":lean}}))])?;
         refresh
             .client
             .activity(&store, "o/r", &[1], wave.clone(), Freshness::Fresh, at(101))?;
-        assert!(refresh.posted(0).0.contains("reviewDecision"));
+        assert!(!refresh.posted(0).0.contains("reviewDecision"));
         assert_eq!(read(&refresh.client, Freshness::Offline)?.data, full.data);
         assert_eq!(refresh.requests(), 1);
         Ok(())
@@ -607,7 +994,7 @@ mod tests {
             "changes_requested",
             "review_required",
             "approved",
-            "unknown",
+            "no_decision",
         ]
         .iter()
         .enumerate()

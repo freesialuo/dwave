@@ -62,12 +62,19 @@ impl Snapshot {
                 continue;
             }
             let raw = decisions.get(pr.url.as_str())?;
+            // GitHub answers null when the branch requires no review and none
+            // decided. Only a field it left out is unread.
+            let decision = raw.get("reviewDecision");
             let review = (pr.state == "open").then(|| {
-                match (raw["isDraft"].as_bool(), raw["reviewDecision"].as_str()) {
+                match (raw["isDraft"].as_bool(), decision) {
                     (Some(true), _) => "draft",
-                    (Some(false), Some("CHANGES_REQUESTED")) => "changes_requested",
-                    (Some(false), Some("REVIEW_REQUIRED")) => "review_required",
-                    (Some(false), Some("APPROVED")) => "approved",
+                    (Some(false), Some(Value::Null)) => "no_decision",
+                    (Some(false), Some(value)) => match value.as_str() {
+                        Some("CHANGES_REQUESTED") => "changes_requested",
+                        Some("REVIEW_REQUIRED") => "review_required",
+                        Some("APPROVED") => "approved",
+                        _ => "unknown",
+                    },
                     _ => "unknown",
                 }
                 .to_owned()
@@ -96,6 +103,7 @@ pub(super) struct Observation {
     pub first_assignment_at: Option<DateTime<Utc>>,
     pub first_application_at: Option<DateTime<Utc>>,
     pub prior: bool,
+    pub later: bool,
     pub comments_complete: bool,
     pub timeline_complete: bool,
     pub snapshot: Option<Snapshot>,
@@ -164,6 +172,7 @@ fn group(issue: &Value, snapshot: Option<&Snapshot>, applications: &str) -> &'st
     match applications {
         "current" => "awaiting_assignment",
         "prior_only" => "prior_only",
+        "applied_later" => "applied_later",
         "none" => "no_applications",
         _ => "unknown",
     }
@@ -231,6 +240,8 @@ impl GitHubClient {
                 // A truncated window proves positive observations only.
                 Some(h) if h.first_application_at.is_some() => "current",
                 Some(h) if !h.comments_complete => "unknown",
+                // Someone may still be waiting, whoever applied before.
+                Some(h) if h.later => "applied_later",
                 Some(h) if h.prior => "prior_only",
                 Some(_) => "none",
                 None => "unknown",

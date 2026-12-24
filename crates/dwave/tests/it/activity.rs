@@ -29,9 +29,9 @@ impl WaveSource for Source {
     fn waves(&self, _: &str, _: u32) -> Result<Vec<Wave>> {
         let now = Utc::now();
         Ok(vec![
-            json!({"waveNumber": 1, "status": "ended",
+            json!({"id": "wave-1", "waveNumber": 1, "status": "ended",
                 "startDate": "2020-01-01T00:00:00Z", "endDate": "2020-01-08T00:00:00Z"}),
-            json!({"waveNumber": 2, "status": "active",
+            json!({"id": "wave-2", "waveNumber": 2, "status": "active",
                 "startDate": now - TimeDelta::days(1), "endDate": now + TimeDelta::days(1)}),
             json!({"waveNumber": 3, "status": "upcoming",
                 "startDate": now + TimeDelta::days(2), "endDate": now + TimeDelta::days(9)}),
@@ -178,15 +178,9 @@ fn triage_groups_distinct_issues_and_preserves_evidence_offline() -> Result<()> 
     ]))?;
     for (number, dates) in [
         (1, vec!["2020-01-01T00:01:00Z", "2020-01-01T00:00:00Z"]),
-        (2, vec!["2019-12-31T23:59:59Z", "2020-01-08T00:00:00Z"]),
+        (2, vec!["2019-12-31T23:59:59Z"]),
     ] {
-        let mut node = history(vec![], &dates);
-        node["state"] = json!("OPEN");
-        node["assignees"] = json!({"nodes":[]});
-        node["closedByPullRequestsReferences"] =
-            json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
-        node["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
-        cache_activity(&store, REPO, number, &node, Utc::now())?;
+        cache_activity(&store, REPO, number, &triage_node(&dates), Utc::now())?;
     }
     let read = |format| -> Result<Value> {
         let result = fixture.mode("--triage", REPO, "1", &[format]);
@@ -243,6 +237,162 @@ fn triage_groups_distinct_issues_and_preserves_evidence_offline() -> Result<()> 
         "{text}"
     );
     Ok(())
+}
+
+#[test]
+fn triage_separates_applications_from_before_and_after_a_past_wave() -> Result<()> {
+    let before = "2019-12-31T23:59:59Z";
+    let end = "2020-01-08T00:00:00Z";
+    let (fixture, store) = Fixture::seed(Some(
+        (1..=5)
+            .map(|n| issue(&format!("issue-{n}"), n, "open"))
+            .collect(),
+    ))?;
+    for (number, dates) in [
+        (1, vec![before]),
+        (2, vec![end]),
+        (3, vec![before, end]),
+        (4, vec![]),
+        (5, vec!["2020-01-07T23:59:59Z", end]),
+    ] {
+        cache_activity(&store, REPO, number, &triage_node(&dates), Utc::now())?;
+    }
+    let output = fixture.mode("--triage", REPO, "1", &["--json"]);
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let seen: Vec<_> = report["data"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["applications"].as_str().unwrap(),
+                row["group"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("prior_only", "prior_only"),
+            ("applied_later", "applied_later"),
+            ("applied_later", "applied_later"),
+            ("none", "no_applications"),
+            ("current", "awaiting_assignment"),
+        ]
+    );
+    assert_eq!(report["data"]["counts"]["applied_later"], 2);
+    let human = fixture.mode("--triage", REPO, "1", &[]);
+    let text = String::from_utf8(human.stdout)?;
+    assert!(
+        text.contains("#2  applied_later · applications applied_later"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn triage_dates_completion_that_happened_in_another_wave() -> Result<()> {
+    let rows = [
+        (json!({"waveNumber": 2}), Value::Null),
+        (json!(2), Value::Null),
+        (json!({"id": "wave-2"}), Value::Null),
+        (json!({"id": "wave-unlisted"}), Value::Null),
+        (json!({"waveNumber": 1}), json!("2020-01-07T10:00:00Z")),
+        (Value::Null, json!("2020-01-09T10:00:00Z")),
+        (json!({"id": "wave-1"}), Value::Null),
+    ];
+    let rows = (1..).zip(rows).map(|(n, (resolved, completed))| {
+        let mut issue = issue(&format!("issue-{n}"), n, "closed");
+        issue["resolvedInWave"] = resolved;
+        issue["completedAt"] = completed;
+        issue
+    });
+    let (fixture, _store) = Fixture::seed(Some(rows.collect()))?;
+    let read = |wave, format| -> Result<Value> {
+        let output = fixture.mode("--triage", REPO, wave, &[format]);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let report = read("1", "--json")?;
+    assert_eq!(report, read("1", "--ndjson")?);
+    assert_eq!(report["data"]["counts"], json!({"completed": 7}));
+    let column = |name: &str| -> Vec<Value> {
+        let rows = report["data"]["issues"].as_array().unwrap();
+        rows.iter().map(|row| row[name].clone()).collect()
+    };
+    assert_eq!(
+        json!(column("resolved_wave_number")),
+        json!([2, 2, 2, null, 1, null, 1])
+    );
+    assert_eq!(
+        json!(column("completed_at")),
+        json!([
+            null,
+            null,
+            null,
+            null,
+            "2020-01-07T10:00:00Z",
+            "2020-01-09T10:00:00Z",
+            null
+        ])
+    );
+    let human = fixture.mode("--triage", REPO, "1", &[]);
+    let text = String::from_utf8(human.stdout)?;
+    assert_eq!(text.matches("resolved in Wave 2").count(), 3, "{text}");
+    assert_eq!(text.matches("resolved in Wave").count(), 3, "{text}");
+    assert_eq!(text.matches("completed 2020").count(), 1, "{text}");
+    assert!(text.contains("completed 2020-01-09T10:00:00Z"), "{text}");
+    // Every shape of an earlier resolution leaves the later wave's report.
+    let current = read("current", "--json")?;
+    assert_eq!(current["data"]["excluded_issues"], 3);
+    Ok(())
+}
+
+#[test]
+fn triage_keeps_unconfirmed_closure_apart_and_drops_foreign_mentions() -> Result<()> {
+    let (fixture, store) = Fixture::seed(Some(vec![
+        issue("closed", 1, "open"),
+        issue("mentioned", 2, "open"),
+    ]))?;
+    let mut closed = triage_node(&[]);
+    closed["state"] = json!("CLOSED");
+    cache_activity(&store, REPO, 1, &closed, Utc::now())?;
+    let mention = |repo: &str, closes: bool| {
+        json!({"__typename": "CrossReferencedEvent", "willCloseTarget": closes, "source": {
+            "__typename": "PullRequest", "url": format!("https://github.com/{repo}/pull/7"),
+            "state": "OPEN", "isDraft": false, "reviewDecision": "APPROVED"
+        }})
+    };
+    let mut mentioned = triage_node(&["2020-01-02T00:00:00Z"]);
+    mentioned["links"]["nodes"] = json!([mention("other/tracker", false)]);
+    cache_activity(&store, REPO, 2, &mentioned, Utc::now())?;
+    let read = || -> Result<Value> {
+        let output = fixture.mode("--triage", REPO, "1", &["--json"]);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let report = read()?;
+    let rows = &report["data"]["issues"];
+    assert_eq!(rows[0]["group"], "closed_unconfirmed");
+    assert_eq!(rows[0]["wave_completed"], false);
+    assert_eq!(rows[1]["group"], "awaiting_assignment");
+    assert_eq!(rows[1]["prs"], json!([]));
+    // The same pull request counts once it says it closes the issue.
+    mentioned["links"]["nodes"] = json!([mention("other/tracker", true)]);
+    cache_activity(&store, REPO, 2, &mentioned, Utc::now())?;
+    let report = read()?;
+    let row = &report["data"]["issues"][1];
+    assert_eq!(row["group"], "open_pr");
+    assert_eq!(row["prs"][0]["closes"], true);
+    Ok(())
+}
+
+/// An open, unassigned issue without pull requests, as triage reads it.
+fn triage_node(applications: &[&str]) -> Value {
+    let mut node = history(vec![], applications);
+    node["state"] = json!("OPEN");
+    node["assignees"] = json!({"nodes":[]});
+    node["closedByPullRequestsReferences"] = json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
+    node["links"] = json!({"nodes":[],"pageInfo":{"hasPreviousPage":false}});
+    node
 }
 
 fn history(events: Vec<Value>, applications: &[&str]) -> Value {
