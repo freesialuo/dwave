@@ -1,5 +1,6 @@
 //! Extract only recognized declarations. Remote text is never a command to execute.
 
+use super::nesting;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -25,6 +26,9 @@ pub struct Requirement {
     pub version: Option<String>,
     pub path: String,
 }
+
+/// Far above real manifests, and far below what a small thread stack can parse.
+const MAX_NESTING: usize = 64;
 
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -533,6 +537,10 @@ impl Source<'_> {
                     }
                 }
             }
+            _ if nesting::toml(text) > MAX_NESTING => self.report.warnings.push(format!(
+                "Could not parse {}: nesting is too deep",
+                self.path
+            )),
             _ => match toml::from_str::<Value>(text) {
                 Ok(doc) => match file {
                     "Cargo.toml" => self.cargo(&doc),
@@ -847,5 +855,207 @@ mod tests {
         assert!(a.has("command", "lint", "yarn run lint", "a/package.json"));
         assert!(a.has("command", "lint", "bun run lint", "b/package.json"));
         assert!(a.has("dependency", "soroban-sdk", "23", "contract/Cargo.toml"));
+    }
+
+    /// Dotted keys and inline tables multiply: a few KB can hold thousands of nested tables.
+    fn hostile(levels: usize) -> String {
+        let key = ["a"; 79].join(".");
+        format!(
+            "{}a=1{}\n",
+            format!("{key}={{").repeat(levels),
+            "}".repeat(levels)
+        )
+    }
+
+    const TOML_PATHS: [&str; 6] = [
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        ".cargo/config.toml",
+        "stellar.toml",
+        ".soroban/network/testnet.toml",
+    ];
+
+    /// The bad file yields one warning and the rest of the scan still counts.
+    fn assert_too_deep(path: &str, text: &str) {
+        let good = "ok/Cargo.toml";
+        let a = inspect(&[(path, text), (good, "[dependencies]\nsoroban-sdk='22'")]);
+        assert_eq!(
+            a.warnings,
+            [format!("Could not parse {path}: nesting is too deep")],
+            "{}",
+            &text[..text.len().min(80)]
+        );
+        assert!(a.has("dependency", "soroban-sdk", "22", good));
+        assert!(a.evidence.iter().all(|e| e.path == good));
+    }
+
+    // An overflow aborts the whole test process, so reaching the assertions matters too.
+    #[test]
+    fn deeply_nested_toml_is_a_warning_for_every_toml_path() {
+        for path in TOML_PATHS {
+            assert_too_deep(path, &format!("[package]\nname='x'\n{}", hostile(20)));
+        }
+        let root = "a".to_owned() + &".a".repeat(78);
+        for text in [
+            format!("{root} = {}{}", "[".repeat(79), "]".repeat(79)),
+            format!("[{root}]\n{}", hostile(20)),
+            format!("[[{root}]]\n{}", hostile(20)),
+        ] {
+            assert_too_deep("Cargo.toml", &text);
+        }
+    }
+
+    /// Half the 1 MiB main thread of Windows, also in an unoptimized build.
+    #[test]
+    fn deepest_accepted_toml_fits_a_small_stack() {
+        let mut files = Vec::new();
+        for keys in 1..=20 {
+            let path = |n: usize| vec!["a"; n].join(".");
+            let key = path(keys);
+            let headers: String = (1..=keys).map(|n| format!("[[{}]]\n", path(n))).collect();
+            for (open, close) in [("[", "]"), ("{", "}")] {
+                let text = |levels: usize| {
+                    let inner = if open == "{" {
+                        format!("{open}{key}=")
+                    } else {
+                        open.to_owned()
+                    };
+                    format!(
+                        "{headers}{key}={}1{}\n",
+                        inner.repeat(levels),
+                        close.repeat(levels)
+                    )
+                };
+                let fits = |n: &usize| nesting::toml(&text(*n)) <= MAX_NESTING;
+                if let Some(levels) = (0..=MAX_NESTING).rev().find(fits) {
+                    files.push((format!("{open}{keys}/Cargo.toml"), text(levels)));
+                }
+            }
+        }
+        assert!(files.len() > 20);
+        assert!(files.iter().any(|(_, s)| nesting::toml(s) == MAX_NESTING));
+        let scan = move || {
+            let report = analyze(&files);
+            assert_eq!(report.warnings, [""; 0]);
+            assert_eq!(report.evidence.len(), files.len());
+        };
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(scan)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn strings_and_comments_cannot_hide_nesting() {
+        for before in [
+            "s = \"\\\\\"\n",
+            "s = \"\\\"\"\n",
+            "s = \"\"\n",
+            "s = 'C:\\'\n",
+            "s = \"'\"\n",
+            "s = '\"'\n",
+            "s = \"#\"\n",
+            "s = \"\"\"a\"\"\"\"\n",
+            "s = \"\"\"a\"\"\"\"\"\n",
+            "s = \"\"\"\\\"\"\"\"\n",
+            "s = \"\"\"\n\"\n\"\"\"\n",
+            "s = '''a''''\n",
+            "s = '''a'''''\n",
+            "s = '''\\'''\n",
+            "s = [\"\"\"a\"\"\"\", { ",
+            "s = ['''a''''', { ",
+            "# it's a \"comment\n",
+            "# '''\n",
+            "# \"\"\"\r\n",
+            "\"quoted # key\" = 1\n",
+            "'a\"b' = 1\n",
+            "\"#\".",
+            "'\"'.",
+            "\u{feff}\"#\".",
+            // Invalid documents are parsed to the end for error recovery.
+            "a\"b = 1\n",
+            "s = \"unterminated\n",
+            "s = 'unterminated\n",
+            "# comment\r",
+            "s = }]\n",
+        ] {
+            assert_too_deep("Cargo.toml", &format!("{before}{}", hostile(20)));
+        }
+    }
+
+    #[test]
+    fn realistic_manifests_are_not_mistaken_for_deep_nesting() {
+        let workspace = r#"
+cargo-features = ["profile-rustflags"]
+[workspace]
+members = ["contracts/*", "crates/{a,b}"]
+resolver = "2"
+[workspace.package]
+rust-version = "1.84.0"
+[workspace.dependencies]
+soroban-sdk = { version = "22.0.7", features = ["testutils", "alloc"], default-features = false }
+serde = { version = "1.0.210", features = ["derive"] }
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(feature, values("a", "b"))'] }
+[profile.release.package."*"]
+opt-level = "z"
+[workspace.metadata.release.nested.settings]
+published = 2026-11-24T16:00:00.123Z
+matrix = [[1.5, 2.25, 3.125], [4.5, 5.5, 6.5]]
+hooks = [{ run = ["a.b.c", "[[[[{{{{"], env = { A = "1.2.3.4" } }]
+"#;
+        let package = r#"
+[package]
+name = "token"
+rust-version.workspace = true
+description = """
+Uses "quotes", [brackets] and {braces}: a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z
+[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["""
+[[bin]]
+name = "cli" # [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+[target.'cfg(windows)'.dependencies]
+stellar-xdr = "22.1"
+[target.'cfg(target_arch = "wasm32")'.dependencies.soroban-token-sdk]
+git = "https://example.invalid/a.git"
+[target.x86_64-unknown-linux-gnu.dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+[package.metadata.docs.rs.playground.options]
+targets = ["x86_64-unknown-linux-gnu"]
+"#;
+        let a = inspect(&[
+            ("Cargo.toml", workspace),
+            ("c/Cargo.toml", package),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = \"1.84.0\"\ncomponents = [\"clippy\"]\ntargets = [\"wasm32v1-none\"]\n",
+            ),
+            (
+                ".cargo/config.toml",
+                "[alias]\nx = [\"run\", \"--\"]\n[target.'cfg(all())']\nrustflags = [\"-C\", \"a.b\"]\n[build]\ntarget = [\"wasm32-unknown-unknown\"]\n",
+            ),
+            (
+                "stellar.toml",
+                "[network]\nrpc_url = \"https://example.invalid\"\nnetwork_passphrase = \"Test SDF Network ; September 2015\"\n",
+            ),
+        ]);
+        assert_eq!(a.warnings, [""; 0]);
+        assert!(a.has("dependency", "soroban-sdk", "22.0.7", "Cargo.toml"));
+        assert!(a.needs("rustc", Some(">=1.84.0"), "Cargo.toml"));
+        for (name, value) in [
+            ("stellar-xdr", "22.1"),
+            ("soroban-token-sdk", "git"),
+            ("soroban-sdk", "workspace"),
+        ] {
+            assert!(a.has("dependency", name, value, "c/Cargo.toml"), "{name}");
+        }
+        assert!(a.needs("rustc", Some("1.84.0"), "rust-toolchain.toml"));
+        assert!(a.needs("wasm32v1-none", None, "rust-toolchain.toml"));
+        assert!(a.needs("wasm32-unknown-unknown", None, ".cargo/config.toml"));
+        assert!(a.has("config", "RPC", "configured", "stellar.toml"));
+        assert!(a.has("network", "network", "testnet", "stellar.toml"));
+        assert_eq!((a.evidence.len(), a.requirements.len()), (12, 7));
     }
 }

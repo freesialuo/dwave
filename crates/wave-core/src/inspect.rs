@@ -1,6 +1,7 @@
 //! Bounded public-repository evidence, independent of the local machine.
 use serde::{Deserialize, Serialize};
 
+mod nesting;
 pub mod stack;
 
 /// One default-branch snapshot. All paths and findings refer to the same commit.
