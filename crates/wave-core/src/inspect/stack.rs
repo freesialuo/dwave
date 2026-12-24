@@ -134,6 +134,14 @@ fn version(raw: &str) -> Option<&str> {
     .then_some(s)
 }
 
+/// Whether lowercase `text` has `term` as whole words: "horizontal" is not "horizon".
+fn mentions(text: &str, term: &str) -> bool {
+    text.match_indices(term).any(|(at, _)| {
+        !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && !text[at + term.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    })
+}
+
 struct Source<'a> {
     path: &'a str,
     report: &'a mut Analysis,
@@ -532,7 +540,7 @@ impl Source<'_> {
                     "horizon",
                     "stellar rpc",
                 ]) {
-                    if lower.contains(term) {
+                    if mentions(&lower, term) {
                         self.add("hint", term, "mentioned");
                     }
                 }
@@ -1057,5 +1065,42 @@ targets = ["x86_64-unknown-linux-gnu"]
         assert!(a.has("config", "RPC", "configured", "stellar.toml"));
         assert!(a.has("network", "network", "testnet", "stellar.toml"));
         assert_eq!((a.evidence.len(), a.requirements.len()), (12, 7));
+    }
+
+    #[test]
+    fn documentation_hints_match_whole_words() {
+        let hints = |text: &str| {
+            inspect(&[("README.md", text)])
+                .evidence
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>()
+        };
+        for text in [
+            "We support horizontal scaling.",
+            "Horizons, freighters and microsorobans.",
+            "stellar clients and stellar rpcs",
+            "mystellar-sdk2",
+        ] {
+            assert_eq!(hints(text), [""; 0], "{text}");
+        }
+        for (text, expected) in [
+            ("Horizontal scaling, then Horizon.", &["horizon"][..]),
+            ("Query https://horizon.stellar.org", &["horizon"]),
+            ("Set HORIZON_URL", &["horizon"]),
+            ("Connect Freighter's wallet", &["freighter"]),
+            ("使用horizon服务", &["horizon"]),
+            (
+                "Use the Stellar CLI with a Stellar RPC.",
+                &["stellar cli", "stellar rpc"],
+            ),
+            ("`soroban-sdk`", &["soroban-sdk", "soroban"]),
+            (
+                "@stellar/stellar-sdk",
+                &["stellar-sdk", "@stellar/stellar-sdk"],
+            ),
+        ] {
+            assert_eq!(hints(text), expected, "{text}");
+        }
     }
 }
