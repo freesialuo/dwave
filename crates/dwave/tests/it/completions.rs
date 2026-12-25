@@ -20,6 +20,7 @@ const LINES: &[(&str, &str)] = &[
     ("dwave repos --tri", "--triage"),
     ("dwave repos --prog", "--program"),
     ("dwave issue show --cl", "--classify"),
+    ("dwave awards d", "diff"),
     ("dwave comp", "completions"),
 ];
 

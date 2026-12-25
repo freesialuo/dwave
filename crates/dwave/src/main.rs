@@ -3,6 +3,7 @@ mod activity;
 mod applicant_tests;
 mod applied;
 mod args;
+mod awards;
 mod inspect;
 mod links;
 mod render;
@@ -11,9 +12,9 @@ mod triage;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
-    CacheCommand, Cli, Command, CompletionShell, ConfigCommand, FilterArgs, GroupByArg,
-    IssueCommand, IssuesArgs, PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
-    WavesArgs,
+    AwardsCommand, CacheCommand, Cli, Command, CompletionShell, ConfigCommand, FilterArgs,
+    GroupByArg, IssueCommand, IssuesArgs, PresetCommand, ProgramCommand, ReposArgs, SyncArgs,
+    WatchCommand, WavesArgs,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::{CommandFactory, Parser};
@@ -108,6 +109,9 @@ fn run() -> Result<ExitCode> {
         Command::Config(command) => config_command(&config_file, command, now)?,
         Command::Preset(command) => preset_command(&config_file, command, now)?,
         Command::Cache(command) => cache_command(command, cli.db.as_deref(), now)?,
+        Command::Awards(AwardsCommand::Diff { before, after }) => {
+            awards::diff(before, after, cli.program.as_deref())?
+        }
         _ => {
             let config = config_file.load()?;
             let slug = cli.program.as_deref().unwrap_or(&config.default_program);

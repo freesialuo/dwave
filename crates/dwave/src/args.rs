@@ -94,6 +94,9 @@ pub enum Command {
     /// estimated slot usage, assignments and points.
     #[command(after_help = APPLIED_HELP)]
     Applied(AppliedArgs),
+    /// Work with saved award reports.
+    #[command(subcommand)]
+    Awards(AwardsCommand),
     /// List, save, or hide named filters.
     #[command(subcommand)]
     Preset(PresetCommand),
@@ -585,6 +588,21 @@ pub enum WatchCommand {
         /// Age of the oldest snapshot to show.
         #[arg(long, default_value = "7d", value_parser = duration_arg)]
         since: Duration,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AwardsCommand {
+    /// Compare two reports saved with `applied --wave N --reconcile --json`.
+    ///
+    /// Shows awards recorded or corrected since the first report. Reads only
+    /// the two files: no requests, credentials or cache. Both must be complete
+    /// and cover the same account, program and wave.
+    Diff {
+        /// The older report.
+        before: PathBuf,
+        /// The newer report.
+        after: PathBuf,
     },
 }
 

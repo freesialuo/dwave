@@ -1,5 +1,5 @@
 use crate::{
-    render::{clean, Report},
+    render::{clean, fit, Report},
     wave_time,
 };
 use serde_json::Value;
@@ -46,10 +46,14 @@ pub(crate) fn human(out: &mut impl Write, report: &Report) -> io::Result<()> {
         writeln!(out, "{group}  {count}")?;
     }
     for row in data["issues"].as_array().into_iter().flatten() {
+        write!(out, "#{}  ", row["number"])?;
+        let title = clean(row["title"].as_str().unwrap_or_default());
+        if !title.trim().is_empty() {
+            write!(out, "{} · ", fit(title.trim(), 80))?;
+        }
         write!(
             out,
-            "#{}  {} · applications {}",
-            row["number"],
+            "{} · applications {}",
             text(&row["group"]),
             text(&row["applications"])
         )?;

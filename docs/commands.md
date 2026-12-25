@@ -31,6 +31,7 @@ Issue references (`<ref>`) accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue
 | `dwave applied [--user <login>] [--since <dur\|date>\|--wave <N\|current>]` | List applications with estimated slot usage, assignments, points and Wave record times. See [Applications](applications.md). |
 | `dwave applied --wave <N\|current> --changes [--github]` | Compare assignments, slot usage and optionally linked PRs |
 | `dwave applied --wave <N\|current> --reconcile` | Check reported awards and outstanding work |
+| `dwave awards diff <before.json> <after.json>` | Compare two saved reconciliation reports offline (see [Applications](applications.md#comparing-two-saved-reports)) |
 | `dwave preset list` | List built-in and saved filter presets with estimated costs |
 | `dwave preset save <name> [filters]` | Save a custom filter preset in `config.toml` |
 | `dwave preset rm <name>` | Delete a custom preset or hide a built-in preset |
