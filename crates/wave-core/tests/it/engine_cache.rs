@@ -1998,6 +1998,34 @@ fn repo_listed_without_a_uuid_falls_back_to_local_filtering() -> Result<()> {
 }
 
 #[test]
+fn an_over_budget_fallback_says_why_the_repository_is_listed_program_wide() -> Result<()> {
+    let mut store = Store::memory()?;
+    let mut record = repo_record(REPO, REPO_UUID, 1, 0);
+    record["repo"]["id"] = Value::Null;
+    let source = Fixture::new([
+        Reply::Program,
+        repos_reply(Some(REPO), 1, 100, false, vec![record]),
+        page(1, None, None, 9_000, vec![issue("a", 1, false, RECENT)]),
+    ]);
+    let filter = Filter {
+        repos: vec![REPO.into()],
+        ..Filter::default()
+    };
+    let error = Engine::new(&mut store, &source, EngineConfig::default())
+        .list("stellar", &filter, ListingOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("Wave listed repository owner/repo without its UUID"),
+        "{error}"
+    );
+    assert!(error.contains("90 page requests"), "{error}");
+    assert!(!error.contains("narrow with --repo"), "{error}");
+    source.complete();
+    Ok(())
+}
+
+#[test]
 fn tight_budget_skips_the_repo_lookup_to_keep_the_listing_affordable() -> Result<()> {
     let mut store = Store::memory()?;
     // The program fetch leaves two requests: enough for the probe and one page,

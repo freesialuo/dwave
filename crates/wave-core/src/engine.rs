@@ -20,6 +20,10 @@ const SCOPE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const REPO_LOOKUP_PAGES: u32 = 5;
 /// One repository-search request plus the listing's probe and first page.
 const REPO_LOOKUP_MIN_BUDGET: u64 = 3;
+/// The most requests a `--repo` lookup sends, plus the probe and one page of
+/// the repository's own listing.
+const REPO_LOOKUP_MAX_BUDGET: u64 =
+    REPO_LOOKUP_PAGES as u64 + REPO_ISSUE_SEARCH_PAGES as u64 + 1 + 2;
 /// One repository-search request plus one page of the repository's issues.
 const GITHUB_LOOKUP_MIN_BUDGET: u64 = 2;
 /// Pages of a Wave issue search by repository name read to find one of the
@@ -498,15 +502,29 @@ struct RepoResolution {
     /// The repository could be neither resolved nor proven absent, so a
     /// listing of it would only scan the whole program: it is skipped.
     unresolved: bool,
+    /// Why the budget stopped the lookup and what to do about it: the error
+    /// of a run that cannot afford the program-wide listing either, whose
+    /// size says nothing about the repository.
+    stopped: Option<String>,
 }
 
 impl RepoResolution {
     fn warn(warning: String) -> Self {
         Self {
             warnings: vec![warning],
-            unresolved: false,
+            ..Self::default()
         }
     }
+}
+
+/// Whether the filter names exactly one repository.
+fn single_repo(filter: &Filter) -> bool {
+    filter.repos.first().is_some_and(|first| {
+        filter
+            .repos
+            .iter()
+            .all(|name| name.eq_ignore_ascii_case(first))
+    })
 }
 
 /// The refusal of a `--repo` that a complete repository catalogue lacks.
@@ -1241,10 +1259,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             return Ok(RepoResolution::default());
         };
         if freshness == Freshness::Offline
-            || filter
-                .repos
-                .iter()
-                .any(|name| !name.eq_ignore_ascii_case(repo))
+            || !single_repo(filter)
             || self.store.repo_id(program_id, repo)?.is_some()
         {
             return Ok(RepoResolution::default());
@@ -1259,17 +1274,24 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         if self.catalogue_lacks(program_id, repo, freshness)? {
             bail!(not_in_program(repo, &slug));
         }
+        let affordable = self.remaining() >= REPO_LOOKUP_MIN_BUDGET;
         let why = match self.search_repo_id(program_id, repo, REPO_LOOKUP_MIN_BUDGET)? {
             RepoSearch::Found => return Ok(RepoResolution::default()),
             RepoSearch::TooSmall => {
-                return Ok(RepoResolution::warn(format!(
-                    "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
-                )))
+                return Ok(RepoResolution {
+                    stopped: Some(self.lookup_stopped(repo, affordable, freshness)),
+                    ..RepoResolution::warn(format!(
+                        "request budget too small to resolve repository {repo}; filtering the program-wide listing locally"
+                    ))
+                })
             }
             RepoSearch::Budget => {
-                return Ok(RepoResolution::warn(format!(
-                    "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
-                )))
+                return Ok(RepoResolution {
+                    stopped: Some(self.lookup_stopped(repo, affordable, freshness)),
+                    ..RepoResolution::warn(format!(
+                        "request budget reached before resolving repository {repo}; filtering the program-wide listing locally"
+                    ))
+                })
             }
             // The lookup only narrows the scope; an unexpected response from
             // the undocumented endpoint must not block the listing itself.
@@ -1300,7 +1322,28 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         Ok(RepoResolution {
             warnings: vec![unresolved_repo(repo, &slug, &why, &tried)],
             unresolved: true,
+            stopped: None,
         })
+    }
+
+    /// The error of a run whose budget ended the lookup of `repo`, `started`
+    /// or not. The same cap gets further only when this run spent it on
+    /// records the next one reads from the cache, before the lookup.
+    fn lookup_stopped(&self, repo: &str, started: bool, freshness: Freshness) -> String {
+        let cap = self.config.max_requests;
+        let used = cap.saturating_sub(self.remaining());
+        let larger = (used + REPO_LOOKUP_MAX_BUDGET).next_multiple_of(10);
+        let step = if started { "finding" } else { "looking up" };
+        let retry = if !started && cap >= REPO_LOOKUP_MIN_BUDGET && freshness != Freshness::Fresh {
+            format!(
+                "rerun the same command to continue from the saved cache, or rerun with --max-requests {larger}"
+            )
+        } else {
+            format!("rerun with --max-requests {larger}")
+        };
+        format!(
+            "the request budget of {cap} ran out before {step} repository {repo} in Wave, so its issues could not be listed; {retry}"
+        )
     }
 
     /// Whether a complete catalogue of the program's repositories, cached
@@ -2910,6 +2953,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let now = Utc::now();
         let mut partial = program.partial;
         let mut warnings = program.warnings;
+        // Why a single `--repo` is listed program-wide, if it is.
+        let fallback = resolution.warnings.first().cloned();
         warnings.extend(resolution.warnings);
         if resolution.unresolved {
             // Without its UUID, only a scan of the whole program could list
@@ -2953,13 +2998,20 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         Mode::Passthrough => {
                             !self.passthrough(&key, &plan.remote, &mut state, filter, effective)?
                         }
-                        Mode::ScopedSync => !self.sync_scope(
-                            &key,
-                            &plan.remote,
-                            &mut state,
-                            effective,
-                            &mut warnings,
-                        )?,
+                        Mode::ScopedSync => !self
+                            .sync_scope(&key, &plan.remote, &mut state, effective, &mut warnings)
+                            .map_err(|error| match error.downcast::<ScopeOverBudget>() {
+                                Ok(error) => match (resolution.stopped, fallback) {
+                                    (Some(stopped), _) => anyhow::anyhow!(stopped),
+                                    (None, Some(why)) => anyhow::anyhow!("{why}: {}", error.0),
+                                    // Already narrowed to one repository.
+                                    (None, None) if single_repo(filter) => {
+                                        anyhow::anyhow!(error.0)
+                                    }
+                                    (None, None) => error.into(),
+                                },
+                                Err(error) => error,
+                            })?,
                     };
                 }
             } else {
