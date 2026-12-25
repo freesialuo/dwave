@@ -6,6 +6,7 @@ mod github_lookup;
 mod http_source;
 mod models;
 mod no_pr_upgrade;
+mod pr_filters;
 mod recovery;
 mod repo_resolution;
 mod sync_budget;

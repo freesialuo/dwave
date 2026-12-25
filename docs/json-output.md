@@ -34,6 +34,10 @@ The CLI omits `page.total_exact` when the total is exact. A value of `false` mea
 
 Always inspect `meta.partial`, `meta.as_of`, and `meta.warnings` before treating results as complete.
 
+## Issue records
+
+`dwave issues` records are Wave's issue records with added fields. With `--has-pr`, `dwave_has_pr` is `true` on an issue whose `prLink` is null although Wave counts it as having a PR, and absent otherwise (see [Execution modes](issues.md#execution-modes)).
+
 ## Repository records
 
 `dwave repos` records are Wave's program-repository records with added fields. `dwave_available` is `{"issues", "points", "weighted_points", "as_of"}` for the repository's available issues (open, unassigned, no Wave PR link), or `null` while that scope is not completely synced. `page.total` is the number of repositories sorted. `dwave waves` records keep Wave's UTC `startDate` and `endDate`.
