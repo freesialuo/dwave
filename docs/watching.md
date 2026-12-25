@@ -49,7 +49,7 @@ Replace `watch check --github` with `issues --repo OWNER/REPO --preset untouched
 
 ### PowerShell and Task Scheduler
 
-This recipe keeps the script, a dedicated cache and the output in one directory. It needs PowerShell 7.4 or later, which writes a program's redirected output to a file unchanged; Windows PowerShell 5.1 re-encodes it. Tested with PowerShell 7.6.11.
+This recipe keeps the script, a dedicated cache and the output in one directory. It needs PowerShell 7.4 or later, which writes a program's redirected output to a file unchanged; Windows PowerShell 5.1 re-encodes it. Tested with PowerShell 7.6.11 on Windows.
 
 First seed the watchlist by hand. Replace `owner/repo#123` with the issue to watch:
 
