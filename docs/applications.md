@@ -115,3 +115,30 @@ If a previous application disappears, remaining capacity becomes unknown. Retry 
 - `ambiguous` includes pending applications, work assigned to someone else, uncertain attribution, a different resolution wave and closed issues without completion evidence.
 
 A missing award is a reason to check the sources. It establishes neither entitlement nor a deadline. Activity and reconciliation are reports, so a partial result can still exit 0. Read `meta.partial` and `meta.warnings` in JSON or NDJSON.
+
+### Comparing two saved reports
+
+An award can be recorded or corrected after a wave ends. Save a report now and another later, then compare them:
+
+```sh
+dwave applied --wave 3 --reconcile --json > before.json
+# later
+dwave applied --wave 3 --reconcile --json --fresh > after.json
+dwave awards diff before.json after.json
+```
+
+```text
+Wave 3 · award changes for example-user · 4 unchanged
+org/project#7  award recorded  unknown → 0  https://github.com/org/project/issues/7
+org/project#9  award corrected  100 → 0  https://github.com/org/project/issues/9
+Not confirmed in the second report (this does not show lost points):
+  org/project#12  missing  last confirmed 50  https://github.com/org/project/issues/12
+```
+
+The comparison reads only the two files. It needs no token, cache or network, and leaves the `--changes` baseline alone. Issues are matched by repository and number, whatever their order.
+
+- `data` holds only confirmed changes. Each has a `type`, `repo`, `number`, `from`, `to`, `previous`, `evidence_url` and `pr_url`. `award_recorded` means the first report had no confirmed award: `from` is `null`, and `previous` is its category there or `missing`. `award_corrected` means both reports confirm an award and the points differ. Zero is a real award, and weighted estimates are never used.
+- `meta.awards` has the `login`, `wave_number`, `before_as_of`, `after_as_of`, the number of `unchanged` awards and `unresolved`. The last lists issues whose earlier award the second report does not confirm, and issues it no longer lists. Each has `last_confirmed` points (or `null`), a `status` (`missing` or the new category) and a `reason`. They are not evidence of lost points, and they set `meta.partial` with a warning.
+- Both files must be complete `--json` reports (not `--ndjson`) for the same account, program and wave. Partial reports, duplicate issues and mismatched scopes are rejected with exit `2`. If a report is partial, run it again with `--fresh` before saving.
+
+Like reconciliation, this is a report: it exits `0` with or without changes, so read `data` and `meta.partial`.

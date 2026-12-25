@@ -385,6 +385,64 @@ fn triage_keeps_unconfirmed_closure_apart_and_drops_foreign_mentions() -> Result
     Ok(())
 }
 
+#[test]
+fn triage_shows_wave_titles_on_one_line_and_keeps_rows_without_one() -> Result<()> {
+    let long = format!("  Añadir\npaginación\u{1b}[31m {}", "界".repeat(100));
+    let titles = [
+        json!("Fix the export button"),
+        Value::Null,
+        json!(" \n\t "),
+        json!(long),
+    ];
+    let mut rows = vec![issue("absent", 5, "open")];
+    for (n, title) in (1..).zip(&titles) {
+        let mut row = issue(&format!("titled-{n}"), n, "open");
+        row["title"] = title.clone();
+        rows.push(row);
+    }
+    let (fixture, store) = Fixture::seed(Some(rows))?;
+    for number in 1..=5 {
+        let node = triage_node(&["2020-01-02T00:00:00Z"]);
+        cache_activity(&store, REPO, number, &node, Utc::now())?;
+    }
+    for format in ["--json", "--ndjson"] {
+        let output = fixture.mode("--triage", REPO, "1", &[format]);
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["meta"]["requests"], 0);
+        assert_eq!(report["data"]["counts"], json!({"awaiting_assignment": 5}));
+        let rows = report["data"]["issues"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, title) in rows.iter().zip(titles.iter().chain([&Value::Null])) {
+            assert_eq!(row.get("title"), Some(title), "{row}");
+        }
+    }
+    let human = fixture.mode("--triage", REPO, "1", &[]);
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8(human.stdout)?;
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    let headings: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .map(|line| line.split(" · applications ").next().unwrap())
+        .collect();
+    // 80 characters in all, counting the 23 before the repeated one and the ellipsis.
+    let short = format!("Añadir paginación [31m {}…", "界".repeat(56));
+    assert_eq!(short.chars().count(), 80);
+    assert_eq!(
+        headings,
+        [
+            "#1  Fix the export button · awaiting_assignment",
+            "#2  awaiting_assignment",
+            "#3  awaiting_assignment",
+            &format!("#4  {short} · awaiting_assignment"),
+            "#5  awaiting_assignment",
+        ],
+        "{text}"
+    );
+    Ok(())
+}
+
 /// An open, unassigned issue without pull requests, as triage reads it.
 fn triage_node(applications: &[&str]) -> Value {
     let mut node = history(vec![], applications);

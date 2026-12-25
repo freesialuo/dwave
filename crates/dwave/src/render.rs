@@ -56,6 +56,7 @@ pub enum View {
     Inspect,
     Triage,
     Reconcile,
+    Awards,
 }
 
 #[derive(Default, Serialize)]
@@ -72,6 +73,9 @@ pub struct Meta {
     /// `dwave applied`: counts against the Drips limits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applications: Option<Value>,
+    /// `awards diff`: the compared scope and issues it could not settle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awards: Option<Value>,
     /// `issues --exclude-applied`: what was left out as applied to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied_check: Option<Value>,
@@ -865,6 +869,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         View::Inspect => crate::inspect::human(out, report),
         View::Triage => crate::triage::human(out, report),
         View::Reconcile => reconcile(out, report, rows),
+        View::Awards => crate::awards::human(out, report),
         View::ApplicationChanges => {
             let info = &report.meta.applications.as_ref().unwrap_or(&Value::Null)["changes"];
             writeln!(
@@ -2262,7 +2267,7 @@ fn name_width<'a>(names: impl Iterator<Item = &'a Value>, min: usize) -> usize {
         .max(min)
 }
 
-fn fit(text: &str, max: usize) -> String {
+pub(crate) fn fit(text: &str, max: usize) -> String {
     let mut chars = text.chars();
     let prefix: String = chars.by_ref().take(max.saturating_sub(1)).collect();
     match (chars.next(), chars.next()) {
