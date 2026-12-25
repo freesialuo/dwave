@@ -273,6 +273,11 @@ struct BatchSizes {
     size: Option<Learned>,
     #[serde(default)]
     issues: BTreeMap<u64, Learned>,
+    /// The sizes in `issues` when GitHub failed everything. They may say
+    /// nothing about the issues: the next answer drops them, and the next
+    /// failure puts them back so that reruns still converge.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    suspected: BTreeMap<u64, Learned>,
 }
 
 impl BatchSizes {
@@ -295,6 +300,7 @@ impl BatchSizes {
             learned.at <= now && !Freshness::Default.allows_fetch(Some(learned.at), ttl, now)
         };
         sizes.issues.retain(|_, learned| current(learned));
+        sizes.suspected.retain(|_, learned| current(learned));
         sizes.size = sizes
             .size
             .and_then(|mut learned| current(&mut learned).then_some(learned));
@@ -337,33 +343,33 @@ impl Pace {
     }
 
     fn fail(&mut self, issues: Vec<u64>) {
-        let trial = self.proven.filter(|proven| issues.len() > *proven);
         let disjoint = |other: &Vec<u64>| !other.iter().any(|number| issues.contains(number));
-        if let Some(proven) = trial {
+        if let Some(proven) = self.proven.take() {
             self.size = proven;
-            self.answers_needed *= 4;
+            if issues.len() > proven {
+                self.answers_needed *= 4;
+            }
         } else if self.failed.iter().any(disjoint) {
             self.size = self.size.min(issues.len().div_ceil(2));
         }
-        if trial.is_some() || self.size < BATCH_SIZE {
-            self.proven = None;
-            self.answers = 0;
-        }
+        self.answers = 0;
         self.failed.push(issues);
     }
 
     /// Returns the size known to work, when it is a reduced one.
     fn answer(&mut self, count: usize) -> Option<usize> {
         self.failed.clear();
+        // Too small to say anything about the size on trial.
+        if let Some(proven) = self.proven.filter(|proven| count <= *proven) {
+            return Some(proven);
+        }
+        let passed = self.proven.take().is_some();
         if self.size == BATCH_SIZE {
-            self.proven = None;
             return None;
         }
-        let known = self.proven.filter(|proven| count <= *proven);
-        let known = known.unwrap_or(self.size);
-        let passed = self.proven.is_some_and(|proven| count > proven);
+        let known = self.size;
         self.answers += usize::from(count == self.size);
-        if passed || (self.proven.is_none() && self.answers >= self.answers_needed) {
+        if passed || self.answers >= self.answers_needed {
             self.proven = Some(self.size);
             self.size = (self.size * 2).min(BATCH_SIZE);
         }
@@ -373,6 +379,12 @@ impl Pace {
     /// GitHub fails small queries as well as large ones.
     fn hopeless(&self) -> bool {
         self.failed.len() >= MAX_FAILED_QUERIES && self.failed.iter().any(|q| q.len() == 1)
+    }
+
+    /// The same streak failed at larger sizes, so it is not just a row of
+    /// issues already known to fail alone.
+    fn outage(&self) -> bool {
+        self.hopeless() && self.failed.iter().any(|q| q.len() > 1)
     }
 }
 
@@ -547,6 +559,14 @@ impl GitHubClient {
         let mut alone = 0;
         let mut reason = String::new();
         while !pending.is_empty() {
+            if pace.outage() {
+                batch.warnings.push(format!(
+                    "GitHub is failing every triage query, down to single issues ({reason}); the check stopped with {} issue(s) left, rerun later or check them on GitHub",
+                    pending.len() + alone
+                ));
+                alone = 0;
+                break;
+            }
             if pace.hopeless()
                 && pending
                     .iter()
@@ -605,13 +625,24 @@ impl GitHubClient {
                     1 => 0,
                     count => count.div_ceil(2),
                 };
+                let suspected = std::mem::take(&mut sizes.suspected);
+                for issue in chunk.iter_mut().chain(&mut pending) {
+                    if let Some(learned) = suspected.get(&issue.number) {
+                        issue.learned = Some(*learned);
+                    }
+                }
+                sizes.issues.extend(suspected);
                 for issue in &mut chunk {
+                    issue.tried = true;
+                    // Keep a smaller size, and its turn among the others.
+                    if half > 0 && issue.limit() <= half {
+                        continue;
+                    }
                     let learned = Learned {
                         limit: half,
                         at: now,
                     };
                     issue.learned = Some(learned);
-                    issue.tried = true;
                     sizes.issues.insert(issue.number, learned);
                 }
                 sizes.save(store, &sizes_key, now)?;
@@ -663,7 +694,8 @@ impl GitHubClient {
                 ));
                 break;
             }
-            let known = sizes.issues.len();
+            let known = sizes.issues.len() + sizes.suspected.len();
+            sizes.suspected.clear();
             for (issue, (_, alias)) in chunk.iter().zip(aliases) {
                 if errors.iter().any(|error| error["path"][1] == alias) {
                     continue;
@@ -689,6 +721,10 @@ impl GitHubClient {
                 sizes.size = size.map(|limit| Learned { limit, at: now });
                 sizes.save(store, &sizes_key, now)?;
             }
+        }
+        if pace.outage() {
+            sizes.suspected = std::mem::take(&mut sizes.issues);
+            sizes.save(store, &sizes_key, now)?;
         }
         if alone > 0 {
             batch.warnings.push(format!(
@@ -1170,6 +1206,97 @@ mod tests {
         Ok(())
     }
 
+    /// The saved batch sizes, as another run would read them.
+    fn saved_sizes(store: &Store) -> Result<Value> {
+        Ok(read_cache(store, "triage-failed:v1:o/r")?.map_or(Value::Null, |page| page.body))
+    }
+
+    #[test]
+    fn an_outage_stops_early_and_costs_the_next_run_nothing() -> Result<()> {
+        // Nine queries, of three attempts each when GitHub answers 502.
+        for (status, requests) in [(200, 9), (502, 27)] {
+            for outages in 1..=3 {
+                let store = Store::memory()?;
+                for _ in 0..outages {
+                    let (batch, posted) = flaky_run(&store, 500, 50, status, |_, _| true)?;
+                    assert!(posted.len() <= requests, "{} requests", posted.len());
+                    assert_eq!(posted.last().unwrap().len(), 1);
+                    assert_eq!(saved_sizes(&store)?["issues"], json!({}));
+                    assert!(batch.activity.partial);
+                    let warnings = batch.activity.warnings.join("; ");
+                    assert!(
+                        warnings.contains("GitHub is failing every triage query")
+                            && warnings.contains("500 issue(s) left"),
+                        "{warnings}"
+                    );
+                }
+                let (batch, posted) = flaky_run(&store, 500, 50, status, |_, _| false)?;
+                assert_eq!(batch.data["counts"], json!({"no_applications":500}));
+                assert_eq!(posted.len(), 5, "after {outages} outage(s)");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_failing_issues_left_cost_every_rerun_the_same() -> Result<()> {
+        let store = Store::memory()?;
+        let mut saved = Vec::new();
+        for _ in 0..6 {
+            let (batch, posted) = flaky_run(&store, 12, 50, 200, |_, _| true)?;
+            assert_eq!(posted.len(), 8);
+            assert!(batch.activity.partial);
+            let warnings = batch.activity.warnings.join("; ");
+            assert!(
+                warnings.contains("GitHub is failing every triage query"),
+                "{warnings}"
+            );
+            saved.push(saved_sizes(&store)?);
+        }
+        // Nothing but the same twelve issues is remembered.
+        for sizes in &saved {
+            assert_eq!(sizes["issues"], json!({}));
+            assert_eq!(sizes["suspected"].as_object().unwrap().len(), 12);
+        }
+        // Too few to look like an outage: each is known to fail alone.
+        let store = Store::memory()?;
+        for expected in [5, 3, 3] {
+            let (batch, posted) = flaky_run(&store, 3, 50, 200, |_, _| true)?;
+            assert_eq!(posted.len(), expected);
+            let warnings = batch.activity.warnings.join("; ");
+            assert!(
+                warnings.contains("triage query for 3 issue(s) even one at a time"),
+                "{warnings}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_issue_during_a_size_trial_does_not_save_the_trial_size() -> Result<()> {
+        let store = Store::memory()?;
+        for _ in 0..3 {
+            flaky_run(&store, 300, 40, 200, |_, numbers| {
+                numbers.len() > 10 || numbers.contains(&7)
+            })?;
+            assert_eq!(saved_sizes(&store)?["size"]["limit"], 7);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_small_answer_does_not_end_a_size_trial() -> Result<()> {
+        let store = Store::memory()?;
+        let (batch, posted) = flaky_run(&store, 500, 45, 200, over(60))?;
+        assert_eq!(batch.data["counts"], json!({"no_applications":500}));
+        assert_eq!(
+            posted.iter().map(Vec::len).collect::<Vec<_>>(),
+            [100, 100, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]
+        );
+        assert_eq!(saved_sizes(&store)?["size"]["limit"], 50);
+        Ok(())
+    }
+
     #[test]
     fn triage_stops_only_after_small_batches_failed_too() -> Result<()> {
         let store = Store::memory()?;
@@ -1178,14 +1305,20 @@ mod tests {
         assert!(posted.len() < 15, "{}", posted.len());
         let warnings = batch.activity.warnings.join("; ");
         assert!(
-            warnings.contains("rerun to continue in smaller batches"),
+            warnings.contains("GitHub is failing every triage query"),
             "{warnings}"
         );
         // Once every issue failed alone no smaller batch is left to promise.
         let store = Store::memory()?;
-        for _ in 0..3 {
-            flaky_run(&store, 9, 45, 200, |_, _| true)?;
-        }
+        let alone = Learned {
+            limit: 0,
+            at: at(100),
+        };
+        let sizes = BatchSizes {
+            issues: (1..=9).map(|number| (number, alone)).collect(),
+            ..BatchSizes::default()
+        };
+        sizes.save(&store, "triage-failed:v1:o/r", at(100))?;
         let (batch, posted) = flaky_run(&store, 9, 45, 200, |_, _| true)?;
         assert_eq!(posted.len(), 8);
         let warnings = batch.activity.warnings.join("; ");
