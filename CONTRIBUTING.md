@@ -2,13 +2,7 @@
 
 ## Pick a task
 
-Check the linked issue and open pull requests for work already in progress. On an existing issue, comment with the slice you plan to tackle, how you can reproduce it, and the test you intend to add. For an unfiled task below, discuss the scope in a GitHub issue before starting a substantial change. Follow the repository or program's assignment process when one applies.
-
-| Task | Scope and acceptance | Test starting point |
-|---|---|---|
-| Suggested: document a PowerShell scheduled watcher | Extend [scheduled jobs](docs/watching.md#scheduled-jobs) with a PowerShell recipe using a dedicated cache, an explicit cap, and exit-code handling for confirmed changes and partial output. | Use a stub `dwave` command to replay JSON and exit codes `0`, `1`, and `10`. Run the example paths from a directory with spaces. |
-| Suggested: test the npm launcher failure paths | Cover the diagnostic for an unsupported target and the error for a missing native binary. Check that the launcher forwards arguments and preserves the native exit status. | Drive `npm/bin/dwave.cjs` with Node's test runner and synthetic target or spawn behavior. Use a temporary package copy and keep the tests offline. |
-| Suggested: generate shell completion scripts | Add an opt-in command that emits completions from the actual CLI argument definitions, with documentation for one POSIX shell and PowerShell. Completions should work offline and print to stdout for the user to install. | Check that current subcommands and global flags are present and that an unsupported shell produces a usage error. Test the generated script for both shells. |
+Check the linked issue and open pull requests for work already in progress. On an existing issue, comment with the slice you plan to tackle, how you can reproduce it, and the test you intend to add. For a task without an issue, discuss the scope in a GitHub issue before starting a substantial change. Follow the repository or program's assignment process when one applies.
 
 ## Reproduce a problem
 

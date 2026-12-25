@@ -75,7 +75,7 @@ dwave watch check --github --json
 dwave applied
 ```
 
-Replace `owner/repo` and `123` with a real repository and issue number. Issue references accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue URL. Run `dwave --help` or `dwave <command> --help` for every option.
+Replace `owner/repo` and `123` with a real repository and issue number. Issue references accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue URL. Run `dwave --help` or `dwave <command> --help` for every option, or load [Bash or PowerShell completions](https://github.com/freesialuo/dwave/blob/main/docs/commands.md#shell-completions).
 
 For a complete example covering discovery, GitHub verification, environment checks, watching an issue, and maintainer follow-up, use the [Stellar walkthrough](https://github.com/freesialuo/dwave/blob/main/docs/stellar.md).
 

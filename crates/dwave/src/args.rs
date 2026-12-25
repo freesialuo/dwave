@@ -106,6 +106,16 @@ pub enum Command {
     /// Read or update configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Print a shell completion script to stdout, to save or source yourself.
+    Completions { shell: CompletionShell },
+}
+
+/// The shells whose generated scripts are tested and documented.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 const REPOS_COLUMNS: &str = "\

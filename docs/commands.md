@@ -41,6 +41,7 @@ Issue references (`<ref>`) accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue
 | `dwave cache prune [--older-than <dur>]` | Prune cached entries older than `<dur>` (default `30d`) |
 | `dwave config get <key>` | Read a configuration setting. See [Configuration](configuration.md). |
 | `dwave config set <key> <value>` | Validate and persist a configuration setting |
+| `dwave completions <bash\|powershell>` | Print a shell completion script. See [Shell completions](#shell-completions). |
 
 ## Global options
 
@@ -58,6 +59,24 @@ Issue references (`<ref>`) accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue
 | `--max-requests <n>` | Override the per-invocation HTTP request cap (`>= 1`, includes retries and GitHub calls). An explicit value is a strict cap; without it, a first full sync larger than the default budget raises it by itself (see [Scoped sync](issues.md#execution-modes)) |
 
 To isolate a run (a scratch cache, CI, or an agent sandbox), set `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` to scratch paths; there is no need to override `HOME`.
+
+## Shell completions
+
+`dwave completions bash` and `dwave completions powershell` print a script that completes commands and options with Tab. The script is generated from the same definitions as `--help`, so if you save it to a file, regenerate it after upgrading `dwave`. The command works offline, prints only the script (even with `--json`), and does not read your configuration, open the cache, or change your shell profile.
+
+To load completions for the current session only, run the line for your shell:
+
+```bash
+eval "$(dwave completions bash)"
+```
+
+```powershell
+dwave completions powershell | Out-String | Invoke-Expression
+```
+
+To load them in every session, add the same line to `~/.bashrc` or to the file that `$PROFILE` names in PowerShell.
+
+Values such as repositories, users, issues and presets are not suggested. The PowerShell script stops at the first option when it works out the current command, so put global options after the command there: `dwave repos --program stellar --tri` completes, `dwave --program stellar repos --tri` does not. It also does not suggest fixed values such as those of `--sort`; the Bash script does.
 
 ## Wave schedule
 

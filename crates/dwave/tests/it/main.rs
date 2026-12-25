@@ -6,6 +6,7 @@ mod application_cycle;
 mod applied;
 mod classify;
 mod cli;
+mod completions;
 mod farms;
 mod github_drift;
 mod inspect;
