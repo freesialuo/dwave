@@ -52,6 +52,7 @@ dwave --json watch list --applied
 - For PR follow-up, add `--github` to `applied --changes --wave current`. Report the PR URL, state and closing or mention evidence. Inspect `meta.applications.changes.github` for truncation and unknowns. A missing row never proves a release. Retry with `--fresh` or use a new `--db` for a separate baseline if the gap persists.
 - Use `dwave repos --repo org/project --activity --wave current` for the latest observed assignment and distinct assigned issues. Report the observation window, coverage and `timing_samples` denominator. The median starts with the first visible in-wave application by anyone. It cannot predict a specific applicant's wait.
 - Use `dwave applied --wave 3 --reconcile --json` to separate confirmed awards including zero, completed work without a confirmed award, open work and ambiguous rows. Link evidence and check `meta.partial` even on exit 0. A mention, issue closure or missing award alone establishes no entitlement.
+- Use `dwave --json awards diff before.json after.json` to find late or corrected awards between two saved `applied --wave N --reconcile --json` reports. It is offline and exits 0 even with changes, so read `data`. Report `meta.awards.unresolved` as unconfirmed, never as lost points. Partial or mismatched reports exit 2: refresh and save them again.
 
 ## Recipes
 
