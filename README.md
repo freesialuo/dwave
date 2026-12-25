@@ -10,8 +10,10 @@ An unofficial, read-only command-line tool and Rust library for discovering, cac
 - **Issue queries** that push filters to Wave where it can and apply the rest locally, with presets, weighted (points × multiplier) ranking, per-repository roll-ups, and `--explain` to show what a query will cost before it runs.
 - **A persistent SQLite cache** with client-side rate limiting and per-run request budgets, so repeated queries are cheap and `--offline` works from the cache.
 - **Optional GitHub cross-checking** (`--github`) that confirms an issue is still open, unassigned and unclaimed by a pull request, and shows who applied through Drips.
-- **Repository listings** with available issue counts, templated issue-farm detection, merge health, and assignment activity in a wave.
-- **Your applications**, with estimated slot usage, points, changes between runs, and award reconciliation for a wave.
+- **Task categories** (`--classify`) based on the issue's labels, title, and available description, with reasons for each match.
+- **Repository listings** with available issue counts, templated issue-farm detection, merge health, assignment activity, and a maintainer follow-up report for one wave.
+- **Contribution preparation** (`repo inspect`) with commit-pinned evidence for a GitHub repository's stack, toolchain and verification commands, plus optional local tool checks.
+- **Your applications**, with estimated slot usage, points, changes between runs, and award reconciliation for a wave. `applied --changes` tracks confirmed applications while flagging individual conflicts for rechecking.
 - **An on-demand watchlist** with snapshot history, `dwave/v1` JSON output, and script-friendly exit codes.
 
 ## Installation
@@ -75,6 +77,8 @@ dwave applied
 
 Replace `owner/repo` and `123` with a real repository and issue number. Issue references accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue URL. Run `dwave --help` or `dwave <command> --help` for every option.
 
+For a complete example covering discovery, GitHub verification, environment checks, watching an issue, and maintainer follow-up, use the [Stellar walkthrough](https://github.com/freesialuo/dwave/blob/main/docs/stellar.md).
+
 ## Things to know
 
 - **Wave data is a snapshot.** Wave's PR status lags GitHub and its pending-application counts can stay at zero, so verify candidates with `--github` and on Wave before applying.
@@ -92,6 +96,7 @@ The [user guide](https://github.com/freesialuo/dwave/blob/main/docs/README.md) c
 - [Command reference](https://github.com/freesialuo/dwave/blob/main/docs/commands.md): commands, global options, and the wave schedule
 - [Finding issues](https://github.com/freesialuo/dwave/blob/main/docs/issues.md): filters, presets, query cost, and roll-ups
 - [Repositories](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md): listings, issue farms, merge health, and assignment activity
+- [Contribution preparation](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md#contribution-preparation) and [maintainer follow-up](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md#maintainer-follow-up)
 - [GitHub cross-checking](https://github.com/freesialuo/dwave/blob/main/docs/github.md): availability, applicants, and limits
 - [Applications and awards](https://github.com/freesialuo/dwave/blob/main/docs/applications.md): slots, points, changes, and reconciliation
 - [Watching issues](https://github.com/freesialuo/dwave/blob/main/docs/watching.md): watch events and scheduled jobs
@@ -105,7 +110,7 @@ The [user guide](https://github.com/freesialuo/dwave/blob/main/docs/README.md) c
 
 ## Contributing
 
-See [CONTRIBUTING.md](https://github.com/freesialuo/dwave/blob/main/CONTRIBUTING.md) for development checks and the release process.
+See [CONTRIBUTING.md](https://github.com/freesialuo/dwave/blob/main/CONTRIBUTING.md) for tasks to pick up, how to reproduce and test a change, and how to submit it for review.
 
 ## License
 

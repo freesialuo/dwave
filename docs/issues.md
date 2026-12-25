@@ -23,6 +23,17 @@ For open issues, `--unassigned` or `--no-pr` without `--assigned` or `--has-pr` 
 
 `issues --search TEXT` matches a case-insensitive, literal substring of the issue title. For example, `--search Card` matches `ProposalCard`. Use a single `--repo OWNER/REPO` to keep the scan small. Searches share cached listings across keywords. A complete program-wide search with `--all` can exceed the default request budget, so use `--explain` to inspect its cost.
 
+### Task categories
+
+```sh
+dwave --program stellar issues --repo OWNER/REPO --preset unassigned --github --classify
+dwave --program stellar issue show 'OWNER/REPO#123' --github --classify --body
+```
+
+`--classify` can attach several categories to one issue: `contract` for smart contracts, `integration` for SDK or service integrations, `frontend`, `test`, and `docs`. With no matching evidence, it reports `unknown`. Read the reasons to see which labels, title text or available description matched. The result is a starting point for reviewing the issue's actual scope. A repository's stack alone supplies no task category.
+
+Classification uses the issue rows already available to the command. It adds no requests and preserves selection, ordering, and pagination. `--classify` conflicts with `--group-by` and `--explain`. JSON adds a `classification` array of objects with `category` and `reasons` fields. Use `issue show --body` if you need more context for a match or an unknown category.
+
 ## Execution modes
 
 Inspect the mode a query uses with `--explain` (see [below](#explaining-a-query)).

@@ -1036,7 +1036,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         // An online run finishes such a refresh even within the TTL of the
         // complete catalogue it supersedes.
         let unfinished_refresh =
-            options.freshness != Freshness::Offline && unfinished.as_ref().is_some_and(&continues);
+            options.freshness != Freshness::Offline && unfinished.as_ref().is_some_and(continues);
         if options.freshness.allows_fetch(as_of, ttl, now) || unfinished_refresh {
             let resumed = unfinished
                 .take_if(|progress| continues(progress))

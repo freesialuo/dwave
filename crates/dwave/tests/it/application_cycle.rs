@@ -130,6 +130,23 @@ fn a_full_wave_reports_each_issue_even_when_remaining_never_changes() -> Result<
     apps[0].assignees.push(LOGIN.into());
     wave_issue(&mut store, &apps[0], Some(LOGIN))?;
     cache_applications(&store, LOGIN, &apps, Utc::now())?;
+    // Neither contributor nor maintainer reports consume the pending assignment.
+    for args in [
+        &["repo", "inspect", "a/one"][..],
+        &["issues", "--repo", "a/one", "--classify"],
+        &["repos", "--repo", "a/one", "--triage", "--wave", "current"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_dwave"))
+            .current_dir(&root)
+            .env("DWAVE_DB", root.join("cache.db"))
+            .env("DWAVE_CONFIG", root.join("config.toml"))
+            .args(["--offline", "--json"])
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["meta"]["requests"], 0);
+    }
     let assigned = scan(10)?;
     assert_eq!(assigned["data"].as_array().unwrap().len(), 1);
     assert_eq!(assigned["data"][0]["type"], "assigned_to_you");

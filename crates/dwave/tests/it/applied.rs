@@ -737,48 +737,313 @@ fn unassignment_requires_an_explicitly_empty_wave_mirror() {
     assert_eq!(events["data"][0]["from"], "mine");
 }
 
+fn github_changes(fixture: &Fixture, code: i32) -> Value {
+    envelope(
+        &fixture.run(&[
+            "--offline",
+            "--json",
+            "applied",
+            "--wave",
+            "12",
+            "--user",
+            LOGIN,
+            "--changes",
+            "--github",
+        ]),
+        code,
+    )
+}
+
+fn save_pr(fixture: &Fixture, n: u64, state: &str, truncated: bool, owners: Vec<String>) {
+    use wave_core::github::{cache_status, GhIssueStatus, GhPr};
+    let pr = GhPr::new(
+        format!("https://github.com/org/project/pull/1{n}"),
+        state,
+        false,
+        Some(true),
+    );
+    let mut status = GhIssueStatus::new("org/project", "open", owners, [pr]);
+    status.truncated = truncated;
+    cache_status(
+        &fixture.store(),
+        "org/project",
+        n,
+        Some(&status),
+        Utc::now(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn partial_baseline_tracks_reliable_rows_and_prs_while_assignees_conflict() {
+    let fixture = change_fixture("partial-baseline");
+    let run = |code| github_changes(&fixture, code);
+    let conflicting_status = |state| save_pr(&fixture, 2, state, false, vec!["someone".into()]);
+    let pending = json!([{
+        "repo": "org/project", "number": 2, "reason": "github_assignees_conflict"
+    }]);
+    search(&fixture, LOGIN, &[1, 2]);
+    for n in [1, 2] {
+        observe(&fixture, n, Value::Null, json!(false));
+    }
+    save_pr(&fixture, 1, "open", false, vec![]);
+    conflicting_status("open");
+    let first = run(1);
+    let check = &first["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], true);
+    assert_eq!(check["complete"], false);
+    assert_eq!(check["pending"], pending);
+    assert_eq!(check["github"]["seeded"], true);
+    assert_eq!(first["meta"]["partial"], true);
+    assert!(first["meta"]["applications"]["slots"]["remaining"].is_null());
+    assert_eq!(first["data"], json!([]));
+    let warnings = first["meta"]["warnings"].to_string().to_ascii_lowercase();
+    for source in ["org/project#2", "github", "status", "search", "assignee"] {
+        assert!(warnings.contains(source), "{warnings}");
+    }
+    let repeat = run(1);
+    assert_eq!(repeat["meta"]["applications"]["changes"]["seeded"], false);
+    assert_eq!(
+        repeat["meta"]["applications"]["changes"]["pending"],
+        pending
+    );
+    assert_eq!(repeat["data"], json!([]));
+
+    // The PR is independently observable, even on the disputed issue.
+    conflicting_status("closed");
+    let pr = run(10);
+    assert_eq!(pr["data"].as_array().unwrap().len(), 1);
+    assert_eq!(pr["data"][0]["number"], 2);
+    assert_eq!(pr["data"][0]["type"], "pr_state_changed");
+    assert_eq!(pr["data"][0]["from"], "open");
+    assert_eq!(pr["data"][0]["to"], "closed");
+
+    search_with_owner(&fixture, LOGIN, &[1, 2], &[LOGIN]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    save_pr(&fixture, 1, "open", false, vec![LOGIN.into()]);
+    conflicting_status("closed");
+    let assigned = run(10);
+    assert_eq!(assigned["meta"]["partial"], true);
+    assert_eq!(
+        assigned["meta"]["applications"]["changes"]["pending"],
+        pending
+    );
+    assert_eq!(assigned["data"].as_array().unwrap().len(), 1);
+    assert_eq!(assigned["data"][0]["number"], 1);
+    assert_eq!(assigned["data"][0]["type"], "assigned_to_you");
+    assert_eq!(assigned["data"][0]["from"], "unassigned");
+    assert_eq!(run(1)["data"], json!([]));
+
+    // #2 was in the initial search. Only the genuinely new #3 is an event.
+    search_with_owner(&fixture, LOGIN, &[1, 2, 3], &[LOGIN]);
+    observe(&fixture, 3, Value::Null, json!(false));
+    save_pr(&fixture, 2, "closed", false, vec![]);
+    save_pr(&fixture, 3, "open", false, vec![]);
+    let recovered = run(10);
+    assert_eq!(recovered["meta"]["partial"], false);
+    assert_eq!(
+        recovered["meta"]["applications"]["changes"]["complete"],
+        true
+    );
+    assert_eq!(recovered["data"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["data"][0]["number"], 3);
+    assert_eq!(recovered["data"][0]["type"], "first_observed_occupied");
+    assert_eq!(run(0)["data"], json!([]));
+}
+
+#[test]
+fn partial_baseline_requires_a_reliable_row_and_retains_prior_ownership() {
+    let fixture = change_fixture("partial-baseline-wave");
+    let run = |code| changes(&fixture, LOGIN, "current", code);
+    let pending = json!([{
+        "repo": "org/project", "number": 1, "reason": "wave_assignees_conflict"
+    }]);
+    search(&fixture, LOGIN, &[1]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    let none = run(1);
+    let check = &none["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], false);
+    assert_eq!(check["complete"], false);
+    assert_eq!(check["pending"], pending);
+    assert_eq!(none["data"], json!([]));
+
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 2, Value::Null, json!(false));
+    let first = run(1);
+    let check = &first["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], true);
+    assert_eq!(check["complete"], false);
+    assert_eq!(check["pending"], pending);
+    assert_eq!(first["meta"]["partial"], true);
+    assert_eq!(first["data"], json!([]));
+    let warnings = first["meta"]["warnings"].to_string().to_ascii_lowercase();
+    for source in ["org/project#1", "github", "wave", "assignee"] {
+        assert!(warnings.contains(source), "{warnings}");
+    }
+
+    // The initial conflict resolves to an assignment, without a known transition.
+    search_with_owner(&fixture, LOGIN, &[1, 2], &[LOGIN]);
+    let settled = run(0);
+    assert_eq!(settled["data"], json!([]));
+    assert_eq!(settled["meta"]["applications"]["changes"]["complete"], true);
+    assert_eq!(settled["meta"]["partial"], false);
+
+    // A later conflict must not erase the observed assignment.
+    search(&fixture, LOGIN, &[1, 2]);
+    assert_eq!(run(1)["data"], json!([]));
+    observe(&fixture, 1, Value::Null, json!(false));
+    let recovered = run(10);
+    assert_eq!(recovered["data"].as_array().unwrap().len(), 1);
+    assert_eq!(recovered["data"][0]["number"], 1);
+    assert_eq!(recovered["data"][0]["type"], "unassigned");
+    assert_eq!(recovered["data"][0]["from"], "mine");
+    assert_eq!(run(0)["data"], json!([]));
+}
+
+#[test]
+fn partial_baseline_keeps_a_missing_issue_until_owner_and_slot_recover() {
+    let fixture = change_fixture("partial-baseline-gap");
+    let run = |code| changes(&fixture, LOGIN, "12", code);
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, json!(LOGIN), json!(false));
+    observe(&fixture, 2, Value::Null, json!(false));
+    assert_eq!(run(1)["meta"]["applications"]["changes"]["seeded"], true);
+
+    search(&fixture, LOGIN, &[2]);
+    let gap = run(1);
+    assert!(gap["meta"]["applications"]["slots"]["remaining"].is_null());
+    assert_eq!(gap["data"], json!([]));
+
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, Value::Null);
+    let owner_only = run(1);
+    assert_eq!(owner_only["data"], json!([]));
+    assert_eq!(
+        owner_only["meta"]["applications"]["changes"]["pending"][0]["reason"],
+        "slot_unknown"
+    );
+    observe(&fixture, 1, Value::Null, json!(false));
+    let full = run(0);
+    assert_eq!(full["data"], json!([]));
+    assert_eq!(full["meta"]["applications"]["slots"]["remaining"], 13);
+}
+
+#[test]
+fn an_unavailable_status_cannot_resolve_an_initial_github_conflict() {
+    let fixture = change_fixture("partial-baseline-status");
+    search(&fixture, LOGIN, &[1, 2]);
+    for n in [1, 2] {
+        observe(&fixture, n, Value::Null, json!(false));
+    }
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    save_pr(&fixture, 2, "open", false, vec![]);
+    let first = github_changes(&fixture, 1);
+    assert_eq!(first["meta"]["applications"]["changes"]["seeded"], true);
+    wave_core::github::cache_status(&fixture.store(), "org/project", 1, None, Utc::now()).unwrap();
+    let missing = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(
+        missing["meta"]["applications"]["changes"]["pending"][0]["number"],
+        1
+    );
+    assert!(missing["meta"]["applications"]["slots"]["remaining"].is_null());
+
+    search_with_owner(&fixture, LOGIN, &[1, 2], &["other"]);
+    observe(&fixture, 1, json!("other"), json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    assert_eq!(github_changes(&fixture, 0)["data"], json!([]));
+}
+
+#[test]
+fn partial_baseline_remembers_conflicts_before_and_after_initialization() {
+    let fixture = change_fixture("partial-baseline-only-conflict");
+    search(&fixture, LOGIN, &[1]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    let first = github_changes(&fixture, 1);
+    assert_eq!(first["meta"]["applications"]["changes"]["seeded"], false);
+    wave_core::github::cache_status(&fixture.store(), "org/project", 1, None, Utc::now()).unwrap();
+    let unconfirmed = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(
+        unconfirmed["meta"]["applications"]["changes"]["seeded"],
+        false
+    );
+    save_pr(&fixture, 1, "open", false, vec![]);
+    assert_eq!(
+        github_changes(&fixture, 0)["meta"]["applications"]["changes"]["seeded"],
+        true
+    );
+
+    // A new application is in scope even while its ownership is disputed.
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 2, json!("other"), json!(false));
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    search(&fixture, LOGIN, &[1]);
+    let gap = changes(&fixture, LOGIN, "12", 1);
+    assert!(gap["meta"]["applications"]["slots"]["remaining"].is_null());
+    assert_eq!(
+        gap["meta"]["applications"]["changes"]["pending"][0]["number"],
+        2
+    );
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 2, Value::Null, json!(false));
+    let confirmed = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(confirmed["data"][0]["type"], "first_observed_occupied");
+    assert_eq!(confirmed["data"][0]["number"], 2);
+    assert_eq!(changes(&fixture, LOGIN, "12", 0)["data"], json!([]));
+}
+
+#[test]
+fn an_incomplete_first_check_remembers_a_github_conflict() {
+    let fixture = change_fixture("partial-baseline-scope");
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    // The Wave record of #2 is missing, so nothing can be confirmed yet.
+    let first = github_changes(&fixture, 1);
+    let check = &first["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], false);
+    assert_eq!(check["pending"][0]["reason"], "github_assignees_conflict");
+    assert_eq!(first["data"], json!([]));
+
+    // The scope completes, but the status that disagreed is unavailable.
+    observe(&fixture, 2, Value::Null, json!(false));
+    wave_core::github::cache_status(&fixture.store(), "org/project", 1, None, Utc::now()).unwrap();
+    let second = changes(&fixture, LOGIN, "12", 1);
+    let check = &second["meta"]["applications"]["changes"];
+    assert_eq!(check["seeded"], true);
+    assert_eq!(
+        check["pending"],
+        json!([{"repo": "org/project", "number": 1, "reason": "github_status_unconfirmed"}])
+    );
+    assert_eq!(second["data"], json!([]));
+
+    // Search catches up with an assignment the first check already saw.
+    search_with_owner(&fixture, LOGIN, &[1, 2], &["other"]);
+    observe(&fixture, 1, json!("other"), json!(false));
+    save_pr(&fixture, 1, "open", false, vec!["other".into()]);
+    save_pr(&fixture, 2, "open", false, vec![]);
+    assert_eq!(github_changes(&fixture, 0)["data"], json!([]));
+
+    // Another incomplete check leaves the reliable baseline in place.
+    search_with_owner(&fixture, LOGIN, &[1, 2, 3], &["other"]);
+    assert_eq!(changes(&fixture, LOGIN, "12", 1)["data"], json!([]));
+    search(&fixture, LOGIN, &[1, 2]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    save_pr(&fixture, 1, "open", false, vec![]);
+    let released = changes(&fixture, LOGIN, "12", 10);
+    assert_eq!(released["data"][0]["type"], "unassigned");
+    assert_eq!(released["data"][0]["from"], "other");
+}
+
 #[test]
 fn partial_pr_checks_seed_and_recover_each_issue_independently() {
-    use wave_core::github::{cache_status, GhIssueStatus, GhPr};
     let fixture = change_fixture("application-pr-recovery");
     search(&fixture, LOGIN, &[1, 2]);
     for n in [1, 2] {
         observe(&fixture, n, Value::Null, json!(false));
     }
-    let run = |code| {
-        envelope(
-            &fixture.run(&[
-                "--offline",
-                "--json",
-                "applied",
-                "--wave",
-                "12",
-                "--user",
-                LOGIN,
-                "--changes",
-                "--github",
-            ]),
-            code,
-        )
-    };
-    let save = |n, state: &str, truncated, owners: Vec<String>| {
-        let pr = GhPr::new(
-            format!("https://github.com/org/project/pull/1{n}"),
-            state,
-            false,
-            Some(true),
-        );
-        let mut status = GhIssueStatus::new("org/project", "open", owners, [pr]);
-        status.truncated = truncated;
-        cache_status(
-            &fixture.store(),
-            "org/project",
-            n,
-            Some(&status),
-            Utc::now(),
-        )
-        .unwrap();
-    };
+    let run = |code| github_changes(&fixture, code);
+    let save = |n, state, truncated, owners| save_pr(&fixture, n, state, truncated, owners);
     save(1, "open", false, vec![]);
     save(2, "open", true, vec![]);
     assert_eq!(

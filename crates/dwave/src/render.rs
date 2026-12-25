@@ -53,6 +53,8 @@ pub enum View {
     Applied,
     ApplicationChanges,
     Activity,
+    Inspect,
+    Triage,
     Reconcile,
 }
 
@@ -530,6 +532,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     fit(&cell(&row["title"]), 80),
                     github_label(row, report.meta.applicants_wave.is_none()),
                 )?;
+                classification(out, row)?;
                 if report.meta.applicants_wave.is_some()
                     || report
                         .meta
@@ -649,6 +652,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 }
             }
             writeln!(out, "Labels: {}", tags(&data["labels"]))?;
+            classification(out, data)?;
             writeln!(
                 out,
                 "Pending applications: {}",
@@ -858,6 +862,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
         }
         View::Applied => applied(out, report, color),
         View::Activity => activity(out, report),
+        View::Inspect => crate::inspect::human(out, report),
+        View::Triage => crate::triage::human(out, report),
         View::Reconcile => reconcile(out, report, rows),
         View::ApplicationChanges => {
             let info = &report.meta.applications.as_ref().unwrap_or(&Value::Null)["changes"];
@@ -881,7 +887,9 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                 )?;
             }
             if rows.is_empty() {
-                let message = if report.meta.partial || info["complete"] != true {
+                let message = if info["seeded"] == true && info.get("pending").is_some() {
+                    "Baseline saved for confirmed applications. Incomplete evidence."
+                } else if report.meta.partial || info["complete"] != true {
                     "No confirmed changes. Incomplete evidence."
                 } else if info["seeded"] == true {
                     "Baseline saved."
@@ -939,6 +947,22 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+fn classification(out: &mut impl Write, issue: &Value) -> io::Result<()> {
+    if let Some(categories) = issue["classification"].as_array() {
+        for category in categories {
+            let reasons = category["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(cell)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(out, "  Task: {} ({reasons})", cell(&category["category"]))?;
+        }
+    }
+    Ok(())
 }
 
 fn activity(out: &mut impl Write, report: &Report) -> io::Result<()> {

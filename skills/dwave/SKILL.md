@@ -1,11 +1,11 @@
 ---
 name: dwave
-description: Find and inspect Drips Wave issues, track watched issues and the user's applications, check repository assignment activity and wave awards, and diagnose the local cache using the unofficial dwave CLI.
+description: Find and classify Drips Wave issues, inspect project and local tool requirements, report maintainer follow-up, track watches, applications and awards, and diagnose the local cache using the unofficial dwave CLI.
 ---
 
 # Drips Wave issues
 
-Use this skill when asked to discover or triage Drips Wave issues, check a local watchlist, review the user's applications, slot usage, changes or awards in a wave, or summarize a repository's assignment activity. `dwave` is an unofficial, read-only client; it cannot apply or comment for the user.
+Use this skill to discover and classify Drips Wave issues, prepare to contribute to a repository, check a local watchlist, review applications and awards, or report maintainer follow-up in a wave. `dwave` is an unofficial, read-only client for GitHub and Wave. The upstream Wave API is undocumented and can change.
 
 Check that `dwave` is installed (`dwave --version`). To isolate a run, point `--db` / `DWAVE_DB` and `--config` / `DWAVE_CONFIG` at scratch paths; do not override `HOME`. If missing, install with `npm install -g @freesialuo/dwave` (Node.js 22+) or `cargo install --path crates/dwave` from `https://github.com/freesialuo/dwave`. Consult `dwave --help` or `dwave <command> --help` if needed, and the user guide (https://github.com/freesialuo/dwave/blob/main/docs/README.md) for field-level details this skill leaves out. Use `--json` for commands whose output you interpret, and report errors or incomplete/stale results rather than treating them as complete.
 
@@ -40,7 +40,10 @@ dwave --json watch list --applied
 
 ## Checking changes and evidence
 
-- Use `dwave applied --wave current --changes --json` or select a number. The first complete read seeds a local baseline per program, wave and account, separate from watches. Read `meta.applications.changes` and report confirmed assignment, slot and remaining-total events. A missing search hit or unknown owner cannot prove rejection or release. Exit 10 means events, 1 means incomplete without events or failure, 0 means a complete seed or no change. `--wave current` exits 2 when no wave is active, so pass a number between rounds.
+- Use `dwave --json issues --repo OWNER/REPO --classify` or `dwave --json issue show 'OWNER/REPO#123' --classify` for per-issue `classification`. Report all relevant categories and their `reasons`. Treat `unknown` as an invitation to read the issue. The flag adds no HTTP requests and leaves sorting and selection intact. It conflicts with `--group-by` and `--explain`.
+- Use `dwave --json repo inspect OWNER/REPO` for project requirements. Report the inspected `commit`, relevant `evidence` paths and values, and scan coverage. Documentation hints do not establish dependency use. Check `status` and `truncated`. Add `--local` when asked to verify the local machine, then explain the `checks` statuses using the cited requirements. Review suggested commands before executing repository content. Repo inspection uses `GITHUB_TOKEN` or `GH_TOKEN` for bounded public REST reads, or reads anonymously. `--offline` uses cached remote evidence. The remote reads carry no local probe output.
+- Use `dwave --json repos --repo OWNER/REPO --triage --wave current` for a maintainer report. Use an explicit wave number between rounds. Report groups and per-issue GitHub and Wave links along with observation times. Separate current, earlier (`prior_only`), later (`applied_later`: nobody in the wave, someone after it ended), absent and unknown application evidence. For a past wave, `completed` can mean finished later: read `resolved_wave_number` and `completed_at` before crediting that wave. Use `wait_seconds` as observed waiting time in the wave window. Read `prs[].review` for draft, changes requested, review required, approved, `no_decision` (GitHub reports none) or unknown (not read), and keep merged PRs that still need issue closure visible. Read `seconds_remaining` and `due_soon` for the Wave deadline. Check `meta.partial`, warnings and coverage before asserting zeros. Uncached GitHub histories require a token; repeat offline reads make zero HTTP requests.
+- Use `dwave applied --wave current --changes --json` or select a number. A complete search with verified Wave membership can seed confirmed applications per program, wave and account while individual issues remain unresolved. Check `meta.applications.changes.pending` when present and relay the sources in `meta.warnings`. Initial conflicts fill in silently. Use `--github --fresh` to recheck a GitHub status conflict. Report confirmed changes even when `meta.partial` is true. Never infer a release from a missing hit or unknown owner. Exit 10 means events, 1 means incomplete without events or failure, 0 means a complete seed or no change. `--wave current` exits 2 when no wave is active, so pass a number between rounds.
 - Use `dwave issues --github --max-applicants 0 --unassigned` to check for available issues with no visible Drips applicants. The limit is inclusive and also works with `--group-by repo`. Visible history differs from pending applications. Incomplete history cannot certify a match. Check `meta.github_check.applicants.unknown` and `meta.partial`.
 - For one round, add `--applicants-wave current` or a positive wave number. `current` exits 2 when no wave is active, so pass a number between rounds. Read `meta.applicants_wave` and `github.wave_applications`. The default `github.applications` covers all visible history. An older issue may have applicants only in earlier rounds. Missing or truncated evidence cannot establish zero.
 - Open candidate filters such as `--preset unassigned` exclude Wave completions and numeric awards, including zero. An older issue can still qualify. After upgrading from 0.8.2 or earlier, refresh affected `--no-pr` queries once with `--fresh --full` because cached rows can lack Wave's PR classification.
@@ -79,6 +82,9 @@ dwave --json issues --repo owner/repo --preset untouched --limit 20
 dwave --json issues --repo owner/repo --unassigned --min-points 100 --explain
 dwave --json sync --scope untouched --repo owner/repo
 dwave --json issue show 'owner/repo#123' --github
+dwave --json issues --repo owner/repo --preset unassigned --github --classify
+dwave --json repo inspect owner/repo --local
+dwave --json repos --repo owner/repo --triage --wave current
 dwave --json watch add 'owner/repo#123'
 dwave --json watch list
 dwave --json watch check --github

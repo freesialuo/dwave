@@ -74,3 +74,44 @@ JSON and NDJSON return one object. `assigned_issues` counts distinct issues with
 Check `listed_issues`, `skipped_issues`, `verified_issues`, `observed_issues`, `complete_issues`, `timelines_complete`, `comments_complete`, `cached_issues` and `requests` for coverage and cost. `listing_as_of` dates Wave data, while `oldest_observation_at` and `observed_at` date GitHub observations. Zero observed assignments with incomplete coverage cannot establish inactivity.
 
 Activity is a report, so a partial result can still exit 0. Read `meta.partial` and `meta.warnings` in JSON or NDJSON.
+
+## Maintainer follow-up
+
+```sh
+dwave --program stellar repos --repo OWNER/REPO --triage --wave current
+dwave --program stellar --json repos --repo OWNER/REPO --triage --wave 8
+```
+
+Choose one repository and one wave. Use a wave number between rounds. `--triage` reads the all-state Wave listing for that repository and batches GitHub evidence. It excludes issues that Wave shows were created at or after the wave end, completed before the start, or resolved in an earlier wave. Issues with unknown dates and work carried into the selected wave stay in scope. Uncached GitHub histories require a token. Check [assignment activity](#assignment-activity) for cache behavior. Both reports use up to 100 issue numbers per GitHub GraphQL request. Triage also reads pull requests and reviews, so when GitHub answers a batch with a server or execution error, it retries in smaller ones within the request budget, starting with the issues that have not failed yet. When different batches fail in a row it shrinks all of them, and it returns to larger ones after enough answers. Answered batches and the learned batch sizes stay cached for `github_ttl`, so a rerun within that time continues with the rest. Each run caches answers or learns a smaller size when at least three requests remain after its Wave reads, because a query that ends in a server error is sent up to three times. An issue that GitHub cannot answer even alone is reported in a warning and tried last on the next run. The check stops early after at least eight failed queries in a row for batches of several sizes down to a single issue. The sizes learned up to then are set aside, and the next run starts with full batches: an answer discards them, and a failure restores them. It also stops after eight failures in a row when only issues that failed before are left. An `--activity` refresh keeps cached triage evidence with its original date. When history is capped or inaccessible, report counts describe the available evidence. Check `meta.partial`, `meta.warnings`, `listing_as_of`, and per-issue `observed_at` before acting. An explicit `--max-requests` caps HTTP work for the invocation, and `--offline` uses cached evidence with zero requests.
+
+The report groups issues into work awaiting assignment, assigned work without an observed active PR, open PRs, merged PRs with an issue still open, completed work, closure without confirmed completion, issues without visible applications, prior-wave applications only, applications only outside the wave with at least one after it ended, and unknown evidence. Closed PR links can still appear in a row. Open PRs include their individual review states: draft, changes requested, review required, approved, no decision, or unknown. No decision (`no_decision`) means GitHub reports none, for example because the base branch requires no review. Follow the GitHub and Wave links to confirm an action. Missing review data leaves the review state unknown. When a Wave PR link lacks GitHub corroboration, check the row's evidence and the partial-result warning.
+
+Application history separates visible applications this wave, only earlier waves (`prior_only`), after a past wave (`applied_later`), no visible applications in fully observed history, and unknown history. `applied_later` means none fell in the selected wave but someone applied after it ended, whether or not others applied before it, so an applicant may still be waiting. For work awaiting assignment, waiting time starts with the earliest visible application in the wave and is bounded by the observation time and wave end. The application and assignment event window includes the start and excludes the end. The current assignee and PR status are reported as observed, including when you select a past wave. So is completion: `completed` for a past wave includes work finished in a later one. Each row gives the resolving wave and completion time when Wave reports them, and the terminal report shows them when they fall after the selected wave. Carryover, revocation and reassignment are separate signals.
+
+The report uses the Wave schedule end as the deadline. It gives the remaining time and flags unfinished open work during the last 24 hours of the active wave. If the wave has no usable schedule dates, check `dwave waves --number N` and choose a wave with a known window. Check [JSON output](json-output.md#maintainer-and-contribution-reports) for field names.
+
+## Contribution preparation
+
+```sh
+dwave repo inspect OWNER/REPO
+dwave repo inspect OWNER/REPO --local
+dwave --offline --json repo inspect OWNER/REPO
+```
+
+`repo inspect` reads public GitHub files pinned to the resolved default-branch commit. It checks supported paths in the tree, including nested Cargo and JavaScript projects, then reads a bounded set of matching files. Read the branch and commit along with the file paths behind each finding. The report can show Rust and Cargo workspace declarations, JavaScript and TypeScript configuration, declared Soroban SDK, Stellar SDK and Freighter dependencies, and explicit Horizon, RPC or network configuration. Documentation mentions are hints. Unknown or missing evidence can reflect the scope of the inspection, especially in a monorepo.
+
+Toolchain declarations, WASM targets, package manager files and verification commands carry their source paths. Inspect the relevant files and project instructions before running a reported command. `dwave` displays recognized verification commands in a restricted form, such as `cargo fmt --check`, and can retain tool or target evidence for a command it omits. Inspection reads the declarations only. Endpoint evidence reports presence and recognized network names while keeping raw values out of the report.
+
+`--local` compares declared requirements with supported tools on the current machine. It queries versions and installed Rust targets only where relevant. The check uses the default local toolchain. Repo-specific overrides and complex constraints may need manual confirmation.
+
+| Local status | Meaning |
+|---|---|
+| `satisfied` | The probe met the declared or inferred requirement it could verify. |
+| `missing` | The tool or target was absent where `dwave` checked. |
+| `mismatch` | The installed version failed the supported version check. |
+| `unknown` | The probe or declaration could not settle the requirement. |
+| `unchecked` | No local comparison was requested. |
+
+No downloads, installs, or local tool uploads occur. Local checks can appear in output, so review the report before sharing it. A clean report covers the declarations and probes it could read. Use the project's contribution instructions and relevant tests to verify readiness.
+
+A cold inspection uses up to three GitHub REST reads for repository metadata, branch and tree, then at most 16 file reads bounded to 64 KiB per file. Lockfiles contribute their paths without reading their content. A file that cannot be decoded, for example because it is not UTF-8, is skipped with a warning naming its path, and the rest of the inspection is cached with `truncated` set. A TOML or JSON file that cannot be parsed, or TOML nested too deeply to parse safely, also produces a warning. Each file contributes up to 128 distinct evidence and requirement entries combined. Inspection uses `GITHUB_TOKEN` or `GH_TOKEN` when set and makes anonymous REST requests otherwise. The normal HTTP request budget applies. Cached public snapshots are reused for `github_ttl`. `--fresh` refreshes the snapshot and `--offline` makes zero requests. An offline cache miss, unavailable repository or incomplete scan should be interpreted with the status, coverage, and warnings. For an incomplete online scan, check the warning, then inspect the cited files directly or retry with an appropriate request budget. See [JSON output](json-output.md#maintainer-and-contribution-reports).

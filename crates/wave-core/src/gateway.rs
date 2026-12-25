@@ -284,6 +284,7 @@ pub struct Gateway {
     /// Grows only, through [`Gateway::extend_cap`].
     cap: AtomicU32,
     wave_policy: HostPolicy,
+    github_policy: HostPolicy,
     transport: Box<dyn HttpTransport>,
     state: Mutex<State>,
 }
@@ -304,6 +305,20 @@ impl Gateway {
         wave_policy: HostPolicy,
         transport: impl HttpTransport + 'static,
     ) -> Result<Self> {
+        let github_policy = HostPolicy {
+            rate_per_second: 1.0,
+            burst: 2,
+            ..HostPolicy::default()
+        };
+        Self::with_policies(max_requests, wave_policy, github_policy, transport)
+    }
+
+    pub(crate) fn with_policies(
+        max_requests: u32,
+        wave_policy: HostPolicy,
+        github_policy: HostPolicy,
+        transport: impl HttpTransport + 'static,
+    ) -> Result<Self> {
         ensure!(
             wave_policy.rate_per_second.is_finite()
                 && wave_policy.rate_per_second > 0.0
@@ -322,6 +337,7 @@ impl Gateway {
         Ok(Self {
             cap: AtomicU32::new(max_requests),
             wave_policy,
+            github_policy,
             transport: Box::new(transport),
             state: Mutex::new(State::default()),
         })
@@ -397,11 +413,7 @@ impl Gateway {
     ) -> Result<Fetched<T>> {
         let host = url.host_str().context("HTTP URL has no host")?;
         let policy = if host == GITHUB_HOST {
-            HostPolicy {
-                rate_per_second: 1.0,
-                burst: 2,
-                ..HostPolicy::default()
-            }
+            self.github_policy
         } else {
             self.wave_policy
         };
@@ -420,10 +432,16 @@ impl Gateway {
                             if let Some(delay) = retry_after {
                                 self.defer_host(host, status, delay);
                             }
+                            // Any 5xx may name a delay. Only a 503's paces
+                            // the retries, but callers can tell them apart.
+                            let named = (500..=599)
+                                .contains(&status)
+                                .then(|| header_delay(&response.headers, SystemTime::now()))
+                                .flatten();
                             let error = HttpStatus {
                                 status,
                                 host: host.to_owned(),
-                                retry_after,
+                                retry_after: retry_after.or(named),
                             };
                             if !retryable {
                                 return Err(error.into());
@@ -552,10 +570,7 @@ fn retry_status(
     let retry_after = if policy.honor_retry_after
         && (matches!(status, 429 | 503) || github_limited || github_cooldown)
     {
-        headers
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| parse_retry_after(value, now))
+        header_delay(headers, now)
     } else {
         None
     };
@@ -570,6 +585,10 @@ fn retry_status(
         None
     };
     (retryable, retry_after.max(reset_delay))
+}
+
+fn header_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    parse_retry_after(headers.get(RETRY_AFTER)?.to_str().ok()?, now)
 }
 
 fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {

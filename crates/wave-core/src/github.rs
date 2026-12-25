@@ -18,6 +18,8 @@ use crate::gateway::{BudgetExhausted, Gateway, GetRequest, GraphQlRequest, HttpS
 use crate::store::Store;
 
 pub mod activity;
+mod inspection;
+pub mod triage;
 
 const HOST: &str = "api.github.com";
 
@@ -1701,15 +1703,18 @@ fn halts_every_issue(error: &anyhow::Error) -> bool {
 
 /// The fields of one issue in a batch query.
 fn issue_fields() -> String {
-    const PR: &str = "url state isDraft";
+    issue_fragment("url state isDraft", "", "")
+}
+
+fn issue_fragment(pr: &str, timeline_alias: &str, extra: &str) -> String {
     format!(
         "fragment S on Issue{{state assignees(first:{ASSIGNEES}){{nodes{{login}}}} \
-         closedByPullRequestsReferences(first:{CLOSING_PRS},includeClosedPrs:true,orderByState:true){{pageInfo{{hasNextPage}} nodes{{{PR}}}}} \
-         timelineItems(last:{TIMELINE_EVENTS},itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
-         ...on CrossReferencedEvent{{willCloseTarget source{{__typename ...on PullRequest{{{PR}}}}}}} \
-         ...on ConnectedEvent{{subject{{__typename ...on PullRequest{{{PR}}}}}}} \
+         closedByPullRequestsReferences(first:{CLOSING_PRS},includeClosedPrs:true,orderByState:true){{pageInfo{{hasNextPage}} nodes{{{pr}}}}} \
+         {timeline_alias}timelineItems(last:{TIMELINE_EVENTS},itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
+         ...on CrossReferencedEvent{{willCloseTarget source{{__typename ...on PullRequest{{{pr}}}}}}} \
+         ...on ConnectedEvent{{subject{{__typename ...on PullRequest{{{pr}}}}}}} \
          ...on DisconnectedEvent{{subject{{__typename ...on PullRequest{{url}}}}}}}}}} \
-         comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
+         {extra} comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
     )
 }
 
@@ -2036,11 +2041,15 @@ fn apply_pr_event(event: &Value, links: &mut PrLinks) {
     }
 }
 
+fn environment_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .find_map(|key| env::var(key).ok().and_then(nonempty))
+}
+
 pub(crate) fn github_token() -> Option<String> {
-    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Some(token) = env::var(key).ok().and_then(nonempty) {
-            return Some(token);
-        }
+    if let Some(token) = environment_token() {
+        return Some(token);
     }
     let output = Command::new("gh")
         .args(["auth", "token", "--hostname", "github.com"])
@@ -2419,7 +2428,7 @@ mod tests {
         }
     }
 
-    fn exchange(
+    pub(super) fn exchange(
         url: &'static str,
         status: u16,
         conditional: Option<&'static str>,
@@ -2444,6 +2453,16 @@ mod tests {
             },
             failure: None,
         }
+    }
+
+    /// A GraphQL query refused with `status`, and how long to stay away.
+    pub(super) fn refused(status: u16, retry_after: Option<u64>) -> Exchange {
+        let mut exchange = exchange(GRAPHQL, status, None, None, None, json!({}));
+        if let Some(seconds) = retry_after {
+            let headers = &mut exchange.response.headers;
+            headers.insert(header::RETRY_AFTER, seconds.into());
+        }
+        exchange
     }
 
     /// The response to one GraphQL query.
