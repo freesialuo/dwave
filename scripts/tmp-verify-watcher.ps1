@@ -67,7 +67,6 @@ if ($IsWindows) {
   $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -NonInteractive -File `"$script`""
   $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U
   Register-ScheduledTask -TaskName dwave-verify -Action $action -Principal $principal | Out-Null
-  Remove-Item $json
   Start-ScheduledTask -TaskName dwave-verify
   foreach ($i in 1..60) { Start-Sleep 1; $r = (Get-ScheduledTaskInfo dwave-verify).LastTaskResult; if ($r -notin 267009, 267011, 267045) { break } }
   "LastTaskResult: 0x{0:X}; result file: {1}" -f $r, (Test-Path $json)
