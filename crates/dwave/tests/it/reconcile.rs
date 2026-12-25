@@ -312,3 +312,267 @@ fn reconciliation_requires_a_wave_and_is_separate_from_change_tracking() {
     fixture.run(&["--reconcile"], 2);
     fixture.run(&["--wave", "7", "--reconcile", "--changes"], 2);
 }
+
+impl Fixture {
+    /// Replaces an issue with a later observation of it.
+    fn update(&mut self, number: u64, fields: Value) {
+        self.apps.retain(|app| app.number != number);
+        self.add(number, fields);
+    }
+
+    fn save(&self, name: &str, report: &Value) {
+        fs::write(self.root.join(name), report.to_string()).unwrap();
+    }
+
+    /// Compares the saved `before.json` and `after.json` with no usable cache
+    /// or configuration.
+    fn diff(&self, args: &[&str], code: i32) -> (String, String) {
+        let untouched = self.root.join("absent");
+        let out = Command::new(env!("CARGO_BIN_EXE_dwave"))
+            .current_dir(&self.root)
+            .env("DWAVE_CONFIG", untouched.join("config.toml"))
+            .env("DWAVE_DB", untouched.join("cache.db"))
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env("PATH", &self.root)
+            .args(["awards", "diff", "before.json", "after.json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(!untouched.exists());
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    fn diff_json(&self) -> Value {
+        let report: Value = serde_json::from_str(&self.diff(&["--json"], 0).0).unwrap();
+        assert_eq!(report["schema"], "dwave/v1");
+        assert_eq!(report["meta"]["requests"], 0);
+        report
+    }
+}
+
+fn changes(report: &Value) -> Vec<Value> {
+    let rows = report["data"].as_array().unwrap().iter();
+    rows.map(|row| {
+        json!([
+            row["number"],
+            row["type"],
+            row["from"],
+            row["to"],
+            row["previous"]
+        ])
+    })
+    .collect()
+}
+
+#[test]
+fn saved_reports_show_late_awards_and_corrections_that_cancel_out() {
+    let mut fixture = Fixture::new();
+    let done = json!({"state":"closed", "completedAt":"2024-05-06T11:12:13Z"});
+    let award = |points: u64| json!({"state":"closed", "pointsEarned":points});
+    fixture.add(1, done);
+    fixture.add(2, award(100));
+    fixture.add(3, award(50));
+    fixture.search(Utc::now());
+    let first = fixture.report();
+    fixture.update(1, award(0));
+    fixture.search(Utc::now());
+    let second = fixture.report();
+    fixture.update(1, award(100));
+    fixture.update(2, award(0));
+    fixture.search(Utc::now());
+    let third = fixture.report();
+
+    fixture.save("before.json", &first);
+    fixture.save("after.json", &second);
+    let zero = fixture.diff_json();
+    assert_eq!(
+        changes(&zero),
+        [json!([
+            1,
+            "award_recorded",
+            null,
+            0,
+            "completed_unconfirmed"
+        ])]
+    );
+    assert_eq!(zero["data"][0]["repo"], REPO);
+    assert_eq!(
+        zero["data"][0]["evidence_url"],
+        "https://github.com/sample/widgets/issues/1"
+    );
+    assert_eq!(zero["meta"]["partial"], false);
+    assert_eq!(zero["meta"]["program"], "stellar");
+    assert_eq!(zero["meta"]["awards"]["wave_number"], 7);
+    assert_eq!(zero["meta"]["awards"]["unchanged"], 2);
+
+    // Both reports total 150 points.
+    fixture.save("before.json", &second);
+    fixture.save("after.json", &third);
+    let total = |report: &Value| report["meta"]["applications"]["reconciliation"].clone();
+    assert_eq!(total(&second), total(&third));
+    let expected = [
+        json!([1, "award_corrected", 0, 100, "awarded"]),
+        json!([2, "award_corrected", 100, 0, "awarded"]),
+    ];
+    assert_eq!(changes(&fixture.diff_json()), expected);
+    let (text, _) = fixture.diff(&[], 0);
+    assert!(text.contains("sample/widgets#1  award corrected  0 → 100  https://"));
+    assert!(text.contains("sample/widgets#2  award corrected  100 → 0  https://"));
+    let (lines, _) = fixture.diff(&["--ndjson"], 0);
+    let lines: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(changes(&lines[1]), expected[1..]);
+
+    // Order, letter case and number formatting are not changes.
+    let mut same = third.clone();
+    same["data"].as_array_mut().unwrap().reverse();
+    for row in same["data"].as_array_mut().unwrap() {
+        row["repo"] = json!("Sample/Widgets");
+        row["points_earned"] = json!(row["points_earned"].as_f64());
+    }
+    same["meta"]["applications"]["login"] = json!("Demo-User");
+    fixture.save("before.json", &same);
+    let same = fixture.diff_json();
+    assert_eq!(same["data"], json!([]));
+    assert_eq!(same["meta"]["awards"]["unchanged"], 3);
+    assert_eq!(same["meta"]["awards"]["unresolved"], json!([]));
+    let (text, _) = fixture.diff(&[], 0);
+    assert!(text.contains("No confirmed award changes."));
+}
+
+#[test]
+fn missing_or_ambiguous_evidence_is_unresolved_rather_than_a_lost_award() {
+    let mut fixture = Fixture::new();
+    fixture.add(1, json!({"state":"closed", "pointsEarned":100}));
+    fixture.add(2, json!({"state":"closed", "pointsEarned":50}));
+    fixture.add(3, json!({}));
+    fixture.search(Utc::now());
+    fixture.save("before.json", &fixture.report());
+    fixture.apps.retain(|app| app.number == 1);
+    fixture.update(
+        1,
+        json!({"state":"closed", "pointsEarned":100, "resolvedInWave":8}),
+    );
+    fixture.add(4, json!({"state":"closed", "pointsEarned":5}));
+    fixture.search(Utc::now());
+    fixture.save("after.json", &fixture.report());
+    let report = fixture.diff_json();
+    assert_eq!(
+        changes(&report),
+        [json!([4, "award_recorded", null, 5, "missing"])]
+    );
+    assert_eq!(report["meta"]["partial"], true);
+    let unresolved: Vec<_> = report["meta"]["awards"]["unresolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            json!([
+                row["number"],
+                row["last_confirmed"],
+                row["status"],
+                row["reason"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        unresolved,
+        [
+            json!([1, 100, "ambiguous", "resolved_elsewhere"]),
+            json!([2, 50, "missing", null]),
+            json!([3, null, "missing", null]),
+        ]
+    );
+    let (text, warnings) = fixture.diff(&[], 0);
+    assert!(text.contains("sample/widgets#2  missing  last confirmed 50"));
+    assert!(text.contains("sample/widgets#3  missing  last confirmed unknown"));
+    assert!(warnings.contains("does not show that points were lost"));
+}
+
+#[test]
+fn saved_reports_must_be_complete_and_share_one_scope() {
+    let mut fixture = Fixture::new();
+    fixture.add(1, json!({"state":"closed", "pointsEarned":100}));
+    fixture.add(2, json!({}));
+    fixture.search(Utc::now());
+    let good = fixture.report();
+    fixture.save("before.json", &good);
+    let rejects = |edit: &dyn Fn(&mut Value), message: &str| {
+        let mut report = good.clone();
+        edit(&mut report);
+        fixture.save("after.json", &report);
+        let (_, error) = fixture.diff(&[], 2);
+        assert!(error.contains(message), "{error}");
+    };
+    rejects(
+        &|r| r["meta"]["applications"]["login"] = json!("other"),
+        "different accounts",
+    );
+    rejects(
+        &|r| r["meta"]["program"] = json!("other"),
+        "different programs",
+    );
+    rejects(
+        &|r| r["meta"]["applications"]["reconciliation"]["wave_number"] = json!(8),
+        "different waves (7 and 8)",
+    );
+    rejects(&|r| r["schema"] = json!("dwave/v2"), "not a dwave/v1");
+    rejects(&|r| r["meta"]["partial"] = json!(true), "--fresh");
+    rejects(
+        &|r| {
+            let mut copy = r["data"][0].clone();
+            copy["repo"] = json!("SAMPLE/widgets");
+            r["data"].as_array_mut().unwrap().push(copy);
+        },
+        "is listed more than once",
+    );
+    // A single NDJSON record, and an award without its value.
+    rejects(
+        &|r| {
+            r["data"].as_array_mut().unwrap().pop();
+        },
+        "the summary does not match",
+    );
+    rejects(
+        &|r| {
+            for row in r["data"].as_array_mut().unwrap() {
+                row["points_earned"] = Value::Null;
+            }
+        },
+        "without a points_earned number",
+    );
+
+    let ordinary = fixture.run(&["--wave", "7", "--json"], 0);
+    fs::write(fixture.root.join("after.json"), ordinary).unwrap();
+    assert!(fixture
+        .diff(&[], 2)
+        .1
+        .contains("not a reconciliation report"));
+    let lines = fixture.run(&["--wave", "7", "--ndjson", "--reconcile"], 0);
+    fs::write(fixture.root.join("after.json"), lines).unwrap();
+    assert!(fixture
+        .diff(&[], 2)
+        .1
+        .contains("--wave N --reconcile --json"));
+    fs::remove_file(fixture.root.join("after.json")).unwrap();
+    assert!(fixture.diff(&[], 1).1.contains("cannot read after.json"));
+
+    fixture.save("after.json", &good);
+    let error = fixture.diff(&["--program", "other"], 2).1;
+    assert!(error.contains("--program other does not match"));
+    let mut newer = good.clone();
+    newer["meta"]["as_of"] = json!("2099-01-01T00:00:00Z");
+    fixture.save("before.json", &newer);
+    assert!(fixture
+        .diff(&[], 0)
+        .1
+        .contains("Pass the older report first"));
+}
