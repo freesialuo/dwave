@@ -714,3 +714,120 @@ fn explain_of_an_unresolved_repository_probes_nothing() -> Result<()> {
         .any(|warning| warning.starts_with("could not resolve repository org/hidden")));
     Ok(())
 }
+
+const SMALL: &str = "org/small";
+const SMALL_ID: &str = "small-id";
+
+/// A program far larger than a tight budget, with one small repository that
+/// Wave's repository search finds.
+fn large_world() -> World {
+    let mut issues = fillers("org/large", "large-id", 7_500);
+    issues.push(issue(SMALL, SMALL_ID, 1));
+    World {
+        issues,
+        catalogue: vec![(SMALL.into(), SMALL_ID.into())],
+        ..World::default()
+    }
+}
+
+fn list_small(
+    store: &mut Store,
+    transport: &FakeWave,
+    max_requests: u64,
+    freshness: Freshness,
+) -> Result<Listing> {
+    let source = source(transport)?;
+    let config = EngineConfig {
+        max_requests,
+        ..EngineConfig::default()
+    };
+    let filter = Filter {
+        repos: vec![SMALL.to_owned()],
+        assigned: Some(false),
+        ..Filter::default()
+    };
+    let options = ListingOptions {
+        all: true,
+        ..options(freshness)
+    };
+    Engine::new(store, &source, config).list("stellar", &filter, options)
+}
+
+/// The program's page count is not what the named repository costs, and
+/// `--repo` was already given.
+fn assert_repository_scoped(error: &str) {
+    assert!(error.contains(SMALL), "{error}");
+    assert!(!error.contains("page requests"), "{error}");
+    assert!(!error.contains("narrow with --repo"), "{error}");
+}
+
+#[test]
+fn a_budget_too_small_for_the_repo_lookup_is_not_a_program_wide_estimate() -> Result<()> {
+    let mut store = Store::memory()?;
+    let transport = FakeWave::new(large_world());
+
+    let error = list_small(&mut store, &transport, 3, Freshness::Default)
+        .unwrap_err()
+        .to_string();
+    assert_repository_scoped(&error);
+    assert!(error.contains("before looking up repository"), "{error}");
+    assert!(error.contains("rerun the same command"), "{error}");
+    assert!(error.contains("--max-requests 20"), "{error}");
+    assert!(transport.count() <= 3, "the cap holds");
+
+    // What the first run cached leaves the same cap enough for the lookup,
+    // the probe and the repository's one page.
+    let before = transport.count();
+    let listing = list_small(&mut store, &transport, 3, Freshness::Default)?;
+    assert_eq!(numbers(&listing), [1]);
+    assert!(!listing.partial, "{:?}", listing.warnings);
+    assert_eq!(transport.count() - before, 3);
+    assert_eq!(repo_id_requests(&transport, SMALL_ID), 2);
+    Ok(())
+}
+
+#[test]
+fn a_rerun_is_suggested_only_when_the_same_cap_can_get_further() -> Result<()> {
+    // Two requests never cover the lookup, the probe and a page; a --fresh
+    // run spends the program request again.
+    for (max_requests, freshness) in [(2, Freshness::Default), (3, Freshness::Fresh)] {
+        let mut store = Store::memory()?;
+        let transport = FakeWave::new(large_world());
+        let error = list_small(&mut store, &transport, max_requests, freshness)
+            .unwrap_err()
+            .to_string();
+        assert_repository_scoped(&error);
+        assert!(!error.contains("same command"), "{error}");
+        assert!(error.contains("rerun with --max-requests 20"), "{error}");
+    }
+
+    // The search spent the budget on similar names; a rerun would repeat it.
+    let mut world = large_world();
+    world.catalogue = (0..6)
+        .map(|n| (format!("org/small-{n}"), format!("similar-{n}")))
+        .collect();
+    let mut store = Store::memory()?;
+    let transport = FakeWave::new(world);
+    let error = list_small(&mut store, &transport, 4, Freshness::Default)
+        .unwrap_err()
+        .to_string();
+    assert_repository_scoped(&error);
+    assert!(error.contains("before finding repository"), "{error}");
+    assert!(!error.contains("same command"), "{error}");
+    assert!(error.contains("rerun with --max-requests 20"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_resolved_repository_over_budget_reports_its_own_size() -> Result<()> {
+    let mut world = large_world();
+    world.issues.extend(fillers(SMALL, SMALL_ID, 1_000));
+    let mut store = Store::memory()?;
+    let transport = FakeWave::new(world);
+    let error = list_small(&mut store, &transport, 5, Freshness::Default)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("about 11 page requests"), "{error}");
+    assert!(!error.contains("narrow with --repo"), "{error}");
+    Ok(())
+}
