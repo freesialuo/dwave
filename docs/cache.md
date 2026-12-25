@@ -8,9 +8,9 @@
 
 ## Refreshing older candidate listings
 
-After upgrading from 0.8.2 or earlier, run each affected `--no-pr` query once online with `--fresh --full`. Keep the same program, repository and filters. For example, run `dwave issues --repo owner/repo --unassigned --no-pr --all --fresh --full --json` and check that `meta.partial` is false before relying on the result offline.
+After upgrading from 0.8.2 or earlier, the next online sync of an affected `--no-pr` listing verifies it with a full sync when that fits the remaining request budget. This happens once the listing is older than `listing_ttl`, or right away with `--fresh`; `--explain` shows the cost first. If the full sync does not fit, the run refreshes recent updates only and the listing stays partial. To verify a listing yourself, run the query once online with `--fresh --full`, keeping the same program, repository and filters. For example, run `dwave issues --repo owner/repo --unassigned --no-pr --all --fresh --full --json` and check that `meta.partial` is false before relying on the result offline.
 
-Older incremental scans could include issues Wave classifies as having a PR even when `prLink` is null. A warm or offline read can exclude recorded completions, but the cached issue alone cannot recover that PR classification. When only an older listing or a broader offline listing is available, `--no-pr` reports `meta.partial = true`. A normal incremental refresh only revisits recent updates. A full refresh verifies the affected listing while preserving your notes, watches and history.
+Older incremental scans could include issues Wave classifies as having a PR even when `prLink` is null. A warm or offline read can exclude recorded completions, but the cached issue alone cannot recover that PR classification. When only an older listing or a broader offline listing is available, `--no-pr` reports `meta.partial = true`. An incremental refresh only revisits recent updates, so it cannot settle this. A full refresh verifies the affected listing while preserving your notes, watches and history.
 
 ## Inspecting and recovering the cache
 

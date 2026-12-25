@@ -5,6 +5,7 @@ mod engine_cache;
 mod github_lookup;
 mod http_source;
 mod models;
+mod no_pr_upgrade;
 mod recovery;
 mod repo_resolution;
 mod sync_budget;
