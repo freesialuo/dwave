@@ -944,9 +944,34 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
                     )?;
                 }
             }
-            Ok(())
+            application_gaps(out, &info["gaps"])
         }
     }
+}
+
+/// Applications `applied --changes` could not check in this run.
+fn application_gaps(out: &mut impl Write, gaps: &Value) -> io::Result<()> {
+    let Some(gaps) = gaps.as_array().filter(|gaps| !gaps.is_empty()) else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "Not checked in this run. Missing evidence says nothing about a withdrawal, rejection or free slot:"
+    )?;
+    for gap in gaps {
+        write!(
+            out,
+            "  {}#{}  {}",
+            cell(&gap["repo"]),
+            cell(&gap["number"]),
+            cell(&gap["reason"]).replace('_', " ")
+        )?;
+        if let Some(cause) = gap["cause"].as_str() {
+            write!(out, " ({})", clean(cause).replace('_', " "))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn classification(out: &mut impl Write, issue: &Value) -> io::Result<()> {

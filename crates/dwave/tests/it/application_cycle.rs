@@ -1,9 +1,13 @@
 //! An offline application cycle with more history than active slots.
 
 use anyhow::Result;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use wave_core::{
     applied::{cache_applications, cache_comment_check, Application},
     engine::{Engine, EngineConfig, Freshness},
@@ -38,6 +42,15 @@ impl WaveSource for Schedule {
 }
 
 fn wave_issue(store: &mut Store, app: &Application, owner: Option<&str>) -> Result<()> {
+    wave_issue_at(store, app, owner, Utc::now())
+}
+
+fn wave_issue_at(
+    store: &mut Store,
+    app: &Application,
+    owner: Option<&str>,
+    fetched_at: DateTime<Utc>,
+) -> Result<()> {
     store.upsert_issue(
         &json!({
             "id": format!("{}-{}", app.repo, app.number), "waveProgramId": "program",
@@ -45,7 +58,7 @@ fn wave_issue(store: &mut Store, app: &Application, owner: Option<&str>) -> Resu
             "state": app.state, "assignedApplicant": owner, "assignees": [],
             "excludedFromPendingApplicationLimit": false
         }),
-        Utc::now(),
+        fetched_at,
     )
 }
 
@@ -67,6 +80,13 @@ fn application(store: &mut Store, repo: &str, number: u64, state: &str) -> Resul
 }
 
 fn run(root: &Path, flags: &[&str], code: i32) -> Result<String> {
+    let mut args = vec!["--offline"];
+    args.extend(flags);
+    run_online(root, &args, code)
+}
+
+/// Without `--offline`. The caller must leave no request to make.
+fn run_online(root: &Path, flags: &[&str], code: i32) -> Result<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_dwave"))
         .current_dir(root)
         .env("DWAVE_DB", root.join("cache.db"))
@@ -74,7 +94,7 @@ fn run(root: &Path, flags: &[&str], code: i32) -> Result<String> {
         .env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
         .env("PATH", root)
-        .args(["--offline", "applied", "--user", LOGIN, "--wave", "current"])
+        .args(["applied", "--user", LOGIN, "--wave", "current"])
         .args(flags)
         .output()?;
     assert_eq!(out.status.code(), Some(code), "{out:?}");
@@ -100,10 +120,9 @@ fn changes(root: &Path, code: i32) -> Result<Value> {
     Ok(report)
 }
 
-#[test]
-fn a_full_wave_reports_each_issue_even_when_remaining_never_changes() -> Result<()> {
+fn fixture(name: &str) -> Result<(PathBuf, Store)> {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "cycle-{}-{}",
+        "{name}-{}-{}",
         std::process::id(),
         Utc::now().timestamp_micros()
     ));
@@ -112,6 +131,12 @@ fn a_full_wave_reports_each_issue_even_when_remaining_never_changes() -> Result<
     let mut engine = Engine::new(&mut store, &Schedule, EngineConfig::default());
     engine.program("stellar", Freshness::Default)?;
     engine.waves("program", Freshness::Default)?;
+    Ok((root, store))
+}
+
+#[test]
+fn a_full_wave_reports_each_issue_even_when_remaining_never_changes() -> Result<()> {
+    let (root, mut store) = fixture("cycle")?;
 
     // Three open and twelve closed applications per organization.
     let mut apps = Vec::new();
@@ -207,5 +232,125 @@ fn a_full_wave_reports_each_issue_even_when_remaining_never_changes() -> Result<
     cache_applications(&store, LOGIN, &apps, Utc::now())?;
     assert_eq!(scan(0)?["data"], json!([]));
     assert!(run(&root, &["--changes"], 0)?.contains("No changes."));
+    Ok(())
+}
+
+/// One scan with every output format, and its `gaps`. Budget 1 is too small
+/// for any Wave lookup, so an expired record is kept without a request.
+fn gaps(root: &Path, code: i32) -> Result<(Value, Value)> {
+    let report: Value = serde_json::from_str(&run_online(
+        root,
+        &["--changes", "--json", "--max-requests", "1"],
+        code,
+    )?)?;
+    assert_eq!(report["meta"]["requests"], 0);
+    let gaps = report["meta"]["applications"]["changes"]["gaps"].clone();
+    Ok((report, gaps))
+}
+
+#[test]
+fn gaps_name_each_unchecked_application_without_hiding_or_replaying_changes() -> Result<()> {
+    let (root, mut store) = fixture("gaps")?;
+    let now = Utc::now();
+    let a = application(&mut store, "Org/a", 1, "open")?;
+    let b = Application {
+        repo: "Org/b".into(),
+        number: 2,
+        ..a.clone()
+    };
+    cache_comment_check(&store, LOGIN, &b.repo, b.number, Some(now), now)?;
+    wave_issue_at(&mut store, &b, None, now - TimeDelta::hours(1))?;
+    let mut apps = vec![a, b, application(&mut store, "Org/c", 3, "open")?];
+    cache_applications(&store, LOGIN, &apps, now)?;
+    // The first check still trusts B's record. Later ones do not.
+    let config = root.join("config.toml");
+    fs::write(&config, "issue_ttl = '2h'")?;
+    let (seed, none) = gaps(&root, 0)?;
+    assert_eq!(seed["meta"]["applications"]["changes"]["seeded"], true);
+    assert!(none.is_null());
+
+    // A is missing, B keeps an expired record and C is assigned.
+    apps[2].assignees.push(LOGIN.into());
+    wave_issue(&mut store, &apps[2], Some(LOGIN))?;
+    fs::write(&config, "")?;
+    cache_applications(&store, LOGIN, &apps[1..], Utc::now())?;
+    let expected = json!([
+        {"repo":"org/a", "number":1, "reason":"missing_from_scan"},
+        {"repo":"Org/b", "number":2, "reason":"cached_fallback", "cause":"skipped_budget"},
+    ]);
+    let (report, found) = gaps(&root, 10)?;
+    assert_eq!(found, expected);
+    assert_eq!(report["meta"]["partial"], true);
+    let summary = &report["meta"]["applications"];
+    assert_eq!(summary["changes"]["complete"], false);
+    assert!(summary["slots"]["remaining"].is_null());
+    assert!(summary["changes"]["pending"].is_null());
+    let events = report["data"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "assigned_to_you");
+    assert_eq!(events[0]["number"], 3);
+
+    // The gaps persist without events in every format.
+    let flags = |format| ["--changes", "--max-requests", "1", format];
+    let line = run_online(&root, &flags("--ndjson"), 1)?;
+    assert_eq!(line.lines().count(), 1);
+    let line: Value = serde_json::from_str(&line)?;
+    assert_eq!(line["data"], json!([]));
+    assert_eq!(line["meta"]["applications"]["changes"]["gaps"], expected);
+    let text = run_online(&root, &flags("--no-color"), 1)?;
+    assert!(text.contains("No confirmed changes. Incomplete evidence."));
+    assert!(
+        text.ends_with(
+            "  org/a#1  missing from scan\n  Org/b#2  cached fallback (skipped budget)\n"
+        ),
+        "{text}"
+    );
+
+    // Restored evidence clears them without replaying the assignment.
+    wave_issue(&mut store, &apps[1], None)?;
+    cache_applications(&store, LOGIN, &apps, Utc::now())?;
+    let (report, found) = gaps(&root, 0)?;
+    assert!(found.is_null());
+    assert_eq!(report["data"], json!([]));
+    assert_eq!(report["meta"]["partial"], false);
+    Ok(())
+}
+
+#[test]
+fn undated_unavailable_and_missing_applications_are_separate_gaps() -> Result<()> {
+    let (root, mut store) = fixture("gap-reasons")?;
+    let mut apps = vec![
+        application(&mut store, "org/a", 10, "open")?,
+        application(&mut store, "org/a", 2, "open")?,
+    ];
+    cache_applications(&store, LOGIN, &apps, Utc::now())?;
+    gaps(&root, 0)?;
+
+    let unread = |number| Application {
+        number,
+        ..apps[0].clone()
+    };
+    let undated = unread(3);
+    let unavailable = unread(4);
+    wave_issue(&mut store, &undated, None)?;
+    let now = Utc::now();
+    cache_comment_check(&store, LOGIN, "org/a", 4, Some(now), now)?;
+    apps.extend([unavailable, undated]);
+    let expected = json!([
+        {"repo":"org/a", "number":2, "reason":"missing_from_scan"},
+        {"repo":"org/a", "number":3, "reason":"undated_application"},
+        {"repo":"org/a", "number":4, "reason":"wave_details_unavailable", "cause":"skipped_offline"},
+    ]);
+    let scan = |apps: &[Application], at| -> Result<Value> {
+        cache_applications(&store, LOGIN, apps, at)?;
+        let report = changes(&root, 1)?;
+        assert_eq!(report["data"], json!([]));
+        Ok(report["meta"]["applications"]["changes"]["gaps"].clone())
+    };
+    apps.remove(1);
+    assert_eq!(scan(&apps, now)?, expected);
+    // An expired search compares nothing but still names the same gaps.
+    let old = now - TimeDelta::hours(3);
+    assert_eq!(scan(&apps, old)?, expected);
     Ok(())
 }
