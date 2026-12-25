@@ -439,6 +439,9 @@ impl App<'_> {
             if !pending.is_empty() {
                 summary["changes"]["pending"] = Value::Array(pending);
             }
+            if !check.gaps.is_empty() {
+                summary["changes"]["gaps"] = Value::Array(check.gaps);
+            }
             if args.github {
                 let coverage = check.github.unwrap_or_default();
                 partial |= !coverage.complete;
