@@ -106,6 +106,7 @@ const TASKS: &[&str] = &[
     "test",
     "test:unit",
     "test:e2e",
+    "test:integration",
     "test:ci",
     "lint",
     "check",
@@ -741,6 +742,53 @@ mod tests {
         assert!(a.has("command", "test", "pnpm run test", app));
         assert_eq!(a.requirements.len(), 2);
         assert!(!serde_json::to_string(&a).unwrap().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn nested_integration_tests_use_the_workspace_manager_without_lookalikes() {
+        let app = "apps/web/package.json";
+        let api = "apps/api/package.json";
+        let a = inspect(&[
+            ("pnpm-lock.yaml", ""),
+            (
+                app,
+                r#"{"scripts":{
+                "test:unit":"vitest run unit",
+                "test:e2e":"playwright test",
+                "test:integration":"vitest run integration --token=PRIVATE",
+                "test:integration:local":"vitest run PRIVATE",
+                "pretest:integration":"echo PRIVATE",
+                "verify":"pnpm run test:integration"
+            }}"#,
+            ),
+            (api, r#"{"scripts":{"test:integration":["PRIVATE"]}}"#),
+        ]);
+        let mut commands: Vec<_> = a
+            .evidence
+            .iter()
+            .filter(|e| e.kind == "command")
+            .map(|e| (e.name.as_str(), e.value.as_str(), e.path.as_str()))
+            .collect();
+        commands.sort_unstable();
+        assert_eq!(
+            commands,
+            [
+                ("test:e2e", "pnpm run test:e2e", app),
+                ("test:integration", "pnpm run test:integration", app),
+                ("test:unit", "pnpm run test:unit", app),
+                ("verify", "pnpm run verify", app),
+            ]
+        );
+        assert!(!serde_json::to_string(&a).unwrap().contains("PRIVATE"));
+
+        // Without a known manager the script name stands in for the command.
+        let a = inspect(&[(app, r#"{"scripts":{"test:integration":"vitest"}}"#)]);
+        assert!(a.has(
+            "command",
+            "test:integration",
+            "scripts.test:integration",
+            app
+        ));
     }
 
     #[test]
