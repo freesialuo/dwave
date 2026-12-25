@@ -5,7 +5,7 @@ These pages describe `dwave` in detail. For installation and a quick start, see 
 | Page | Covers |
 |---|---|
 | [Stellar walkthrough](stellar.md) | Discover and verify work, inspect requirements, watch an issue, and run a maintainer report in an isolated cache |
-| [Command reference](commands.md) | Every command, global options, and the wave schedule |
+| [Command reference](commands.md) | Every command, global options, shell completions, and the wave schedule |
 | [Finding issues](issues.md) | Filters, presets, query cost, per-repository roll-ups, applicant counts, task categories, and `issue show` |
 | [Repositories](repositories.md) | Repository listings, issue farms, merge health, assignment activity, maintainer follow-up, and contribution preparation |
 | [GitHub cross-checking](github.md) | `--github`: tokens, cost, the availability rule, Drips applicants, verify and annotate modes |

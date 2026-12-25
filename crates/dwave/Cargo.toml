@@ -10,6 +10,7 @@ description = "Unofficial Drips Wave issue tracker CLI"
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wave-core = { path = "../wave-core" }

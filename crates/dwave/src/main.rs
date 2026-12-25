@@ -11,15 +11,23 @@ mod triage;
 
 use anyhow::{anyhow, Context, Result};
 use args::{
-    CacheCommand, Cli, Command, ConfigCommand, FilterArgs, GroupByArg, IssueCommand, IssuesArgs,
-    PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand, WavesArgs,
+    CacheCommand, Cli, Command, CompletionShell, ConfigCommand, FilterArgs, GroupByArg,
+    IssueCommand, IssuesArgs, PresetCommand, ProgramCommand, ReposArgs, SyncArgs, WatchCommand,
+    WavesArgs,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
+use clap_complete::Shell;
 use render::{CheckScope, Counted, GitHubCheck, Report, View};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, io, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 use wave_core::{
     applications::ApplicantWave,
     config::{
@@ -80,6 +88,11 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
+    // Before resolving any path, so this works without a config or cache.
+    if let Command::Completions { shell } = cli.command {
+        io::stdout().write_all(&completions(shell))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let now = Utc::now();
     let config_file = ConfigFile::new(cli.config.clone().map_or_else(default_config_path, Ok)?);
 
@@ -132,6 +145,18 @@ fn run() -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// The completion script for `shell`, generated from the same definitions as
+/// `--help`. It is buffered because `generate` panics on a failed write.
+fn completions(shell: CompletionShell) -> Vec<u8> {
+    let shell = match shell {
+        CompletionShell::Bash => Shell::Bash,
+        CompletionShell::PowerShell => Shell::PowerShell,
+    };
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "dwave", &mut script);
+    script
 }
 
 fn config_command(
