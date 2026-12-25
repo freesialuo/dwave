@@ -64,6 +64,41 @@ The check respects `github_ttl` for search and `issue_ttl` for Wave evidence. A 
 
 `data` contains events instead of the full list. `assigned_to_you`, `assigned_elsewhere` and `unassigned` can occur even if slot usage stays the same. `first_observed_occupied` identifies a newly observed waiting application using a slot. Search may lag, so this event cannot date the application. `slot_occupied` and `slot_released` compare known slot estimates. Every event names its kind in `type` and carries `from` and `to`; these application events also include `repo`, `number`, `url` and `slot_reason`. `remaining_changed` compares known active-wave totals and has only `type`, `from` and `to`. Check `meta.applications.changes` for `wave_number`, `seeded` and `complete`. NDJSON emits one envelope per event or one empty array envelope when there are none.
 
+### Applications a check could not cover
+
+When a run lacks evidence for particular applications, `meta.applications.changes.gaps` lists them by `repo`, `number` and `reason`, and human output prints the same list after any events. It describes this run only: it is never saved, and it is separate from `pending`, which tracks conflicting evidence between runs. The field is absent when there is nothing to list.
+
+| `reason` | Meaning |
+|---|---|
+| `missing_from_scan` | An earlier check observed the application, but this scan did not include it |
+| `not_in_wave` | An earlier check observed it, and Wave no longer lists the issue in the program |
+| `wave_details_unavailable` | No Wave record could be read. `cause` is `skipped_offline`, `skipped_budget` or `error` |
+| `cached_fallback` | A refresh did not happen, so only an older Wave record is available. `cause` is as above |
+| `undated_application` | The application comment could not be read, so its date is unknown |
+| `older_wave_record` | The Wave record is older than the one already compared |
+
+An issue appears once per reason, ordered by repository, issue number and reason. A repository known only from an earlier check is in lower case, so compare names case-insensitively. A gap means missing evidence. It never shows a withdrawal, a rejection or a released slot, and the last reliable observation is kept.
+
+For example, a check with a small request budget confirms one assignment and leaves two applications unchecked. It exits `10` for the event with `meta.partial=true` and unknown remaining capacity:
+
+```console
+$ dwave applied --wave 3 --changes --max-requests 1
+Wave 3 · application changes
+org/c#3  assigned to you  unassigned → mine  (assigned)  https://github.com/org/c/issues/3
+Not checked in this run. Missing evidence says nothing about a withdrawal, rejection or free slot:
+  org/a#1  missing from scan
+  org/b#2  cached fallback (skipped budget)
+```
+
+```json
+"gaps": [
+  {"repo": "org/a", "number": 1, "reason": "missing_from_scan"},
+  {"repo": "org/b", "number": 2, "reason": "cached_fallback", "cause": "skipped_budget"}
+]
+```
+
+To recheck, run `dwave applied --wave 3 --changes --fresh` with enough requests (raise `--max-requests` after `skipped_budget`, drop `--offline` after `skipped_offline`), or look at one issue with `dwave issue show org/b#2 --fresh`. Once the evidence is back, its gap disappears and events already reported are not repeated.
+
 If a previous application disappears, remaining capacity becomes unknown. Retry with `--fresh` to refresh search and Wave evidence. If a gap persists, keep the old file and use a new `--db` path for an independent baseline. An older cache can lack explicit assignee evidence. Refresh it online before relying on changes.
 
 ### Linked pull requests

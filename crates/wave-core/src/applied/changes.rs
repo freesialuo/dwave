@@ -46,8 +46,32 @@ struct Baseline {
     prs: Option<PrHistory>,
 }
 
+impl Baseline {
+    /// Observed or unresolved issues that a scan did not see.
+    fn missing<'a>(&'a self, seen: &BTreeSet<String>) -> BTreeSet<&'a String> {
+        self.applications
+            .keys()
+            .chain(self.pending.keys())
+            .filter(|key| !seen.contains(*key))
+            .collect()
+    }
+}
+
 pub(crate) fn valid_baseline(body: &str) -> bool {
     serde_json::from_str::<Baseline>(body).is_ok()
+}
+
+fn saved_baseline(
+    conn: &Connection,
+    (program_id, wave_number, login): (&str, i64, &str),
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT body FROM applied_baselines WHERE program_id=?1 AND wave_number=?2 AND login=?3",
+            params![program_id, wave_number, login],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn save_baseline(
@@ -112,6 +136,52 @@ impl Pending {
     }
 }
 
+/// Why this run could not check an application, by issue key and reason.
+#[derive(Default)]
+struct Gaps(BTreeMap<(String, u64, &'static str), (String, Option<WaveLookup>)>);
+
+impl Gaps {
+    fn add(&mut self, repo: &str, number: u64, reason: &'static str, cause: Option<WaveLookup>) {
+        self.0
+            .entry((repo.to_ascii_lowercase(), number, reason))
+            .or_insert_with(|| (repo.to_owned(), cause));
+    }
+
+    /// Previously observed issues this scan did not observe. Baseline keys
+    /// are lower case, so prefer the spelling of a saved pending entry.
+    fn add_missing(&mut self, baseline: &Baseline, scan: &ChangeScan) {
+        for key in baseline.missing(&scan.seen) {
+            let Some((repo, number)) = key.rsplit_once('#') else {
+                continue;
+            };
+            let Ok(number) = number.parse() else {
+                continue;
+            };
+            let repo = baseline.pending.get(key).map_or(repo, |item| &item.repo);
+            let reason = if scan.not_in_wave.contains(key) {
+                "not_in_wave"
+            } else {
+                "missing_from_scan"
+            };
+            self.add(repo, number, reason, None);
+        }
+    }
+
+    /// Ordered by repository, issue number and reason.
+    fn into_values(self) -> Vec<Value> {
+        self.0
+            .into_iter()
+            .map(|((_, number, reason), (repo, cause))| {
+                let mut gap = json!({"repo":repo, "number":number, "reason":reason});
+                if let Some(cause) = cause {
+                    gap["cause"] = json!(cause);
+                }
+                gap
+            })
+            .collect()
+    }
+}
+
 /// One run's evidence, before reading or changing the durable baseline.
 #[derive(Default)]
 pub struct ChangeScan {
@@ -120,6 +190,8 @@ pub struct ChangeScan {
     pending: BTreeMap<String, Pending>,
     status_matches: BTreeMap<String, bool>,
     seen: BTreeSet<String>,
+    not_in_wave: BTreeSet<String>,
+    gaps: Gaps,
     prs: Option<PrScan>,
     search_as_of: Option<DateTime<Utc>>,
 }
@@ -130,6 +202,9 @@ pub struct ApplicationChanges {
     pub complete: bool,
     pub events: Vec<Value>,
     pub missing: usize,
+    /// Issues this run could not check, as `repo`, `number`, `reason` and,
+    /// for a skipped or failed Wave lookup, its `cause`. Never saved.
+    pub gaps: Vec<Value>,
     pub github: Option<PrCoverage>,
 }
 
@@ -168,15 +243,30 @@ impl ChangeScan {
         slot: Slot,
         github_assignees_verified: bool,
     ) {
+        let key = app.key();
+        if app.applied_at.is_none() {
+            self.gaps
+                .add(&app.repo, app.number, "undated_application", None);
+        }
         if detail.how == WaveLookup::NotInWave {
+            self.not_in_wave.insert(key);
             return;
         }
-        let key = app.key();
         self.seen.insert(key.clone());
         let (Some(issue), Some(wave_as_of)) = (&detail.issue, detail.fetched_at) else {
+            self.gaps.add(
+                &app.repo,
+                app.number,
+                "wave_details_unavailable",
+                Some(detail.how),
+            );
             self.scope_incomplete = true;
             return;
         };
+        if detail.fallback.is_some() {
+            self.gaps
+                .add(&app.repo, app.number, "cached_fallback", detail.fallback);
+        }
         if detail.fallback.is_some() || app.applied_at.is_none() {
             self.scope_incomplete = true;
             return;
@@ -299,19 +389,29 @@ impl ChangeScan {
         remaining: Option<u64>,
         warnings: &mut Vec<String>,
     ) -> Result<(ApplicationChanges, Vec<Value>)> {
-        let Some(search_as_of) = self.search_as_of else {
-            return Ok((ApplicationChanges::default(), self.pending(warnings)));
-        };
         let login = login.to_ascii_lowercase();
         let wave_number = i64::try_from(wave_number).context("invalid wave number")?;
+        let mut gaps = std::mem::take(&mut self.gaps);
+        let Some(search_as_of) = self.search_as_of else {
+            // Nothing is compared, so an unreadable baseline only costs the
+            // diagnostic. The next usable search reports it.
+            let baseline = saved_baseline(&store.conn, (program_id, wave_number, &login))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Baseline>(&raw).ok());
+            if let Some(baseline) = baseline {
+                gaps.add_missing(&baseline, &self);
+            }
+            let changes = ApplicationChanges {
+                gaps: gaps.into_values(),
+                ..Default::default()
+            };
+            return Ok((changes, self.pending(warnings)));
+        };
         let tx = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<String> = tx.query_row(
-            "SELECT body FROM applied_baselines WHERE program_id=?1 AND wave_number=?2 AND login=?3",
-            params![program_id, wave_number, login],
-            |row| row.get(0),
-        ).optional()?;
+        let previous = saved_baseline(&tx, (program_id, wave_number, &login))?;
         let mut baseline = match previous.as_deref() {
             Some(raw) => {
                 serde_json::from_str::<Baseline>(raw).context("invalid application baseline")?
@@ -325,8 +425,13 @@ impl ChangeScan {
                 prs: None,
             },
         };
+        gaps.add_missing(&baseline, &self);
         if search_as_of < baseline.search_as_of {
-            return Ok((ApplicationChanges::default(), self.pending(warnings)));
+            let changes = ApplicationChanges {
+                gaps: gaps.into_values(),
+                ..Default::default()
+            };
+            return Ok((changes, self.pending(warnings)));
         }
         self.reconcile_pending(&mut baseline);
         let pending = self.pending(warnings);
@@ -342,6 +447,7 @@ impl ChangeScan {
             return Ok((
                 ApplicationChanges {
                     github: self.prs.map(|scan| scan.coverage),
+                    gaps: gaps.into_values(),
                     ..Default::default()
                 },
                 pending,
@@ -357,18 +463,13 @@ impl ChangeScan {
         } else if baseline.awaiting_first {
             self.rows.clear();
         }
-        let missing = baseline
-            .applications
-            .keys()
-            .chain(baseline.pending.keys())
-            .filter(|key| !self.seen.contains(*key))
-            .collect::<BTreeSet<_>>()
-            .len();
+        let missing = baseline.missing(&self.seen).len();
         let mut complete = !self.scope_incomplete && self.pending.is_empty() && missing == 0;
         let mut events = Vec::new();
         for (key, (app, mut current, reason)) in self.rows {
             let old = baseline.applications.get(&key);
             if old.is_some_and(|old| old.wave_as_of > current.wave_as_of) {
+                gaps.add(&app.repo, app.number, "older_wave_record", None);
                 complete = false;
                 continue;
             }
@@ -445,6 +546,7 @@ impl ChangeScan {
                 complete,
                 events,
                 missing,
+                gaps: gaps.into_values(),
                 github,
             },
             pending,

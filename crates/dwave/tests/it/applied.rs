@@ -1213,6 +1213,29 @@ fn changes_require_recent_program_schedule_and_absence_evidence() {
 }
 
 #[test]
+fn an_observed_issue_that_left_wave_is_a_gap_distinct_from_a_missing_search_hit() {
+    let fixture = change_fixture("application-changes-left-wave");
+    search(&fixture, LOGIN, &[1, 6]);
+    observe(&fixture, 1, Value::Null, json!(false));
+    observe(&fixture, 6, Value::Null, json!(false));
+    changes(&fixture, LOGIN, "12", 0);
+    let absent = Engine::new(
+        &mut fixture.store(),
+        &Source::default(),
+        EngineConfig::default(),
+    )
+    .issues_by_github("stellar", &[("org/project".into(), 6)], Freshness::Fresh)
+    .unwrap();
+    assert_eq!(absent.results[0].0, WaveLookup::NotInWave);
+    let report = changes(&fixture, LOGIN, "12", 1);
+    assert_eq!(report["data"], json!([]));
+    assert_eq!(
+        report["meta"]["applications"]["changes"]["gaps"],
+        json!([{"repo":"org/project", "number":6, "reason":"not_in_wave"}])
+    );
+}
+
+#[test]
 fn change_lookups_refresh_only_expired_records_and_respect_the_budget() {
     let mut store = Store::memory().unwrap();
     let now = Utc::now();
