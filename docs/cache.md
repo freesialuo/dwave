@@ -12,6 +12,8 @@ After upgrading from 0.8.2 or earlier, the next online sync of an affected `--no
 
 Older incremental scans could include issues Wave classifies as having a PR even when `prLink` is null. A warm or offline read can exclude recorded completions, but the cached issue alone cannot recover that PR classification. When only an older listing or a broader offline listing is available, `--no-pr` reports `meta.partial = true`. An incremental refresh only revisits recent updates, so it cannot settle this. A full refresh verifies the affected listing while preserving your notes, watches and history.
 
+`--has-pr` listings cached by 1.1.0 or earlier lack the same classification and may omit issues without a PR link. They are partial until verified in the same way.
+
 ## Inspecting and recovering the cache
 
 ```sh

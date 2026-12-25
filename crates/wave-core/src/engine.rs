@@ -1,6 +1,6 @@
 use crate::filter::{
-    github_issue_number, issue_time, repo_name, Bound, EstimateBasis, Filter, Measured, Mode,
-    NextRun, NextSync, Plan, Sort,
+    github_issue_number, has_pr, issue_time, repo_name, Bound, EstimateBasis, Filter, Measured,
+    Mode, NextRun, NextSync, Plan, Sort, WAVE_HAS_PR_FIELD,
 };
 use crate::repos::{self, available_filter, Availability, RepoOrder};
 use crate::source::{
@@ -2498,14 +2498,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         plan.measured = (measured.requests > 0).then_some(measured);
         if options.freshness != Freshness::Offline && plan.mode == Mode::ScopedSync {
             let state = self.store.scope_state(&scope_key(&plan)?)?;
-            if state.is_some_and(|state| unverified_no_pr(&plan.remote, &state)) {
+            if state.is_some_and(|state| unverified_pr_filter(&plan.remote, &state)) {
                 warnings.extend(
                     match plan.next_sync {
-                        Some(NextSync::Full) => Some("the cached listing cannot confirm Wave's no-PR filter; the next run verifies it with a full sync instead of an incremental one"),
-                        Some(NextSync::Incremental) => Some("the cached listing cannot confirm Wave's no-PR filter, and the full sync that verifies it does not fit the request budget; the next run stays partial unless --max-requests is raised"),
+                        Some(NextSync::Full) => Some("the next run verifies it with a full sync instead of an incremental one"),
+                        Some(NextSync::Incremental) => Some("the full sync that verifies it does not fit the request budget; the next run stays partial unless --max-requests is raised"),
                         _ => None,
                     }
-                    .map(str::to_owned),
+                    .map(|next| {
+                        let (name, _) = pr_filter_words(plan.remote.has_pr == Some(true));
+                        format!("the cached listing cannot confirm Wave's {name} filter; {next}")
+                    }),
                 );
             }
         }
@@ -2719,11 +2722,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             }
             Mode::ScopedSync => {
                 let next = self.next_scope_sync(&plan.remote, &state, options, remaining, now);
-                let both = plan.remote.has_pr == Some(false)
+                let both = plan.remote.has_pr.is_some()
                     && !state
                         .run
                         .as_ref()
-                        .is_some_and(|run| run.pr_pass == Some(false));
+                        .is_some_and(|run| run.pr_pass == plan.remote.has_pr);
                 let recent_pages = (Some(if both { 2 } else { 1 }), Bound::AtLeast);
                 let (pages, bound) = match next {
                     NextSync::Full => {
@@ -2840,7 +2843,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         }
         let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
             || state.short.is_some()
-            || unverified_no_pr(remote, state))
+            || unverified_pr_filter(remote, state))
             && state
                 .estimated_requests
                 .is_none_or(|estimate| estimate < remaining);
@@ -3019,13 +3022,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                     .any(|repo| repo.eq_ignore_ascii_case(name))
             })
         });
-        matches.retain(|issue| filter.matches(issue, now));
+        matches.retain(|issue| filter.matches(issue, state.pr_verified, now));
         let as_of = state.visible_as_of();
-        let unverified_pr =
-            filter.has_pr == Some(false) && as_of.is_some() && !state.no_pr_verified;
-        if unverified_pr {
+        let unverified_pr = as_of.is_some() && !state.pr_verified;
+        let unverified_pr = filter.has_pr.filter(|_| unverified_pr);
+        if let Some(has_pr) = unverified_pr {
             partial = true;
-            warnings.push("the cached listing cannot confirm Wave's no-PR filter. The next online sync verifies it when a full sync fits the request budget; to verify it now, run this query online with --fresh --full".into());
+            let (name, effect) = pr_filter_words(has_pr);
+            warnings.push(format!("the cached listing cannot confirm Wave's {name} filter{effect}. The next online sync verifies it when a full sync fits the request budget; to verify it now, run this query online with --fresh --full"));
         }
         if options.freshness == Freshness::Offline && is_stale(as_of, self.config.listing_ttl, now)
         {
@@ -3066,7 +3070,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
         partial |= unread;
         let mut deferred = false;
-        let mut total_exact = !unverified_pr;
+        let mut total_exact = unverified_pr.is_none();
         if let Some((listed, total)) = state.short {
             partial = true;
             total_exact = false;
@@ -3182,6 +3186,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
             (data, total)
         };
+        let mut data = data;
+        if filter.has_pr == Some(true) {
+            let mut hidden = 0;
+            for issue in &mut data {
+                if has_pr(issue) != Some(true) {
+                    issue[WAVE_HAS_PR_FIELD] = true.into();
+                    hidden += 1;
+                }
+            }
+            if hidden > 0 {
+                warnings.push(format!(
+                    "{hidden} listed issue(s) show no PR link, but Wave counts them as having a PR ({WAVE_HAS_PR_FIELD} in JSON); such a PR may be closed or merged; check with --github"
+                ));
+            }
+        }
         Ok(Listing {
             data,
             as_of,
@@ -3235,7 +3254,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 as_of
             };
-            let verified = plan.remote.has_pr != Some(false) || state.no_pr_verified;
+            let verified = plan.remote.has_pr.is_none() || state.pr_verified;
             let rank = (verified, observed, std::cmp::Reverse(key));
             if state.run.is_none() {
                 complete.push((rank, state));
@@ -3477,7 +3496,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let (mode, remote): (Mode, RemoteQuery) = serde_json::from_str(&key)?;
             if mode == Mode::ScopedSync
                 && remote.covers(&plan.remote)
-                && (plan.remote.has_pr != Some(false) || state.no_pr_verified)
+                && (plan.remote.has_pr.is_none() || state.pr_verified)
             {
                 latest = state.first_request_at;
                 replacement = Some(remote);
@@ -3529,7 +3548,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         now: DateTime<Utc>,
     ) -> Result<Vec<Value>> {
         let mut issues = self.store.scope_issues(key, state.visible_generation())?;
-        issues.retain(|issue| filter.matches(issue, now));
+        // Only page listings, which always carry the PR predicate, ask.
+        issues.retain(|issue| filter.matches(issue, true, now));
         Ok(issues)
     }
 
@@ -3562,7 +3582,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .store
             .scope_issues(key, run.generation)?
             .iter()
-            .filter(|issue| filter.matches(issue, now))
+            .filter(|issue| filter.matches(issue, true, now))
             .map(record_id)
             .map(|id| id.map(str::to_owned))
             .collect::<Result<_>>()?;
@@ -3590,7 +3610,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
         let target = options.target(filter);
         let add_matches = |ids: &mut HashSet<String>, rows: Vec<Value>| -> Result<()> {
-            for issue in rows.iter().filter(|issue| filter.matches(issue, now)) {
+            for issue in rows.iter().filter(|issue| filter.matches(issue, true, now)) {
                 ids.insert(record_id(issue)?.to_owned());
             }
             Ok(())
@@ -3677,11 +3697,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         let now = Utc::now();
         if state.run.is_none() || restarts_incremental(remote, state, options.full) {
             let mandatory_full = state.full_at.is_none() || options.full;
-            // A full sync that ended short is retried, and an unverified no-PR
-            // listing verified, whenever it fits.
+            // A full sync that ended short is retried, and an unverified PR
+            // filter verified, whenever it fits.
             let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
                 || state.short.is_some()
-                || unverified_no_pr(remote, state))
+                || unverified_pr_filter(remote, state))
                 && state
                     .estimated_requests
                     .is_none_or(|estimate| estimate < self.remaining());
@@ -3749,17 +3769,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .and_then(|overlap| watermark.checked_sub_signed(overlap))
         });
         // Open and assigned status can be rechecked locally. Wave can return
-        // prLink=null even for hasPr=true, so a no-PR scope needs both
-        // partitions of the same update window. Never reuse a legacy broad
+        // prLink=null even for hasPr=true, so a scope with a PR predicate needs
+        // both partitions of the same update window. Never reuse a legacy broad
         // cursor for a partition.
-        if remote.has_pr == Some(false)
-            && state
+        if let Some(has_pr) = remote.has_pr.filter(|_| {
+            state
                 .run
                 .as_ref()
                 .is_some_and(|run| run.kind == ScanKind::Incremental && run.pr_pass.is_none())
-        {
+        }) {
             let mut scan = Scan::new(ScanKind::Incremental, state);
-            scan.pr_pass = Some(true);
+            scan.pr_pass = Some(!has_pr);
             state.run = Some(scan);
         }
         let mut incremental = RemoteQuery {
@@ -3862,9 +3882,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 bail!("Wave returned a repeated cursor for this scope");
             }
         }
-        if run.pr_pass == Some(true) {
+        if run.pr_pass.is_some() && run.pr_pass != remote.has_pr {
             if next.is_none() {
-                run.pr_pass = Some(false);
+                run.pr_pass = remote.has_pr;
                 run.seen_cursors.clear();
             }
             run.cursor = next;
@@ -3878,7 +3898,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         }
         // An incremental scan reads a broader query, whose count is not the scope's.
         if run.kind != ScanKind::Incremental {
-            state.no_pr_verified = remote.has_pr == Some(false);
+            state.pr_verified = remote.has_pr.is_some();
             state.total = page.total.or(state.total);
         }
         if next.is_none() {
@@ -4045,20 +4065,33 @@ fn empty_scope(page: &Page<Value>) -> bool {
     page.total == Some(0) && page.data.is_empty() && page.next_cursor.is_none()
 }
 
-/// Whether a synced no-PR listing predates the record of Wave's own PR
-/// classification, so that it may hold issues Wave counts as having a PR.
-/// Only a full sync settles it.
-fn unverified_no_pr(remote: &RemoteQuery, state: &ScopeState) -> bool {
-    remote.has_pr == Some(false) && state.as_of.is_some() && !state.no_pr_verified
+/// The name of a `--has-pr` or `--no-pr` filter, and what a listing that
+/// cannot confirm it may get wrong.
+fn pr_filter_words(has_pr: bool) -> (&'static str, &'static str) {
+    if has_pr {
+        (
+            "has-PR",
+            " and may omit issues that Wave counts without showing a PR link",
+        )
+    } else {
+        ("no-PR", "")
+    }
+}
+
+/// Whether a synced listing with a PR predicate predates the record of Wave's
+/// own classification: a no-PR one may hold issues Wave counts as having a
+/// PR, a has-PR one issues that lost theirs. Only a full sync settles it.
+fn unverified_pr_filter(remote: &RemoteQuery, state: &ScopeState) -> bool {
+    remote.has_pr.is_some() && state.as_of.is_some() && !state.pr_verified
 }
 
 /// Whether a scan that is not continued makes way for a new one: a full
-/// refresh restarts an incremental scan, and one from before the no-PR
+/// refresh restarts an incremental scan, and one from before the PR
 /// partitions has a cursor for neither of them.
 fn restarts_incremental(remote: &RemoteQuery, state: &ScopeState, full: bool) -> bool {
     state.run.as_ref().is_some_and(|run| {
         run.kind == ScanKind::Incremental
-            && (full || (run.pr_pass.is_none() && unverified_no_pr(remote, state)))
+            && (full || (run.pr_pass.is_none() && unverified_pr_filter(remote, state)))
     })
 }
 

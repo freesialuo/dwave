@@ -361,7 +361,11 @@ impl Filter {
             && (self.has_pr == Some(false) || self.assigned == Some(false))
     }
 
-    pub(crate) fn matches(&self, issue: &Value, now: DateTime<Utc>) -> bool {
+    /// Whether `issue` passes every local check. With `wave_pr`, the row comes
+    /// from a listing built with this filter's PR predicate: Wave then counts
+    /// it as having a PR even where it shows no link. A visible link still
+    /// contradicts a no-PR listing, which may be older than the row.
+    pub(crate) fn matches(&self, issue: &Value, wave_pr: bool, now: DateTime<Utc>) -> bool {
         let state = issue["state"].as_str();
         let pending = issue["pendingApplicationsCount"].as_u64();
         let label_rows = issue["labels"].as_array();
@@ -379,7 +383,10 @@ impl Filter {
                 .is_none_or(|expected| assigned(issue) == Some(expected))
             && self
                 .has_pr
-                .is_none_or(|expected| has_pr(issue) == Some(expected))
+                .is_none_or(|expected| {
+                    has_pr(issue) == Some(expected)
+                        || (expected && wave_pr && issue["hasPr"] != false)
+                })
             && self.never_applied.is_none_or(|never| {
                 // A scope filtered by hasApplications supplies evidence when the
                 // payload has no explicit application history.
@@ -524,6 +531,10 @@ pub fn assigned(issue: &Value) -> Option<bool> {
         _ => Some(applicant.unwrap_or_default() || assignees.unwrap_or_default()),
     }
 }
+
+/// Set to `true` on a listed `--has-pr` issue that shows no PR link: Wave
+/// itself counts it as having a PR.
+pub const WAVE_HAS_PR_FIELD: &str = "dwave_has_pr";
 
 pub fn has_pr(issue: &Value) -> Option<bool> {
     issue
