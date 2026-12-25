@@ -2539,6 +2539,19 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
         }
         plan.measured = (measured.requests > 0).then_some(measured);
+        if options.freshness != Freshness::Offline && plan.mode == Mode::ScopedSync {
+            let state = self.store.scope_state(&scope_key(&plan)?)?;
+            if state.is_some_and(|state| unverified_no_pr(&plan.remote, &state)) {
+                warnings.extend(
+                    match plan.next_sync {
+                        Some(NextSync::Full) => Some("the cached listing cannot confirm Wave's no-PR filter; the next run verifies it with a full sync instead of an incremental one"),
+                        Some(NextSync::Incremental) => Some("the cached listing cannot confirm Wave's no-PR filter, and the full sync that verifies it does not fit the request budget; the next run stays partial unless --max-requests is raised"),
+                        _ => None,
+                    }
+                    .map(str::to_owned),
+                );
+            }
+        }
         Ok((plan, warnings))
     }
 
@@ -2748,7 +2761,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 NextSync::Pages
             }
             Mode::ScopedSync => {
-                let next = self.next_scope_sync(&state, options, remaining, now);
+                let next = self.next_scope_sync(&plan.remote, &state, options, remaining, now);
                 let both = plan.remote.has_pr == Some(false)
                     && !state
                         .run
@@ -2859,21 +2872,18 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     /// The scan `sync_scope` would start or continue, before its probe.
     fn next_scope_sync(
         &self,
+        remote: &RemoteQuery,
         state: &ScopeState,
         options: ListingOptions,
         remaining: u64,
         now: DateTime<Utc>,
     ) -> NextSync {
-        let replace_incremental = options.full
-            && state
-                .run
-                .as_ref()
-                .is_some_and(|run| run.kind == ScanKind::Incremental);
-        if state.run.is_some() && !replace_incremental {
+        if state.run.is_some() && !restarts_incremental(remote, state, options.full) {
             return NextSync::Resume;
         }
         let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
-            || state.short.is_some())
+            || state.short.is_some()
+            || unverified_no_pr(remote, state))
             && state
                 .estimated_requests
                 .is_none_or(|estimate| estimate < remaining);
@@ -3067,7 +3077,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             filter.has_pr == Some(false) && as_of.is_some() && !state.no_pr_verified;
         if unverified_pr {
             partial = true;
-            warnings.push("the cached listing cannot confirm Wave's no-PR filter. Run this query online with --fresh --full to verify it".into());
+            warnings.push("the cached listing cannot confirm Wave's no-PR filter. The next online sync verifies it when a full sync fits the request budget; to verify it now, run this query online with --fresh --full".into());
         }
         if options.freshness == Freshness::Offline && is_stale(as_of, self.config.listing_ttl, now)
         {
@@ -3717,16 +3727,13 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         warnings: &mut Vec<String>,
     ) -> Result<bool> {
         let now = Utc::now();
-        let replace_incremental = options.full
-            && state
-                .run
-                .as_ref()
-                .is_some_and(|run| run.kind == ScanKind::Incremental);
-        if state.run.is_none() || replace_incremental {
+        if state.run.is_none() || restarts_incremental(remote, state, options.full) {
             let mandatory_full = state.full_at.is_none() || options.full;
-            // A full sync that ended short is retried whenever it fits.
+            // A full sync that ended short is retried, and an unverified no-PR
+            // listing verified, whenever it fits.
             let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
-                || state.short.is_some())
+                || state.short.is_some()
+                || unverified_no_pr(remote, state))
                 && state
                     .estimated_requests
                     .is_none_or(|estimate| estimate < self.remaining());
@@ -4088,6 +4095,23 @@ fn resume_pages(state: &ScopeState) -> Option<u64> {
 /// A probe that found nothing is already the complete scan of its scope.
 fn empty_scope(page: &Page<Value>) -> bool {
     page.total == Some(0) && page.data.is_empty() && page.next_cursor.is_none()
+}
+
+/// Whether a synced no-PR listing predates the record of Wave's own PR
+/// classification, so that it may hold issues Wave counts as having a PR.
+/// Only a full sync settles it.
+fn unverified_no_pr(remote: &RemoteQuery, state: &ScopeState) -> bool {
+    remote.has_pr == Some(false) && state.as_of.is_some() && !state.no_pr_verified
+}
+
+/// Whether a scan that is not continued makes way for a new one: a full
+/// refresh restarts an incremental scan, and one from before the no-PR
+/// partitions has a cursor for neither of them.
+fn restarts_incremental(remote: &RemoteQuery, state: &ScopeState, full: bool) -> bool {
+    state.run.as_ref().is_some_and(|run| {
+        run.kind == ScanKind::Incremental
+            && (full || (run.pr_pass.is_none() && unverified_no_pr(remote, state)))
+    })
 }
 
 fn scope_key(plan: &Plan) -> Result<String> {
