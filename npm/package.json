@@ -1,6 +1,6 @@
 {
   "name": "@freesialuo/dwave",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Unofficial command-line client for Drips Wave programs",
   "homepage": "https://github.com/freesialuo/dwave#readme",
   "repository": {
