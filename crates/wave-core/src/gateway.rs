@@ -284,6 +284,7 @@ pub struct Gateway {
     /// Grows only, through [`Gateway::extend_cap`].
     cap: AtomicU32,
     wave_policy: HostPolicy,
+    github_policy: HostPolicy,
     transport: Box<dyn HttpTransport>,
     state: Mutex<State>,
 }
@@ -304,6 +305,20 @@ impl Gateway {
         wave_policy: HostPolicy,
         transport: impl HttpTransport + 'static,
     ) -> Result<Self> {
+        let github_policy = HostPolicy {
+            rate_per_second: 1.0,
+            burst: 2,
+            ..HostPolicy::default()
+        };
+        Self::with_policies(max_requests, wave_policy, github_policy, transport)
+    }
+
+    pub(crate) fn with_policies(
+        max_requests: u32,
+        wave_policy: HostPolicy,
+        github_policy: HostPolicy,
+        transport: impl HttpTransport + 'static,
+    ) -> Result<Self> {
         ensure!(
             wave_policy.rate_per_second.is_finite()
                 && wave_policy.rate_per_second > 0.0
@@ -322,6 +337,7 @@ impl Gateway {
         Ok(Self {
             cap: AtomicU32::new(max_requests),
             wave_policy,
+            github_policy,
             transport: Box::new(transport),
             state: Mutex::new(State::default()),
         })
@@ -397,11 +413,7 @@ impl Gateway {
     ) -> Result<Fetched<T>> {
         let host = url.host_str().context("HTTP URL has no host")?;
         let policy = if host == GITHUB_HOST {
-            HostPolicy {
-                rate_per_second: 1.0,
-                burst: 2,
-                ..HostPolicy::default()
-            }
+            self.github_policy
         } else {
             self.wave_policy
         };
