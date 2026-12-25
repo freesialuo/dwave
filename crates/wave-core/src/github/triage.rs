@@ -265,7 +265,8 @@ impl GitHubClient {
                 incomplete += 1;
             }
             rows.push(json!({
-                "id": issue["id"], "number":number, "group":group,
+                "id": issue["id"], "number":number, "title":issue["title"].as_str(),
+                "group":group,
                 "github_url":format!("https://github.com/{repo}/issues/{number}"),
                 "wave_state":issue["state"], "wave_completed":wave_completed(issue),
                 "wave_assigned":assigned(issue), "wave_has_pr":has_pr(issue),

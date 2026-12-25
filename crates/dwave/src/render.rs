@@ -2237,7 +2237,7 @@ fn name_width<'a>(names: impl Iterator<Item = &'a Value>, min: usize) -> usize {
         .max(min)
 }
 
-fn fit(text: &str, max: usize) -> String {
+pub(crate) fn fit(text: &str, max: usize) -> String {
     let mut chars = text.chars();
     let prefix: String = chars.by_ref().take(max.saturating_sub(1)).collect();
     match (chars.next(), chars.next()) {
