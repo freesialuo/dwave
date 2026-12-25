@@ -10,7 +10,7 @@ use wave_core::{
     applications::ApplicantWave,
     drift::Drift,
     engine::IssueReference,
-    filter::{assigned, github_issue_number, has_pr, repo_name, wave_completed},
+    filter::{assigned, github_issue_number, has_pr, repo_name, wave_completed, WAVE_HAS_PR_FIELD},
     gateway::Metrics,
     github::{GhIssueStatus, GhPr, CLOSING_PRS, COMMENTS, TIMELINE_EVENTS},
     health::{HealthCheck, HEALTH_FIELD},
@@ -1447,6 +1447,7 @@ fn usd(value: &Value) -> String {
 
 fn pr_label(issue: &Value) -> &'static str {
     match has_pr(issue) {
+        _ if issue[WAVE_HAS_PR_FIELD] == true => "yes",
         Some(true) => "yes",
         Some(false) => "no",
         None => "?",
@@ -2259,6 +2260,14 @@ mod tests {
     use super::*;
     use chrono::FixedOffset;
     use serde_json::json;
+
+    #[test]
+    fn pr_label_follows_waves_classification_over_a_missing_link() {
+        let mut issue = json!({ "prLink": null });
+        assert_eq!(pr_label(&issue), "no");
+        issue[WAVE_HAS_PR_FIELD] = json!(true);
+        assert_eq!(pr_label(&issue), "yes");
+    }
 
     #[test]
     fn issue_table_keeps_long_repository_references_copyable() {

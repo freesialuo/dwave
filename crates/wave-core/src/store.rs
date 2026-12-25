@@ -164,10 +164,11 @@ pub struct Cached<T> {
 #[serde(default)]
 pub(crate) struct ScopeState {
     pub generation: i64,
-    /// The visible listing was built with Wave's no-PR predicate. Legacy
-    /// incremental scans could add hidden PRs even to an exact scope.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub no_pr_verified: bool,
+    /// The visible listing was built with Wave's own has-PR or no-PR
+    /// predicate, so membership shows its classification even where a row has
+    /// no PR link. Legacy incremental scans lost that even for an exact scope.
+    #[serde(rename = "no_pr_verified", skip_serializing_if = "std::ops::Not::not")]
+    pub pr_verified: bool,
     pub as_of: Option<DateTime<Utc>>,
     // Bounds on observations in the visible generation. A cursor can be
     // resumed much later, and an incremental refresh only revisits a prefix.
@@ -204,7 +205,8 @@ pub(crate) enum ScanKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Scan {
     pub kind: ScanKind,
-    /// For no-PR increments, remove Has-PR rows first, then read No-PR rows.
+    /// For increments of a scope with a PR predicate, remove the rows of the
+    /// opposite partition first, then read the scope's own.
     /// Older scans have a cursor for neither partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_pass: Option<bool>,

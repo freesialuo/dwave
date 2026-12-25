@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::filter::{assigned, has_pr};
+use crate::filter::{assigned, has_pr, WAVE_HAS_PR_FIELD};
 use crate::github::GhIssueStatus;
 
 /// One way GitHub disagrees with Wave, as a stable reason code.
@@ -46,7 +46,10 @@ pub fn wave_drift(issue: &Value, status: &GhIssueStatus) -> Vec<Drift> {
     if assigned(issue) == Some(false) && !status.assignees.is_empty() {
         reasons.push(Drift::Assignee);
     }
-    if has_pr(issue) == Some(false) && status.claiming_pr().is_some() {
+    if has_pr(issue) == Some(false)
+        && issue[WAVE_HAS_PR_FIELD] != true
+        && status.claiming_pr().is_some()
+    {
         reasons.push(Drift::Pr);
     }
     let wave_open = issue["state"]
@@ -114,6 +117,10 @@ mod tests {
             ]
         );
         assert_eq!(serde_json::to_value(Drift::Pr).unwrap(), "pr");
+        // Wave counts the PR, though its record shows no link.
+        let mut hidden = wave();
+        hidden[WAVE_HAS_PR_FIELD] = json!(true);
+        assert!(!wave_drift(&hidden, &status).contains(&Drift::Pr));
     }
 
     #[test]
