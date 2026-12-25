@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import './npm-launcher.test.mjs';
 import { parseRelease, publishOnce } from './npm-release-decisions.mjs';
 
 test('rejects malformed tags, leading zeroes, and build metadata', () => {
