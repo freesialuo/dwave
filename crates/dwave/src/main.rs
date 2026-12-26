@@ -8,6 +8,7 @@ mod inspect;
 mod links;
 mod render;
 mod repo_health;
+mod snapshot;
 mod triage;
 
 use anyhow::{anyhow, Context, Result};
@@ -323,6 +324,11 @@ impl<'a> App<'a> {
                 }
                 Ok(report)
             }
+            Command::Issue(IssueCommand::Snapshot {
+                reference,
+                wave,
+                user,
+            }) => self.snapshot(program, reference, *wave, user.as_deref()),
             Command::Watch(command) => self.watch(program, command),
             Command::Applied(args) => self.applied(program, args),
             _ => unreachable!("local commands are handled before opening the engine"),
@@ -418,26 +424,7 @@ impl<'a> App<'a> {
             .transpose()?;
         filter.applicants_wave = selected
             .as_ref()
-            .map(|selection| {
-                let wave = &selection.wave;
-                let number = wave["waveNumber"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .context("the wave has no valid number")?;
-                let since =
-                    wave_time(&wave["startDate"]).context("the wave has no valid start date")?;
-                let until =
-                    wave_time(&wave["endDate"]).context("the wave has no valid end date")?;
-                anyhow::ensure!(since < until, "the wave must end after it starts");
-                if since > self.now {
-                    return Err(usage(anyhow!("wave {number} has not started yet")));
-                }
-                Ok(ApplicantWave {
-                    number,
-                    since,
-                    until,
-                })
-            })
+            .map(|selection| selection.applicant_window(self.now))
             .transpose()?;
         // The pages of a verified listing are cut from the issues GitHub
         // leaves, so it reads the whole matching set like --all does.

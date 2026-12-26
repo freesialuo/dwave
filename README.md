@@ -66,6 +66,7 @@ dwave issues --repo owner/repo --unassigned --min-points 100 --explain
 # Inspect a specific issue with GitHub cross-checking, then watch it.
 dwave issue show 'owner/repo#123' --github
 dwave issue show 'owner/repo#123' --body              # include the full description
+dwave issue snapshot 'owner/repo#123' --wave current --user example-user --json > issue-123.json
 dwave watch add 'owner/repo#123' --note 'Good candidate'
 dwave watch list
 dwave watch check --github --json

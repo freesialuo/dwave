@@ -14,3 +14,4 @@ mod links;
 mod reconcile;
 mod repo_health;
 mod repo_resolution;
+mod snapshot;

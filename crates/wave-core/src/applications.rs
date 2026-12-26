@@ -163,10 +163,20 @@ pub(crate) fn in_wave(events: &Events, wave: ApplicantWave, truncated: bool) -> 
     // A missing timestamp affects only the windowed count. Its author
     // still contributes to the all-history count.
     let incomplete = truncated || events.iter().any(|(at, _)| at.is_none());
-    let visible = events
-        .iter()
-        .filter(|(at, _)| at.is_some_and(|at| (wave.since..wave.until).contains(&at)));
-    summarize(visible.cloned(), incomplete)
+    let visible = wave_events(events, wave).map(|(at, login)| (Some(at), login.to_owned()));
+    summarize(visible, incomplete)
+}
+
+pub(crate) fn wave_events(
+    events: &Events,
+    wave: ApplicantWave,
+) -> impl Iterator<Item = (DateTime<Utc>, &str)> {
+    events.iter().filter_map(move |(at, login)| {
+        let at = (*at)?;
+        (wave.since..wave.until)
+            .contains(&at)
+            .then_some((at, login.as_str()))
+    })
 }
 
 /// The applications from `(posted at, applicant)` pairs already found by

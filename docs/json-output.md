@@ -63,6 +63,8 @@ With `--explain`, `data` is the plan. `estimated_requests` is the page requests 
 
 When dwave can verify program membership and the issue UUID, `issue show` and individual `issues` records include `wave_url` for details and `apply_url` for the application form, even when the issue is closed or Wave records completion (human output then says why the application is unavailable). Grouped rows omit both. These fields are optional even on success and say nothing about eligibility.
 
+`issue snapshot` returns one `data` object with `kind: "issue_snapshot"`, the selected scope and separate timestamps for the export and its evidence. See [Save an issue snapshot](applications.md#save-an-issue-snapshot) for the coverage fields and examples.
+
 With `issues --classify` or `issue show --classify`, each issue gains `classification`, an array of `{category, reasons}` objects. `category` is `contract`, `integration`, `frontend`, `test`, `docs`, or `unknown`. `reasons` is a list of strings based on that issue's own labels, title, and available description. See [Task categories](issues.md#task-categories).
 
 ## GitHub fields
