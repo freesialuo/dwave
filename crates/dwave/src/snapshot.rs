@@ -60,13 +60,19 @@ impl App<'_> {
         let login = self
             .applied_client()?
             .login(&self.store, user, true, freshness, self.now)?;
+        ensure!(
+            validate_login(&login).is_ok(),
+            "invalid GitHub viewer login"
+        );
+        // Wave and viewer resolution may have taken time. Date a fresh read
+        // at its own start while retaining the original time for cache hits.
         let (github, budget_exhausted) = self
             .github()?
             .issue_for_wave(
                 &self.store,
                 github_ref.clone(),
                 freshness,
-                self.now,
+                Utc::now(),
                 wave,
                 &login,
             )

@@ -2385,6 +2385,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_dates_fresh_github_evidence_after_wave_lookup() {
+        let config = Config::default();
+        let mut app = app_without_budget(&config, Some("fixture-token"));
+        // Simulate a comment posted while the command was resolving the wave.
+        let applied_at = Utc::now() - TimeDelta::seconds(10);
+        app.now = applied_at - TimeDelta::seconds(10);
+        let mut issue = wave_issue(1);
+        let id = "a20c6508-701d-44b4-af3b-8f2055cd58de";
+        issue["id"] = json!(id);
+        app.store.upsert_issue(&issue, app.now).unwrap();
+        let gets = vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                wave_page(vec![json!({"id": "wave-7", "waveNumber": 7,
+                    "startDate": app.now - TimeDelta::hours(1),
+                    "endDate": app.now + TimeDelta::hours(1)})]),
+            ),
+        ];
+        let response = json!({"data":{"r0":{"i1":{
+            "state": "OPEN", "assignees": {"nodes": []},
+            "closedByPullRequestsReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": false}, "nodes": [{
+                "author": {"login": APPLICANT, "__typename": "User"},
+                "createdAt": applied_at, "body": "has applied to work on this issue"
+            }]}
+        }}}});
+        let fake = FakeGitHub::new(gets, vec![response]);
+        app.gateway = Arc::new(Gateway::with_transport(3, HostPolicy::default(), fake).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.engine_config.max_requests = 3;
+        let report = app
+            .snapshot(
+                "stellar",
+                id,
+                args::WaveSelector::Number(7),
+                Some(APPLICANT),
+            )
+            .unwrap();
+        assert_eq!(app.gateway.metrics().requests, 3);
+        assert_eq!(report.data["application"]["applied_at"], json!(applied_at));
+        let as_of: DateTime<Utc> =
+            serde_json::from_value(report.data["github_as_of"].clone()).unwrap();
+        assert!(as_of >= applied_at, "{as_of} predates {applied_at}");
+    }
+
+    #[test]
     fn a_graphql_check_reports_applicants_and_where_wave_lags() {
         let config = Config::default();
         let mut app = app_without_budget(&config, Some("fixture-token"));
