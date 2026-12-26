@@ -8,6 +8,7 @@ mod inspect;
 mod links;
 mod render;
 mod repo_health;
+mod snapshot;
 mod triage;
 
 use anyhow::{anyhow, Context, Result};
@@ -323,6 +324,11 @@ impl<'a> App<'a> {
                 }
                 Ok(report)
             }
+            Command::Issue(IssueCommand::Snapshot {
+                reference,
+                wave,
+                user,
+            }) => self.snapshot(program, reference, *wave, user.as_deref()),
             Command::Watch(command) => self.watch(program, command),
             Command::Applied(args) => self.applied(program, args),
             _ => unreachable!("local commands are handled before opening the engine"),
@@ -418,26 +424,7 @@ impl<'a> App<'a> {
             .transpose()?;
         filter.applicants_wave = selected
             .as_ref()
-            .map(|selection| {
-                let wave = &selection.wave;
-                let number = wave["waveNumber"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .context("the wave has no valid number")?;
-                let since =
-                    wave_time(&wave["startDate"]).context("the wave has no valid start date")?;
-                let until =
-                    wave_time(&wave["endDate"]).context("the wave has no valid end date")?;
-                anyhow::ensure!(since < until, "the wave must end after it starts");
-                if since > self.now {
-                    return Err(usage(anyhow!("wave {number} has not started yet")));
-                }
-                Ok(ApplicantWave {
-                    number,
-                    since,
-                    until,
-                })
-            })
+            .map(|selection| selection.applicant_window(self.now))
             .transpose()?;
         // The pages of a verified listing are cut from the issues GitHub
         // leaves, so it reads the whole matching set like --all does.
@@ -2437,6 +2424,54 @@ mod tests {
                 body: serde_json::to_vec(&body).unwrap(),
             })
         }
+    }
+
+    #[test]
+    fn snapshot_dates_fresh_github_evidence_after_wave_lookup() {
+        let config = Config::default();
+        let mut app = app_without_budget(&config, Some("fixture-token"));
+        // Simulate a comment posted while the command was resolving the wave.
+        let applied_at = Utc::now() - TimeDelta::seconds(10);
+        app.now = applied_at - TimeDelta::seconds(10);
+        let mut issue = wave_issue(1);
+        let id = "a20c6508-701d-44b4-af3b-8f2055cd58de";
+        issue["id"] = json!(id);
+        app.store.upsert_issue(&issue, app.now).unwrap();
+        let gets = vec![
+            (WAVE_PROGRAM, json!({"id": "program-id", "slug": "stellar"})),
+            (
+                "https://wave-api.drips.network/api/wave-programs/program-id/waves",
+                wave_page(vec![json!({"id": "wave-7", "waveNumber": 7,
+                    "startDate": app.now - TimeDelta::hours(1),
+                    "endDate": app.now + TimeDelta::hours(1)})]),
+            ),
+        ];
+        let response = json!({"data":{"r0":{"i1":{
+            "state": "OPEN", "assignees": {"nodes": []},
+            "closedByPullRequestsReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            "timelineItems": {"pageInfo": {"hasPreviousPage": false}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": false}, "nodes": [{
+                "author": {"login": APPLICANT, "__typename": "User"},
+                "createdAt": applied_at, "body": "has applied to work on this issue"
+            }]}
+        }}}});
+        let fake = FakeGitHub::new(gets, vec![response]);
+        app.gateway = Arc::new(Gateway::with_transport(3, HostPolicy::default(), fake).unwrap());
+        app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
+        app.engine_config.max_requests = 3;
+        let report = app
+            .snapshot(
+                "stellar",
+                id,
+                args::WaveSelector::Number(7),
+                Some(APPLICANT),
+            )
+            .unwrap();
+        assert_eq!(app.gateway.metrics().requests, 3);
+        assert_eq!(report.data["application"]["applied_at"], json!(applied_at));
+        let as_of: DateTime<Utc> =
+            serde_json::from_value(report.data["github_as_of"].clone()).unwrap();
+        assert!(as_of >= applied_at, "{as_of} predates {applied_at}");
     }
 
     #[test]

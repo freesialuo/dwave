@@ -9,9 +9,11 @@ mod timeline;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Number, Value};
 use wave_core::{
+    applications::ApplicantWave,
     applied::{
         applicant_login, cached_comment_check, cancelled, parse_since, slot, status, summarize,
         summarize_slots, validate_login, Application, AppliedClient, AppliedList, ChangeScan,
@@ -155,11 +157,33 @@ pub(crate) struct SelectedWave {
     pub(crate) resolved: Refresh<Value>,
     pub(crate) program_id: String,
     pub(crate) wave: Value,
+    pub(crate) schedule_as_of: Option<DateTime<Utc>>,
     pub(crate) fallback: Option<WaveLookup>,
 }
 
+impl SelectedWave {
+    pub(crate) fn applicant_window(&self, now: DateTime<Utc>) -> Result<ApplicantWave> {
+        let number = self.wave["waveNumber"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("the wave has no valid number")?;
+        let since =
+            wave_time(&self.wave["startDate"]).context("the wave has no valid start date")?;
+        let until = wave_time(&self.wave["endDate"]).context("the wave has no valid end date")?;
+        anyhow::ensure!(since < until, "the wave must end after it starts");
+        if since > now {
+            return Err(usage(anyhow!("wave {number} has not started yet")));
+        }
+        Ok(ApplicantWave {
+            number,
+            since,
+            until,
+        })
+    }
+}
+
 impl App<'_> {
-    fn applied_client(&self) -> Result<AppliedClient> {
+    pub(crate) fn applied_client(&self) -> Result<AppliedClient> {
         let gateway = std::sync::Arc::clone(&self.gateway);
         let ttl = parse_duration(&self.config.github_ttl)?;
         Ok(match &self.github_token {
@@ -618,6 +642,7 @@ impl App<'_> {
             resolved,
             program_id,
             wave: selected,
+            schedule_as_of: waves.as_of,
             fallback,
         })
     }

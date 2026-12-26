@@ -201,13 +201,6 @@ impl GhIssueStatus {
         }
     }
 
-    fn project_wave(&mut self, wave: Option<ApplicantWave>, events: &applications::Events) {
-        if let (Some(wave), Some(all)) = (wave, &self.applications) {
-            self.wave_applications =
-                Some(Box::new(applications::in_wave(events, wave, all.truncated)));
-        }
-    }
-
     /// Derives availability for an issue of `repo` (`owner/name`).
     pub fn new(
         repo: &str,
@@ -543,6 +536,13 @@ pub struct GitHubResult {
     pub as_of: Option<DateTime<Utc>>,
     pub warnings: Vec<String>,
     pub partial: bool,
+    /// The selected login's earliest visible comment in the requested wave.
+    /// Only filled by a single-issue application read.
+    #[serde(skip)]
+    pub selected_application_at: Option<DateTime<Utc>>,
+    /// A cached observation answered after the refresh stopped.
+    #[serde(skip)]
+    pub cached_fallback: bool,
     /// The check itself succeeded and what it read leaves the verdict
     /// open, which is the only reason the result is partial: the facts in
     /// `status` are GitHub's as of `as_of`.
@@ -557,6 +557,22 @@ pub struct GitHubResult {
 }
 
 impl GitHubResult {
+    fn project_wave(&mut self, read: StatusRead<'_>, events: &applications::Events) {
+        let (Some(wave), Some(status)) = (read.wave, self.status.as_mut()) else {
+            return;
+        };
+        if let Some(all) = &status.applications {
+            status.wave_applications =
+                Some(Box::new(applications::in_wave(events, wave, all.truncated)));
+            if let Some(login) = read.selected_login {
+                self.selected_application_at = applications::wave_events(events, wave)
+                    .filter(|(_, applicant)| applicant.eq_ignore_ascii_case(login))
+                    .map(|(at, _)| at)
+                    .min();
+            }
+        }
+    }
+
     fn warn(&mut self, warning: String) {
         if !self.warnings.contains(&warning) {
             self.warnings.push(warning);
@@ -707,18 +723,20 @@ struct RestRead {
 
 /// Coverage required of both cached and newly fetched GitHub observations.
 #[derive(Clone, Copy)]
-struct StatusRead {
+struct StatusRead<'a> {
     now: DateTime<Utc>,
     applicants: bool,
     wave: Option<ApplicantWave>,
+    selected_login: Option<&'a str>,
 }
 
-impl StatusRead {
+impl StatusRead<'_> {
     fn ordinary(now: DateTime<Utc>) -> Self {
         Self {
             now,
             applicants: false,
             wave: None,
+            selected_login: None,
         }
     }
 
@@ -734,6 +752,7 @@ impl StatusRead {
             now,
             applicants: true,
             wave,
+            selected_login: None,
         })
     }
 
@@ -884,12 +903,32 @@ impl GitHubClient {
         )
     }
 
+    /// Read one issue's pull requests and wave applications, including the
+    /// first visible application timestamp for one login in that same read.
+    pub fn issue_for_wave(
+        &self,
+        store: &Store,
+        issue: Option<(String, u64)>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        wave: ApplicantWave,
+        login: &str,
+    ) -> Result<(GitHubResult, bool)> {
+        let mut read = StatusRead::applicants(now, Some(wave))?;
+        read.selected_login = Some(login);
+        let batch = self.check_page(store, &[issue], freshness, read, None)?;
+        Ok((
+            batch.results.into_iter().next().unwrap_or_default(),
+            batch.budget_exhausted,
+        ))
+    }
+
     fn check_page(
         &self,
         store: &Store,
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
-        read: StatusRead,
+        read: StatusRead<'_>,
         mut page: Option<(usize, PageMatch)>,
     ) -> Result<StatusBatch> {
         let now = read.now;
@@ -1166,7 +1205,7 @@ impl GitHubClient {
         store: &Store,
         issues: &[Option<(String, u64)>],
         freshness: Freshness,
-        read: StatusRead,
+        read: StatusRead<'_>,
     ) -> Result<Pending> {
         let mut keys = BTreeSet::new();
         let mut pending = Pending {
@@ -1199,7 +1238,7 @@ impl GitHubClient {
         token: &str,
         chunk: &[(String, String, u64, Vec<usize>)],
         slots: &mut [Option<GitHubResult>],
-        read: StatusRead,
+        read: StatusRead<'_>,
         batch: &mut StatusBatch,
     ) -> Result<()> {
         let now = read.now;
@@ -1522,7 +1561,7 @@ impl GitHubClient {
         repo: &str,
         number: u64,
         freshness: Freshness,
-        check: StatusRead,
+        check: StatusRead<'_>,
     ) -> Result<(GitHubResult, Option<IssueFacts>)> {
         let now = check.now;
         let mut result = GitHubResult::default();
@@ -1600,16 +1639,11 @@ impl GitHubClient {
         };
         let evidence = std::mem::take(&mut links.applied);
         let (prs, listed) = links.finish();
-        let mut status = GhIssueStatus {
+        let status = GhIssueStatus {
             applications: Some(Box::new(evidence.summary())),
             ..GhIssueStatus::derive(repo, state, assignees, prs, Some(listed), false)
         };
-        if !result.partial && result.as_of.is_some_and(|at| check.covers(at)) {
-            status.project_wave(check.wave, &evidence.events);
-        }
-        if let Some(facts) = &mut facts {
-            facts.application_events = Some(evidence.events);
-        }
+        let can_project = !result.partial && result.as_of.is_some_and(|at| check.covers(at));
         // REST does not say whether a cross-reference closes the issue, so
         // an open pull request elsewhere leaves the answer open.
         if let Some(doubt) = status.doubt(repo, number) {
@@ -1618,6 +1652,12 @@ impl GitHubClient {
             result.warn(doubt);
         }
         result.status = Some(status);
+        if can_project {
+            result.project_wave(check, &evidence.events);
+        }
+        if let Some(facts) = &mut facts {
+            facts.application_events = Some(evidence.events);
+        }
         Ok((result.without_unverified_verdict(), facts))
     }
 
@@ -2151,7 +2191,7 @@ struct CachedStatus {
 impl CachedStatus {
     /// Refresh statuses that lack an applicant projection or predate the
     /// coverage check. A known bounded read keeps the normal TTL.
-    fn fresh_at(&self, read: StatusRead) -> Option<DateTime<Utc>> {
+    fn fresh_at(&self, read: StatusRead<'_>) -> Option<DateTime<Utc>> {
         if let Some(status) = self.status.as_ref().filter(|_| read.applicants) {
             if !self.applicants_checked || status.applications.is_none() {
                 return None;
@@ -2210,16 +2250,18 @@ impl CachedStatus {
         result.without_unverified_verdict()
     }
 
-    fn result_for(&self, repo: &str, number: u64, read: StatusRead) -> GitHubResult {
+    fn result_for(&self, repo: &str, number: u64, read: StatusRead<'_>) -> GitHubResult {
         let mut result = self.result(repo, number);
         if read.applicants && !self.applicants_checked {
             if let Some(found) = result.status.as_mut().and_then(|s| s.applications.as_mut()) {
                 found.truncated = true;
             }
-        } else if self.fresh_at(read).is_some() {
-            if let (Some(status), Some(events)) = (&mut result.status, &self.application_events) {
-                status.project_wave(read.wave, events);
-            }
+        } else if let Some(events) = self
+            .application_events
+            .as_ref()
+            .filter(|_| self.fresh_at(read).is_some())
+        {
+            result.project_wave(read, events);
         }
         result
     }
@@ -2234,9 +2276,10 @@ impl CachedStatus {
         repo: &str,
         number: u64,
         reasons: Vec<String>,
-        read: StatusRead,
+        read: StatusRead<'_>,
     ) -> GitHubResult {
         let mut result = self.result_for(repo, number, read);
+        result.cached_fallback = true;
         let own = std::mem::replace(&mut result.warnings, reasons);
         result.warn(CACHED_AFTER_STOP.into());
         for warning in own {

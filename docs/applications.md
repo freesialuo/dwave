@@ -16,6 +16,22 @@ dwave applied --wave 3 --reconcile --json
 
 For automation, handle exit 10 before treating a nonzero exit as an error (see [Exit codes](json-output.md#exit-codes)). Inspect `meta.partial` on every run. Ordinary `applied` listings and reconciliation leave the changes baseline alone. Between rounds `--wave current` is a usage error (exit 2) because no wave is active, so pass a wave number instead; `--activity` also rejects a wave that has not started yet.
 
+## Save an issue snapshot
+
+Save one observation before you apply and another afterwards. Use the same wave number in both captures and give each export its own filename. `dwave waves --current` shows the active number. Replace the example issue, wave, login and date.
+
+```sh
+dwave issue snapshot 'org/project#42' --wave 7 --user example-user --fresh --json > issue-42-2026-12-26-before.json
+# Apply through Drips Wave.
+dwave issue snapshot 'org/project#42' --wave 7 --user example-user --fresh --json > issue-42-2026-12-26-after.json
+```
+
+Each `dwave/v1` export records the program, wave window, issue IDs and links, weighted points, and selected login. `observed_at` dates the export. `wave_as_of` dates the Wave issue, `wave_program_as_of` and `wave_schedule_as_of` date the window sources, and `github_as_of` dates the GitHub evidence. `applied_at` comes from the earliest visible in-wave application comment for that login. The wave starts at `since` and ends just before `until`. You can also use `--wave current` for a single capture and omit `--user` to select the GitHub token's login or the last cached login.
+
+`applicants.visible_count` counts distinct visible applicants in the selected wave. `application.visible_position` is one-based among those applicants as ordered by their first visible in-wave application. Equal comment timestamps use the existing applicant list's login sort order. That order cannot establish which tied applicant came first. `application.status` is `visible`, `absent` when the complete read has no in-wave comment from that account, or `unknown` when the evidence cannot establish absence. A truncated history yields a lower-bound count and may omit earlier applicants. A later missing comment only describes visibility at the later read. It cannot establish that anyone withdrew.
+
+`pull_requests.links` records GitHub PR URLs with `state` and `closes` (whether the PR closes the issue, or `null` when unknown). `issue.wave_pr_url` records a PR URL supplied by Wave when available. Check `meta.partial`, `meta.warnings` and the evidence times before interpreting either capture. `--offline` makes zero requests and can produce a partial export from the available cache. An unresolved program, wave, or Wave issue stops the capture with an error. `--max-requests` applies to the Wave and GitHub reads. The export omits comment text, credentials and local paths.
+
 ## Your applications
 
 The Wave API exposes no applications, but Drips posts a comment from your GitHub account (`@you has applied to work on this issue …`) on every issue you apply to. `dwave applied` finds them with a GitHub search (`commenter:LOGIN "has applied to work on this issue" in:comments is:issue`, 1 request per 100 issues, at most 1,000 results), then reads each issue's comments to date the application and to drop issues you only commented on (with a token, 1 GraphQL request per 100 issues, reading each issue's first 100 comments; without one, up to 3 REST requests per issue, reading up to 300 comments). The login is the GitHub token's (`GET /user`, 1 request, cached); without a token, the last login cached is used even online, so check `meta.applications.login`. Pass `--user LOGIN` to look up someone without a token (unauthenticated search allows 10 searches a minute). Every request counts against `--max-requests`.

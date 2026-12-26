@@ -556,6 +556,19 @@ pub enum IssueCommand {
         #[arg(long)]
         github: bool,
     },
+    /// Capture visible applicants and linked pull requests for one issue and wave.
+    Snapshot {
+        /// Wave UUID, OWNER/REPO#N, or GitHub issue URL.
+        reference: String,
+
+        /// Application window by wave number or the active wave.
+        #[arg(long, value_name = "N|current", value_parser = wave_arg)]
+        wave: WaveSelector,
+
+        /// GitHub login to look for [default: the login of the GitHub token].
+        #[arg(long, value_name = "LOGIN")]
+        user: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
