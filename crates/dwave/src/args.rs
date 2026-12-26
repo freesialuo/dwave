@@ -194,6 +194,15 @@ pub struct AppliedArgs {
     #[arg(long, requires = "wave", conflicts_with = "changes")]
     pub reconcile: bool,
 
+    /// Show application counts and points by repository, organization and wave.
+    #[arg(long, requires = "wave", conflicts_with_all = ["changes", "reconcile"])]
+    pub summary: bool,
+
+    /// Show visible applicants and GitHub assignment events during the wave.
+    /// Uncached issue histories require a GitHub token.
+    #[arg(long, requires = "wave", conflicts_with_all = ["changes", "reconcile", "summary"])]
+    pub timeline: bool,
+
     /// GitHub login to look for [default: the login of the GitHub token].
     /// Without a token the search runs unauthenticated (10 searches/minute).
     #[arg(long, value_name = "LOGIN")]

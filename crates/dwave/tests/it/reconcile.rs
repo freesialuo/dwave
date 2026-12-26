@@ -73,9 +73,20 @@ impl Fixture {
         fetched_at: DateTime<Utc>,
         date: Option<&str>,
     ) {
+        self.add_in(REPO, number, fields, fetched_at, date);
+    }
+
+    fn add_in(
+        &mut self,
+        repo: &str,
+        number: u64,
+        fields: Value,
+        fetched_at: DateTime<Utc>,
+        date: Option<&str>,
+    ) {
         let state = fields["state"].as_str().unwrap_or("open");
         self.apps.push(Application {
-            repo: REPO.into(),
+            repo: repo.into(),
             number,
             title: format!("Issue {number}"),
             state: state.into(),
@@ -85,12 +96,12 @@ impl Fixture {
             applied_at: None,
         });
         if let Some(date) = date {
-            self.comment(number, date);
+            self.comment_in(repo, number, date);
         }
         if !fields.is_null() {
             let mut issue = json!({
-                "id": format!("issue-{number}"), "waveProgramId": "demo-id",
-                "gitHubIssueNumber": number, "repo": {"gitHubRepoFullName": REPO},
+                "id": format!("{repo}-{number}"), "waveProgramId": "demo-id",
+                "gitHubIssueNumber": number, "repo": {"gitHubRepoFullName": repo},
                 "assignedApplicant": USER, "state": state, "points": 100
             });
             issue
@@ -101,11 +112,11 @@ impl Fixture {
         }
     }
 
-    fn comment(&self, number: u64, date: &str) {
+    fn comment_in(&self, repo: &str, number: u64, date: &str) {
         cache_comment_check(
             &self.store,
             USER,
-            REPO,
+            repo,
             number,
             Some(date.parse().unwrap()),
             Utc::now(),
@@ -575,4 +586,134 @@ fn saved_reports_must_be_complete_and_share_one_scope() {
         .diff(&[], 0)
         .1
         .contains("Pass the older report first"));
+}
+
+#[test]
+fn summary_groups_distinct_issues_and_separates_awards_from_estimates() {
+    let mut f = Fixture::new();
+    let now = Utc::now();
+    let mut add = |repo, number, login: Option<&str>, fields| {
+        f.add_in(repo, number, fields, now, Some("2024-05-02T00:00:00Z"));
+        f.apps.last_mut().unwrap().assignees = login.into_iter().map(String::from).collect();
+    };
+    add(
+        "Team/B",
+        1,
+        Some(USER),
+        json!({"state":"closed","pointsEarned":2.5}),
+    );
+    add(
+        "TEAM/a",
+        2,
+        None,
+        json!({"assignedApplicant":null, "pointsMultiplier":2}),
+    );
+    add(
+        "team/A",
+        1,
+        Some("other"),
+        json!({"assignedApplicant":"other"}),
+    );
+    add(
+        "team/b",
+        2,
+        Some(USER),
+        json!({"completedAt":"2024-05-04T00:00:00Z"}),
+    );
+    add("Else/C", 1, Some(USER), json!({"pointsEarned":0}));
+    add(
+        "else/C",
+        2,
+        Some("other"),
+        json!({"assignedApplicant":"other","pointsEarned":500}),
+    );
+    add(
+        "else/C",
+        3,
+        None,
+        json!({"assignedApplicant":{"id":"unknown"}}),
+    );
+    add(
+        "Team/B",
+        3,
+        Some(USER),
+        json!({"points":11,"pointsMultiplier":3}),
+    );
+    let mut duplicate = f.apps[0].clone();
+    duplicate.repo = "team/b".into();
+    f.apps.push(duplicate);
+    f.search(now);
+    let run = |format| f.run(&["--wave", "7", "--summary", format], 0);
+    let report: Value = serde_json::from_str(&run("--json")).unwrap();
+    let meta = &report["meta"];
+    assert_eq!(meta["requests"], 0);
+    assert_eq!(meta["partial"], false);
+    assert_eq!(meta["applications"]["login"], USER);
+    assert_eq!(meta["applications"]["wave_number"], 7);
+    let rows = report["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["repo"], "else/c");
+    assert_eq!(rows[0]["points"]["earned"], 0);
+    assert_eq!(rows[1]["level"], "organization");
+    assert_eq!(rows[1]["org"], "else");
+    assert_eq!(rows[1]["uncertain"], 1);
+    assert_eq!(rows[2]["repo"], "team/a");
+    assert_eq!(rows[2]["waiting"], 1);
+    assert_eq!(rows[2]["assigned_elsewhere"], 1);
+    assert!(rows[2]["points"]["earned"].is_null());
+    assert_eq!(rows[3]["repo"], "team/b");
+    assert_eq!(rows[3]["assigned"], 3);
+    assert_eq!(rows[4]["org"], "team");
+    assert_eq!(rows[4]["applications"], 5);
+    let total = &rows[5];
+    assert_eq!(total["level"], "wave");
+    assert_eq!(total["applications"], 8);
+    assert_eq!(total["assigned"], 4);
+    assert_eq!(total["assigned_elsewhere"], 2);
+    assert_eq!(total["waiting"], 1);
+    assert_eq!(total["awarded"], 2);
+    assert_eq!(total["completed_unconfirmed"], 1);
+    assert_eq!(total["uncertain"], 1);
+    assert_eq!(total["points"]["earned"], 2.5);
+    assert_eq!(total["points"]["assigned"]["weighted_points"], 33);
+    assert_eq!(total["points"]["pending"]["weighted_points"], 200);
+    let lines: Vec<Value> = run("--ndjson")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["data"][0].clone())
+        .collect();
+    assert_eq!(&lines, rows);
+    let text = f.run(&["--wave", "7", "--summary"], 0);
+    for expected in [USER, "Wave 7", "team/a", "team/b", "2.5", "200", "33"] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn summary_keeps_empty_and_partial_wave_totals() {
+    let mut f = Fixture::new();
+    let summary = |f: &Fixture| {
+        serde_json::from_str::<Value>(&f.run(&["--wave", "7", "--summary", "--json"], 0)).unwrap()
+    };
+    f.search(Utc::now());
+    let empty = summary(&f);
+    assert_eq!(empty["data"].as_array().unwrap().len(), 1);
+    assert_eq!(empty["data"][0]["applications"], 0);
+    assert!(empty["data"][0]["points"]["earned"].is_null());
+    f.add(1, Value::Null);
+    f.add(2, json!({"pointsEarned":0}));
+    f.search(Utc::now());
+    let partial = summary(&f);
+    let reconciliation = f.report();
+    assert_eq!(partial["meta"]["partial"], true);
+    assert_eq!(
+        partial["meta"]["warnings"],
+        reconciliation["meta"]["warnings"]
+    );
+    assert_eq!(partial["meta"]["requests"], 0);
+    assert_eq!(partial["data"][2]["points"]["earned"], 0);
+    assert_eq!(partial["data"][2]["uncertain"], 1);
+    f.run(&["--summary"], 2);
+    for other in ["--changes", "--reconcile", "--timeline"] {
+        f.run(&["--summary", "--wave", "7", other], 2);
+    }
 }

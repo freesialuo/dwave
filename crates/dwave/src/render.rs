@@ -52,6 +52,8 @@ pub enum View {
     /// `dwave applied`: one row per application.
     Applied,
     ApplicationChanges,
+    ApplicationTimeline,
+    ApplicationSummary,
     Activity,
     Inspect,
     Triage,
@@ -865,6 +867,8 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             Ok(())
         }
         View::Applied => applied(out, report, color),
+        View::ApplicationTimeline => application_timeline(out, report, rows),
+        View::ApplicationSummary => application_summary(out, report, rows),
         View::Activity => activity(out, report),
         View::Inspect => crate::inspect::human(out, report),
         View::Triage => crate::triage::human(out, report),
@@ -1059,6 +1063,115 @@ fn activity(out: &mut impl Write, report: &Report) -> io::Result<()> {
         cell(&data["oldest_observation_at"]),
         cell(&data["observed_at"])
     )
+}
+
+fn application_summary(out: &mut impl Write, report: &Report, rows: &[Value]) -> io::Result<()> {
+    let scope = report.meta.applications.as_ref().unwrap_or(&Value::Null);
+    writeln!(
+        out,
+        "Wave {} · applications for {}",
+        cell(&scope["wave_number"]),
+        cell(&scope["login"])
+    )?;
+    let width = name_width(rows.iter().map(|row| &row["repo"]), 16)
+        .max(name_width(rows.iter().map(|row| &row["org"]), 0) + 6);
+    writeln!(
+        out,
+        "{:<width$} APPS WAIT MINE OTHER DONE AWARDS  ?  EARNED  ASSIGNED-W  PENDING-W",
+        "SCOPE"
+    )?;
+    for row in rows {
+        let name = match row["level"].as_str() {
+            Some("repository") => cell(&row["repo"]),
+            Some("organization") => format!("{} total", cell(&row["org"])),
+            _ => "Wave total".into(),
+        };
+        let points = &row["points"];
+        writeln!(
+            out,
+            "{name:<width$} {:>4} {:>4} {:>4} {:>5} {:>4} {:>6} {:>2} {:>7} {:>11} {:>10}",
+            cell(&row["applications"]),
+            cell(&row["waiting"]),
+            cell(&row["assigned"]),
+            cell(&row["assigned_elsewhere"]),
+            cell(&row["completed_unconfirmed"]),
+            cell(&row["awarded"]),
+            cell(&row["uncertain"]),
+            cell(&points["earned"]),
+            cell(&points["assigned"]["weighted_points"]),
+            cell(&points["pending"]["weighted_points"])
+        )?;
+    }
+    writeln!(out, "MINE includes DONE (awaiting confirmation) and AWARDS. ? marks uncertain cases. -W shows weighted estimates.")
+}
+
+fn application_timeline(out: &mut impl Write, report: &Report, rows: &[Value]) -> io::Result<()> {
+    let scope = report.meta.applications.as_ref().unwrap_or(&Value::Null);
+    writeln!(
+        out,
+        "Wave {} · application timeline for {}",
+        cell(&scope["wave_number"]),
+        cell(&scope["login"])
+    )?;
+    if rows.is_empty() {
+        writeln!(out, "No dated applications found")?;
+    }
+    for row in rows {
+        writeln!(
+            out,
+            "{}#{}  {}{}",
+            cell(&row["repo"]),
+            cell(&row["number"]),
+            cell(&row["issue_url"]),
+            if row["partial"] == true {
+                "  (incomplete history)"
+            } else {
+                ""
+            }
+        )?;
+        writeln!(
+            out,
+            "  Applied {} · wave end {} · current {}",
+            cell(&row["applied_at"]),
+            cell(&row["wave_end_assignees"]),
+            cell(&row["current_assignees"])
+        )?;
+        let mut entries: Vec<_> = ["applications", "events"]
+            .iter()
+            .flat_map(|key| row[*key].as_array().into_iter().flatten())
+            .collect();
+        entries.sort_by_key(|entry| wave_time(&entry["at"]));
+        for entry in entries {
+            write!(out, "  {}  ", cell(&entry["at"]))?;
+            if let Some(kind) = entry["kind"].as_str() {
+                write!(
+                    out,
+                    "{} {} by {}",
+                    clean(kind),
+                    cell(&entry["assignee"]),
+                    cell(&entry["actor"])
+                )?;
+                if kind == "assigned" {
+                    write!(
+                        out,
+                        " · applicants {} · your position {} · assignee position {}",
+                        cell(&entry["visible_applicant_count"]),
+                        cell(&entry["selected_user_position"]),
+                        cell(&entry["assignee_position"])
+                    )?;
+                }
+            } else {
+                write!(
+                    out,
+                    "{} applied  {}",
+                    cell(&entry["login"]),
+                    cell(&entry["url"])
+                )?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
 }
 
 fn reconcile(out: &mut impl Write, report: &Report, rows: &[Value]) -> io::Result<()> {
