@@ -105,6 +105,43 @@ If a previous application disappears, remaining capacity becomes unknown. Retry 
 
 `dwave applied --wave current --changes --github` also checks PRs using the issue status cache, shared request budget and GitHub batching. The first usable read for each issue records its existing links. A truncated issue does not block comparison on other issues. Later events include `pr_linked`, `pr_relation_changed` and `pr_state_changed`, with the issue's `repo` and `number`, PR `url`, `relation` (closing, mention or unknown), `state`, `from` and `to`. A mention or merge alone cannot confirm resolution or an award. Missing links do not establish removal. See `meta.applications.changes.github` for `checked`, `unknown`, `truncated`, `seeded` and `complete`. Incomplete PR coverage can make the run partial even when slot estimates are known.
 
+## Assignment history
+
+```sh
+dwave applied --program stellar --wave 7 --timeline --user example-user --json
+```
+
+This report reads the selected account's GitHub search and the same batched histories as repository activity. It needs a token for uncached histories (up to 100 issues per repository request). Each row covers one issue with a dated application by the selected login during the wave. A repeat application in the wave counts even if an earlier comment predates it. The window includes the start and excludes the end.
+
+- `repo`, `number`, `issue_url` and `applied_at` identify the issue and the selected account's first visible application in the window. `applications` lists visible application comments by `login`, GitHub time `at` and evidence `url` without comment text.
+- `events` records each assignment and removal with `kind`, `at`, `actor` and `assignee` when known. For assignments, `visible_applicant_count` counts distinct logins, ignoring case, whose first visible in-wave comment strictly precedes the event. `selected_user_position` and `assignee_position` start at 1. A later comment cannot change an earlier pool. Tied first comments, missing evidence and truncated comment histories can leave a position null.
+- `wave_end_assignees` replays the assignment history, including carryovers, up to the end boundary. It is null until a complete history covers that boundary. `current_assignees` comes from the issue observation or, when unavailable, a verified search result. `current_assignees_at` dates that read. An empty list means no supported assignees. Null means unknown.
+- `observed_at` dates the history read. GitHub supplies at most the last 100 assignment events and 20 comments. Inspect `timeline_complete`, `applications_complete` and `partial` on each issue. Counts can be lower bounds. A cached application date can keep a row visible when its history is inaccessible. Search hits without enough evidence to date an application are omitted with a warning when coverage is incomplete. Refresh older activity caches with `--fresh`. Deleted comments and search lag can hide applications.
+
+## Repository and organization totals
+
+```sh
+dwave applied --program stellar --wave 7 --summary
+```
+
+This report uses the same reads and award checks as `--reconcile`. Rows are ordered by lower-case owner and repository, followed by each owner's subtotal and a final wave total even for an empty wave. In JSON and NDJSON, choose one `level` (`repository`, `organization` or `wave`) before adding rows. `repo` and `org` are null where inapplicable.
+
+| Field | Meaning |
+|---|---|
+| `applications` | Distinct repository and issue number pairs in the application list, including uncertain hits |
+| `waiting` | Waiting for a decision under the slot rules. Open issues assigned elsewhere are excluded |
+| `assigned` | Assignments to the selected account including completed work |
+| `assigned_elsewhere` | Assignment evidence identifies another account |
+| `completed_unconfirmed` | Wave shows completion for this account without a confirmed award |
+| `awarded` | Confirmed awards for the account, including zero |
+| `uncertain` | Missing or conflicting assignment evidence, or unresolved outcomes beyond waiting and assignment elsewhere |
+| `points.earned` | Sum of confirmed awards. Zero is preserved and no known amounts yields null |
+| `points.assigned`, `points.pending` | Separate open-work estimates with base `points` and `weighted_points`. The table shows the weighted estimates |
+
+Counts overlap. For example, a confirmed award counts in both `assigned` and `awarded`. A conflicting GitHub assignment can remain uncertain even when Wave confirms who earned the award.
+
+Both reports accept a wave number or `current`. Each uses the usual `dwave/v1` envelope with `meta.applications.login`, `wave_number` and `window`. NDJSON emits one envelope per row or a single empty array for an empty timeline. Neither report advances the `--changes` baseline. Read `meta.partial` and `meta.warnings` even on exit 0, especially with `--offline` or a tight `--max-requests` cap.
+
 ## Checking a wave's awards
 
 `dwave applied --wave 3 --reconcile` (or `--wave current`) uses the selected wave's application window and existing points attribution. Each application gets `reconciliation`, `reconciliation_reason`, and available issue and PR evidence (`evidence_url`, `pr_url`). `meta.applications.reconciliation` reports the wave number, counts by category and total confirmed `points_earned` (null if unknown).

@@ -224,7 +224,7 @@ impl GitHubClient {
             window.clone(),
             freshness,
             now,
-            Some(&mut observations),
+            activity::Projection::Triage(&mut observations),
         )?;
         let remaining = window.end - now;
         let soon =

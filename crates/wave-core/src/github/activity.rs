@@ -7,6 +7,12 @@ use std::ops::Range;
 use super::*;
 use crate::gateway::Fetched;
 
+mod timeline;
+pub use timeline::{
+    ApplicationTimeline, ApplicationTimelineBatch, ApplicationTimelineEvent, VisibleApplication,
+};
+use timeline::{TimelineEvidence, TimelineProjection};
+
 /// Triage queries GitHub may fail in a row before the check stops. One bad
 /// issue in a full batch never causes that many.
 const MAX_FAILED_QUERIES: usize = 8;
@@ -41,9 +47,9 @@ pub struct ActivityBatch {
     pub warnings: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Kind {
+pub enum AssignmentKind {
     Assigned,
     Unassigned,
 }
@@ -51,8 +57,10 @@ enum Kind {
 #[derive(Deserialize, Serialize)]
 struct Event {
     at: DateTime<Utc>,
-    kind: Kind,
+    kind: AssignmentKind,
     login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<String>,
 }
 
 /// Keep timestamps, not comment text. Wave filtering happens at read time
@@ -63,6 +71,8 @@ pub(crate) struct History {
     events_truncated: bool,
     applications: Vec<DateTime<Utc>>,
     applications_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeline_evidence: Option<TimelineEvidence>,
     // Only triage requests this projection. A legacy activity record can
     // still answer the historical part of an offline triage report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +83,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    fn parse(repo: &str, node: &Value) -> Option<Self> {
+    fn parse(repo: &str, number: u64, node: &Value) -> Option<Self> {
         let timeline = &node["timelineItems"];
         let comments = &node["comments"];
         let incomplete = |connection: &Value| connection["pageInfo"]["hasPreviousPage"] != false;
@@ -81,8 +91,8 @@ impl History {
         let mut events = Vec::new();
         for event in timeline["nodes"].as_array()? {
             let kind = match event["__typename"].as_str() {
-                Some("AssignedEvent") => Kind::Assigned,
-                Some("UnassignedEvent") => Kind::Unassigned,
+                Some("AssignedEvent") => AssignmentKind::Assigned,
+                Some("UnassignedEvent") => AssignmentKind::Unassigned,
                 _ => {
                     events_truncated = true;
                     continue;
@@ -92,26 +102,37 @@ impl History {
                 events_truncated = true;
                 continue;
             };
-            let login = event["assignee"]["login"]
-                .as_str()
-                .filter(|login| !login.trim().is_empty())
-                .map(str::to_ascii_lowercase);
+            let login = timeline::login(&event["assignee"]);
+            let actor = timeline::login(&event["actor"]);
             events_truncated |= login.is_none();
-            events.push(Event { at, kind, login });
+            events.push(Event {
+                at,
+                kind,
+                login,
+                actor,
+            });
         }
         // Stable order preserves GitHub's order for events in the same second.
         events.sort_by_key(|event| event.at);
 
         let mut applications_truncated = incomplete(comments) || !comments["nodes"].is_array();
         let mut applications = Vec::new();
+        let mut visible = Vec::new();
         for node in comments["nodes"].as_array().into_iter().flatten() {
             let Some(comment) = graphql_comment(node) else {
                 applications_truncated = true;
                 continue;
             };
-            if applications::applicant(&comment).is_some() {
+            if let Some(login) = applications::applicant(&comment) {
                 match comment.created_at {
-                    Some(at) => applications.push(at),
+                    Some(at) => {
+                        applications.push(at);
+                        visible.push(VisibleApplication {
+                            login: login.to_ascii_lowercase(),
+                            at,
+                            url: timeline::comment_url(repo, number, &node["url"]),
+                        });
+                    }
                     None => applications_truncated = true,
                 }
             } else if applications::unidentified_applicant(&comment) {
@@ -123,6 +144,7 @@ impl History {
             events_truncated,
             applications,
             applications_truncated,
+            timeline_evidence: Some(TimelineEvidence::parse(node, visible)),
             snapshot: triage::Snapshot::parse(repo, node),
             snapshot_at: None,
         })
@@ -155,10 +177,10 @@ impl History {
             if event.at < window.start {
                 if let Some(login) = &event.login {
                     match event.kind {
-                        Kind::Assigned => {
+                        AssignmentKind::Assigned => {
                             active.insert(login);
                         }
-                        Kind::Unassigned => {
+                        AssignmentKind::Unassigned => {
                             active.remove(login);
                         }
                     }
@@ -166,12 +188,12 @@ impl History {
                 continue;
             }
             match event.kind {
-                Kind::Assigned => {
+                AssignmentKind::Assigned => {
                     first.get_or_insert(event.at);
                     summary.last_assignment_at = summary.last_assignment_at.max(Some(event.at));
                     reassigned |= revoked;
                 }
-                Kind::Unassigned => revoked = true,
+                AssignmentKind::Unassigned => revoked = true,
             }
         }
         summary.assigned_issues += usize::from(first.is_some());
@@ -231,7 +253,8 @@ pub fn cache_activity(
     node: &Value,
     as_of: DateTime<Utc>,
 ) -> Result<()> {
-    let history = History::parse(repo, node).context("missing GitHub assignment timeline")?;
+    let history =
+        History::parse(repo, number, node).context("missing GitHub assignment timeline")?;
     write_history(store, &activity_key(repo, number)?, &history, as_of)
 }
 
@@ -444,18 +467,47 @@ fn query_failed(error: &Value) -> bool {
 }
 
 fn fields(triage: bool) -> String {
+    let actors = "actor{login} assignee{...on Actor{login}}";
     let assignments = format!(
         "timelineItems(last:{TIMELINE_EVENTS},itemTypes:[ASSIGNED_EVENT,UNASSIGNED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
-         ...on AssignedEvent{{createdAt assignee{{...on User{{login}}}}}} \
-         ...on UnassignedEvent{{createdAt assignee{{...on User{{login}}}}}}}}}}"
+         ...on AssignedEvent{{createdAt {actors}}} \
+         ...on UnassignedEvent{{createdAt {actors}}}}}}}"
     );
     if triage {
-        return issue_fragment("url state isDraft reviewDecision", "links:", &assignments);
+        return issue_fragment(
+            "url state isDraft reviewDecision",
+            "links:",
+            &assignments,
+            true,
+        );
     }
-    format!(
-        "fragment S on Issue{{{assignments} \
-         comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
-    )
+    let assignees = assignees_fragment(true);
+    let comments = comments_fragment(true);
+    format!("fragment S on Issue{{{assignments} {assignees} {comments}}}")
+}
+
+pub(super) enum Projection<'a> {
+    Activity,
+    Triage(&'a mut BTreeMap<u64, triage::Observation>),
+    Timeline(&'a mut TimelineProjection),
+}
+
+impl Projection<'_> {
+    fn observe(
+        &mut self,
+        number: u64,
+        history: &History,
+        observation: triage::Observation,
+        stale: bool,
+    ) {
+        match self {
+            Self::Activity => {}
+            Self::Triage(rows) => {
+                rows.insert(number, observation);
+            }
+            Self::Timeline(rows) => rows.observe(number, history, observation.observed_at, stale),
+        }
+    }
 }
 
 impl GitHubClient {
@@ -471,7 +523,14 @@ impl GitHubClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<ActivityBatch> {
-        self.collect_activity(store, (repo, numbers), window, freshness, now, None)
+        self.collect_activity(
+            store,
+            (repo, numbers),
+            window,
+            freshness,
+            now,
+            Projection::Activity,
+        )
     }
 
     pub(super) fn collect_activity(
@@ -481,7 +540,7 @@ impl GitHubClient {
         window: Range<DateTime<Utc>>,
         freshness: Freshness,
         now: DateTime<Utc>,
-        mut observations: Option<&mut BTreeMap<u64, triage::Observation>>,
+        mut projection: Projection<'_>,
     ) -> Result<ActivityBatch> {
         ensure!(window.start < window.end, "invalid wave activity window");
         ensure!(window.start <= now, "wave activity window has not started");
@@ -491,7 +550,8 @@ impl GitHubClient {
         let mut samples = Vec::new();
         let mut pending = Vec::new();
         let mut stale = 0;
-        let triage = observations.is_some();
+        let triage = matches!(projection, Projection::Triage(_));
+        let timeline = matches!(projection, Projection::Timeline(_));
         let numbers: BTreeSet<_> = numbers.iter().copied().collect();
         batch.summary.verified_issues = numbers.len();
         for number in numbers {
@@ -515,8 +575,12 @@ impl GitHubClient {
                 .map(|page| snapshot_at.unwrap_or(page.fetched_at))
                 .filter(|at| now < window.end || *at >= window.end);
             let missing_snapshot = triage && snapshot_at.is_none();
+            let missing_timeline = timeline
+                && page
+                    .as_ref()
+                    .is_some_and(|page| page.body["timeline_evidence"].is_null());
             if freshness.allows_fetch(as_of, self.ttl, now)
-                || (missing_snapshot && freshness != Freshness::Offline)
+                || ((missing_snapshot || missing_timeline) && freshness != Freshness::Offline)
             {
                 pending.push(Pending {
                     number,
@@ -534,11 +598,10 @@ impl GitHubClient {
                 let at = snapshot_at.unwrap_or(page.fetched_at);
                 let (sample, row) = history.observe(&window, at, &mut batch.summary);
                 samples.extend(sample);
-                if let Some(rows) = &mut observations {
-                    rows.insert(number, row);
-                }
+                let old = Freshness::Default.allows_fetch(as_of, self.ttl, now);
+                projection.observe(number, &history, row, old);
                 batch.summary.cached_issues += 1;
-                stale += usize::from(Freshness::Default.allows_fetch(as_of, self.ttl, now));
+                stale += usize::from(old);
             }
         }
 
@@ -700,7 +763,8 @@ impl GitHubClient {
                 if errors.iter().any(|error| error["path"][1] == alias) {
                     continue;
                 }
-                let Some(mut history) = History::parse(&repo, &repository[&alias]) else {
+                let Some(mut history) = History::parse(&repo, issue.number, &repository[&alias])
+                else {
                     continue;
                 };
                 // A plain refresh neither reads nor redates triage evidence.
@@ -712,9 +776,7 @@ impl GitHubClient {
                 sizes.issues.remove(&issue.number);
                 let (sample, row) = history.observe(&window, now, &mut batch.summary);
                 samples.extend(sample);
-                if let Some(rows) = &mut observations {
-                    rows.insert(issue.number, row);
-                }
+                projection.observe(issue.number, &history, row, false);
             }
             let size = pace.answer(chunk.len());
             if sizes.issues.len() < known || size != sizes.size.map(|size| size.limit) {
@@ -754,8 +816,13 @@ impl GitHubClient {
             ));
         }
         if summary.complete_issues < summary.observed_issues {
+            let impact = if timeline {
+                "visible applicant counts may be lower bounds"
+            } else {
+                "counts may be lower bounds and timing excludes incomplete histories"
+            };
             batch.warnings.push(format!(
-                "incomplete GitHub activity or comments; counts may be lower bounds and timing excludes incomplete histories (latest {TIMELINE_EVENTS} assignment events and {COMMENTS} comments per issue)"
+                "incomplete GitHub activity or comments; {impact} (latest {TIMELINE_EVENTS} assignment events and {COMMENTS} comments per issue)"
             ));
         }
         batch.partial = stale > 0 || summary.complete_issues < summary.verified_issues;
@@ -1845,7 +1912,7 @@ mod tests {
         let (query, vars) = first.posted(0);
         assert_eq!(vars, json!({"o0":"o","n0":"r"}));
         assert!(query.contains("itemTypes:[ASSIGNED_EVENT,UNASSIGNED_EVENT]"));
-        assert!(query.contains("assignee{...on User{login}}"));
+        assert!(query.contains("actor{login} assignee{...on Actor{login}}"));
         assert!(!query.contains("closedByPullRequestsReferences"));
         assert_eq!(query.matches(":issue(").count(), 100);
         assert_eq!(query.matches('{').count(), query.matches('}').count());
@@ -1932,5 +1999,224 @@ mod tests {
         );
         assert_eq!(unauth.requests(), 0);
         Ok(())
+    }
+
+    fn timeline_node(number: u64) -> Value {
+        let mut issue = node(
+            &[
+                (-5, "AssignedEvent", "Carryover"),
+                (5, "AssignedEvent", "B"),
+                (7, "UnassignedEvent", "B"),
+                (9, "AssignedEvent", "C"),
+                (10, "UnassignedEvent", "C"),
+                (11, "AssignedEvent", "Later"),
+            ],
+            &[],
+        );
+        issue["timelineItems"]["nodes"][1]["actor"] = json!({"login": "Maintainer"});
+        issue["assignees"] = json!({
+            "pageInfo": {"hasNextPage": false},
+            "nodes": [{"login": "Later"}, {"login": "Carryover"}],
+        });
+        let comments: Vec<_> = [
+            (-1, "Before"),
+            (1, "A"),
+            (2, "a"),
+            (3, "B"),
+            (6, "C"),
+            (6, "D"),
+            (9, "Equal"),
+            (10, "After"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(seconds, login))| {
+            json!({
+                "createdAt": at(seconds),
+                "author": {"__typename": "User", "login": login},
+                    "url": format!("https://github.com/o/r/issues/{number}#issuecomment-{}", i + 1),
+                "body": "Has applied to work on this issue. Fixture application text.",
+            })
+        })
+        .collect();
+        issue["comments"]["nodes"] = json!(comments);
+        issue
+    }
+
+    #[test]
+    fn timeline_replays_visible_applications_revocations_and_wave_end() -> Result<()> {
+        let store = Store::memory()?;
+        let complete = timeline_node(1);
+        let mut truncated = timeline_node(2);
+        truncated["timelineItems"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        truncated["comments"]["pageInfo"]["hasPreviousPage"] = json!(true);
+        let script = scripted(
+            1,
+            Some("fixture"),
+            [graphql(json!({"data": {"r0": {
+                "nameWithOwner": "O/R", "i1": complete, "i2": truncated, "i3": null
+            }}}))],
+        )?;
+        let read = |client: &GitHubClient, mode| {
+            client.application_timeline(
+                &store,
+                ("O/R", &[3, 2, 1, 1]),
+                at(0)..at(10),
+                "a",
+                mode,
+                at(20),
+            )
+        };
+        let batch = read(&script.client, Freshness::Default)?;
+        assert_eq!(script.requests(), 1);
+        let query = script.posted(0).0;
+        assert_eq!(query.matches(":issue(").count(), 3);
+        assert!(query.contains("nodes{createdAt url body author{__typename login}}"));
+        assert!(query.contains("assignees(first:20){pageInfo{hasNextPage} nodes{login}}"));
+        assert!(batch.partial);
+        let row = &batch.rows[0];
+        assert!(!row.partial);
+        assert_eq!(row.number, 1);
+        assert_eq!(row.issue_url, "https://github.com/o/r/issues/1");
+        assert_eq!(
+            row.wave_end_assignees,
+            Some(vec!["c".into(), "carryover".into()])
+        );
+        assert_eq!(
+            row.current_assignees,
+            Some(vec!["carryover".into(), "later".into()])
+        );
+        assert_eq!(row.applications.len(), 6);
+        assert_eq!(
+            row.applications[0].url.as_deref(),
+            Some("https://github.com/o/r/issues/1#issuecomment-2")
+        );
+        assert_eq!(
+            row.events.iter().map(|event| event.at).collect::<Vec<_>>(),
+            [at(5), at(7), at(9)]
+        );
+        assert_eq!(row.events[0].actor.as_deref(), Some("maintainer"));
+        assert_eq!(row.events[0].visible_applicant_count, Some(2));
+        assert_eq!(row.events[0].selected_user_position, Some(1));
+        assert_eq!(row.events[0].assignee_position, Some(2));
+        assert_eq!(row.events[1].kind, AssignmentKind::Unassigned);
+        assert_eq!(row.events[1].visible_applicant_count, None);
+        assert_eq!(row.events[2].visible_applicant_count, Some(4));
+        assert_eq!(row.events[2].selected_user_position, Some(1));
+        assert_eq!(row.events[2].assignee_position, None);
+
+        let truncated = &batch.rows[1];
+        assert!(truncated.partial);
+        assert_eq!(truncated.events[0].visible_applicant_count, Some(2));
+        assert_eq!(truncated.events[0].selected_user_position, None);
+        assert_eq!(truncated.wave_end_assignees, None);
+        assert!(batch.rows[2].partial);
+        assert_eq!(batch.rows[2].observed_at, None);
+
+        let offline = scripted(1, None, [])?;
+        let saved = read(&offline.client, Freshness::Offline)?;
+        assert_eq!(offline.requests(), 0);
+        assert_eq!(
+            serde_json::to_value(&batch.rows)?,
+            serde_json::to_value(saved.rows)?
+        );
+        let body = read_cache(&store, &activity_key("o/r", 1)?)?.unwrap().body;
+        assert!(!body.to_string().contains("Fixture application text"));
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_marks_legacy_cache_and_resumes_within_the_request_budget() -> Result<()> {
+        let store = Store::memory()?;
+        let key = activity_key("o/r", 1)?;
+        let window = at(0)..at(10);
+        cache_activity(&store, "o/r", 1, &timeline_node(1), at(20))?;
+        let mut old = read_cache(&store, &key)?.unwrap();
+        old.body
+            .as_object_mut()
+            .unwrap()
+            .remove("timeline_evidence");
+        for event in old.body["events"].as_array_mut().unwrap() {
+            event.as_object_mut().unwrap().remove("actor");
+        }
+        write_cache(&store, &key, &old)?;
+        let offline = scripted(1, None, [])?;
+        let legacy = offline.client.application_timeline(
+            &store,
+            ("o/r", &[1]),
+            window.clone(),
+            "a",
+            Freshness::Offline,
+            at(21),
+        )?;
+        assert_eq!(offline.requests(), 0);
+        assert!(legacy.partial);
+        assert!(legacy.warnings.iter().any(|w| w.contains("legacy")));
+        assert_eq!(legacy.rows[0].events.len(), 3);
+        assert_eq!(legacy.rows[0].events[0].visible_applicant_count, None);
+        assert!(legacy.rows[0].applications.is_empty());
+
+        let numbers: Vec<_> = (1..=101).collect();
+        let mut first = json!({"nameWithOwner": "O/R"});
+        for number in 1..=100 {
+            first[format!("i{number}")] = timeline_node(number);
+        }
+        let script = scripted(
+            1,
+            Some("fixture"),
+            [graphql(json!({"data": {"r0": first}}))],
+        )?;
+        let batch = script.client.application_timeline(
+            &store,
+            ("o/r", &numbers),
+            window.clone(),
+            "a",
+            Freshness::Default,
+            at(21),
+        )?;
+        assert_eq!(script.requests(), 1);
+        assert_eq!(script.posted(0).0.matches(":issue(").count(), 100);
+        assert_eq!(batch.rows.iter().filter(|row| !row.partial).count(), 100);
+        assert!(batch.partial && batch.warnings.iter().any(|w| w.contains("budget")));
+        assert_eq!(batch.rows[0].events[0].visible_applicant_count, Some(2));
+        assert!(batch.rows[100].partial);
+
+        let retry = scripted(
+            1,
+            Some("fixture"),
+            [graphql(json!({"data": {"r0": {
+                "nameWithOwner": "O/R", "i101": timeline_node(101)
+            }}}))],
+        )?;
+        let complete = retry.client.application_timeline(
+            &store,
+            ("o/r", &numbers),
+            window,
+            "a",
+            Freshness::Default,
+            at(22),
+        )?;
+        assert_eq!(retry.requests(), 1);
+        assert_eq!(retry.posted(0).0.matches(":issue(").count(), 1);
+        assert!(!complete.partial);
+        Ok(())
+    }
+
+    #[test]
+    fn application_evidence_links_point_to_comments_on_the_selected_issue() {
+        let link = "https://github.com/O/R/issues/1#issuecomment-2";
+        assert_eq!(
+            timeline::comment_url("o/r", 1, &json!(link)),
+            Some(link.into())
+        );
+        for invalid in [
+            "https://example.com/o/r/issues/1#issuecomment-2",
+            "https://somebody@github.com/o/r/issues/1#issuecomment-2",
+            "https://github.com/o/r/issues/1?x=1#issuecomment-2",
+            "https://github.com/o/r/issues/1#issuecomment-2-extra",
+            "https://github.com/o/r/issues/2#issuecomment-2",
+        ] {
+            assert_eq!(timeline::comment_url("o/r", 1, &json!(invalid)), None);
+        }
     }
 }

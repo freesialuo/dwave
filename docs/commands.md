@@ -30,6 +30,8 @@ Issue references (`<ref>`) accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue
 | `dwave watch list --applied` | List watched issues marked with whether you applied to each (see [Applications](applications.md#marking-watched-issues)) |
 | `dwave applied [--user <login>] [--since <dur\|date>\|--wave <N\|current>]` | List applications with estimated slot usage, assignments, points and Wave record times. See [Applications](applications.md). |
 | `dwave applied --wave <N\|current> --changes [--github]` | Compare assignments, slot usage and optionally linked PRs |
+| `dwave applied --wave <N\|current> --timeline` | Inspect [visible applications and assignment events](applications.md#assignment-history) |
+| `dwave applied --wave <N\|current> --summary` | Review [counts and points by repository and organization](applications.md#repository-and-organization-totals) |
 | `dwave applied --wave <N\|current> --reconcile` | Check reported awards and outstanding work |
 | `dwave awards diff <before.json> <after.json>` | Compare two saved reconciliation reports offline (see [Applications](applications.md#comparing-two-saved-reports)) |
 | `dwave preset list` | List built-in and saved filter presets with estimated costs |

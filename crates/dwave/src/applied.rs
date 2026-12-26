@@ -3,6 +3,8 @@
 //! [`wave_core::applied`]).
 
 mod reconcile;
+mod summary;
+mod timeline;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -173,7 +175,8 @@ impl App<'_> {
         }
         let mut warnings = Vec::new();
         let mut partial = false;
-        let recent = args.changes || args.reconcile;
+        let review = args.reconcile || args.summary;
+        let recent = args.changes || review || args.timeline;
         let selected = args
             .wave
             .map(|wave| self.selected_wave(program, wave, recent, &mut warnings, &mut partial))
@@ -221,6 +224,18 @@ impl App<'_> {
             search_as_of = None;
             partial = true;
         }
+        if args.timeline {
+            let mut report = self.timeline(
+                wave.context("--timeline requires --wave")?,
+                window.context("--timeline requires a window")?,
+                &list,
+                freshness,
+            )?;
+            report.meta.partial |= partial;
+            warnings.append(&mut report.meta.warnings);
+            report.meta.warnings = warnings;
+            return Ok(report.program(program));
+        }
         // Reading the comments dates each application and drops issues
         // where the user only commented while someone else applied.
         let references: Vec<_> = list
@@ -250,6 +265,10 @@ impl App<'_> {
             }
             kept.push(app);
         }
+        if args.summary {
+            let mut seen = BTreeSet::new();
+            kept.retain(|app| seen.insert((app.repo.to_ascii_lowercase(), app.number)));
+        }
         // The Wave issue of each application: cached, or looked up by
         // repository within the budget.
         let references: Vec<_> = kept
@@ -263,8 +282,9 @@ impl App<'_> {
             .changes
             .then(|| ChangeScan::new(!partial && undated == 0, search_as_of));
         let mut reconciliation = wave
-            .filter(|_| args.reconcile)
+            .filter(|_| review)
             .map(|wave| reconcile::Reconciliation::new(wave, &login, search_as_of.is_some()));
+        let mut groups = args.summary.then(summary::Groups::default);
         let lookup = if recent {
             self.engine().issues_by_github_recent(
                 program,
@@ -305,12 +325,12 @@ impl App<'_> {
                 scan.observe(&app, &login, &detail, slot, list.assignees_verified(&app));
             }
             let weighted = weighted_points(issue);
-            let bucket = if args.reconcile
+            let uncertain = review
                 && (search_as_of.is_none()
                     || app.applied_at.is_none()
                     || detail.fallback.is_some()
-                    || (issue["assignedApplicant"].is_null() && !list.assignees_verified(&app)))
-            {
+                    || (issue["assignedApplicant"].is_null() && !list.assignees_verified(&app)));
+            let bucket = if uncertain {
                 None
             } else {
                 point_bucket(&app, &login, issue, applicant, wave)
@@ -352,10 +372,19 @@ impl App<'_> {
                     list.assignees_verified(&app),
                 );
             }
+            if let Some(groups) = &mut groups {
+                use wave_core::applied::{owner, Owner};
+                let assignment = if uncertain || issue.is_null() {
+                    Owner::Unknown
+                } else {
+                    owner(&app, &login, issue)
+                };
+                groups.observe(&app, assignment, slot, &record, issue, bucket);
+            }
             rows.push((app, state, slot, record));
         }
         partial |= counts.skipped_budget + counts.error > 0;
-        partial |= args.reconcile && (counts.skipped_offline > 0 || undated > 0);
+        partial |= review && (counts.skipped_offline > 0 || undated > 0);
         warnings.extend(counts.warnings());
         if undated > 0 {
             warnings.push(format!(
@@ -468,6 +497,12 @@ impl App<'_> {
             report.changed = changed;
             report.failed_check = partial;
             report
+        } else if let Some(groups) = groups {
+            summary = json!({
+                "login": login, "wave_number": wave.context("--summary requires --wave")?["waveNumber"],
+                "window": window, "wave_lookup": counts.meta(),
+            });
+            Report::new(View::ApplicationSummary, groups.rows(), list.as_of)
         } else if let Some(check) = reconciliation {
             summary["reconciliation"] = check.summary();
             let records = rows.into_iter().map(|(.., record)| record).collect();

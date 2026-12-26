@@ -39,7 +39,9 @@ mod changes;
 mod slots;
 pub(crate) use changes::valid_baseline;
 pub use changes::{ApplicationChanges, ChangeScan};
-pub use slots::{applicant_login, cancelled, slot, summarize_slots, Slot, SlotSummary};
+pub use slots::{
+    applicant_login, cancelled, owner, slot, summarize_slots, Owner, Slot, SlotSummary,
+};
 
 /// The text of the comment Drips posts from the applicant's account.
 pub use crate::applications::APPLICATION_PHRASE as APPLIED_PHRASE;

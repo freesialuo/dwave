@@ -52,7 +52,7 @@ impl Slot {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Owner {
+pub enum Owner {
     Unassigned,
     Mine,
     Other,
@@ -60,7 +60,8 @@ pub(super) enum Owner {
     Unknown,
 }
 
-pub(super) fn owner(app: &Application, login: &str, issue: &Value) -> Owner {
+/// Compare the GitHub assignment, Wave applicant and mirrored assignees.
+pub fn owner(app: &Application, login: &str, issue: &Value) -> Owner {
     let applicant = &issue["assignedApplicant"];
     let mirror = &issue["assignees"];
     let names = app

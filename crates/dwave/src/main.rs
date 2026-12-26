@@ -2100,6 +2100,8 @@ mod tests {
             changes: false,
             github: false,
             reconcile: false,
+            summary: false,
+            timeline: false,
             user: None,
             since: None,
             wave: None,
@@ -2156,10 +2158,9 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn fresh_applied_shares_program_and_repository_reads_within_eight_requests() {
-        let config = Config::default();
-        let mut app = app_without_budget(&config, Some("fixture-token"));
+    // A cold review with 28 applications and enough budget for four Wave records.
+    fn budgeted_board(config: &Config) -> App<'_> {
+        let mut app = app_without_budget(config, Some("fixture-token"));
         app.now = "2026-12-17T00:00:00Z".parse().unwrap();
         let old = app.now - TimeDelta::days(2);
         let mut items = Vec::new();
@@ -2205,10 +2206,51 @@ mod tests {
         app.source = HttpWaveSource::new(Arc::clone(&app.gateway));
         app.engine_config.max_requests = 8;
         app.freshness = Freshness::Fresh;
+        app
+    }
+
+    #[test]
+    fn summary_uses_the_same_requests_and_partial_evidence_as_reconciliation() {
+        let config = Config::default();
+        let run = |summary: bool| {
+            let mut app = budgeted_board(&config);
+            let args = args::AppliedArgs {
+                changes: false,
+                github: false,
+                reconcile: !summary,
+                summary,
+                timeline: false,
+                user: None,
+                since: None,
+                wave: Some(args::WaveSelector::Current),
+            };
+            let report = app.applied("stellar", &args).unwrap();
+            assert_eq!(app.gateway.metrics().requests, 8);
+            assert!(report.meta.partial);
+            report
+        };
+        let full = run(false);
+        let compact = run(true);
+        assert_eq!(full.meta.warnings, compact.meta.warnings);
+        assert_eq!(compact.data[0]["applications"], 28);
+        assert_eq!(
+            compact.data[0]["points"],
+            full.meta.applications.unwrap()["points"]
+        );
+        assert_eq!(compact.meta.applications.unwrap()["wave_number"], 12);
+    }
+
+    #[test]
+    fn fresh_applied_shares_program_and_repository_reads_within_eight_requests() {
+        let config = Config::default();
+        let mut app = budgeted_board(&config);
+        let old = app.now - TimeDelta::days(2);
         let args = args::AppliedArgs {
             changes: false,
             github: false,
             reconcile: false,
+            summary: false,
+            timeline: false,
             user: None,
             since: None,
             wave: Some(args::WaveSelector::Current),

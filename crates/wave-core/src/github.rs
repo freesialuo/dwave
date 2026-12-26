@@ -1703,18 +1703,36 @@ fn halts_every_issue(error: &anyhow::Error) -> bool {
 
 /// The fields of one issue in a batch query.
 fn issue_fields() -> String {
-    issue_fragment("url state isDraft", "", "")
+    issue_fragment("url state isDraft", "", "", false)
 }
 
-fn issue_fragment(pr: &str, timeline_alias: &str, extra: &str) -> String {
+fn issue_fragment(pr: &str, timeline_alias: &str, extra: &str, history: bool) -> String {
+    let assignees = assignees_fragment(history);
+    let comments = comments_fragment(history);
     format!(
-        "fragment S on Issue{{state assignees(first:{ASSIGNEES}){{nodes{{login}}}} \
+        "fragment S on Issue{{state {assignees} \
          closedByPullRequestsReferences(first:{CLOSING_PRS},includeClosedPrs:true,orderByState:true){{pageInfo{{hasNextPage}} nodes{{{pr}}}}} \
          {timeline_alias}timelineItems(last:{TIMELINE_EVENTS},itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT,DISCONNECTED_EVENT]){{pageInfo{{hasPreviousPage}} nodes{{__typename \
          ...on CrossReferencedEvent{{willCloseTarget source{{__typename ...on PullRequest{{{pr}}}}}}} \
          ...on ConnectedEvent{{subject{{__typename ...on PullRequest{{{pr}}}}}}} \
          ...on DisconnectedEvent{{subject{{__typename ...on PullRequest{{url}}}}}}}}}} \
-         {extra} comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt body author{{__typename login}}}}}}}}"
+         {extra} {comments}}}"
+    )
+}
+
+fn assignees_fragment(history: bool) -> String {
+    let pagination = if history {
+        "pageInfo{hasNextPage} "
+    } else {
+        ""
+    };
+    format!("assignees(first:{ASSIGNEES}){{{pagination}nodes{{login}}}}")
+}
+
+fn comments_fragment(history: bool) -> String {
+    let url = if history { "url " } else { "" };
+    format!(
+        "comments(last:{COMMENTS}){{pageInfo{{hasPreviousPage}} nodes{{createdAt {url}body author{{__typename login}}}}}}"
     )
 }
 

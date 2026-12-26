@@ -1,6 +1,8 @@
 //! Repository activity against a synthetic Wave scope and GitHub timelines.
 //! Every CLI invocation is offline with an isolated database and config.
 
+mod timeline;
+
 use anyhow::{bail, Result};
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
@@ -102,17 +104,23 @@ impl Fixture {
     }
 
     fn mode(&self, mode: &str, repo: &str, wave: &str, format: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_dwave"))
+        self.command()
+            .args(["repos", "--offline", mode, "--repo", repo, "--wave", wave])
+            .args(format)
+            .output()
+            .unwrap()
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dwave"));
+        command
             .current_dir(&self.0)
             .env("DWAVE_CONFIG", self.0.join("config.toml"))
             .env("DWAVE_DB", self.0.join("cache.db"))
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
-            .env("PATH", &self.0)
-            .args(["repos", "--offline", mode, "--repo", repo, "--wave", wave])
-            .args(format)
-            .output()
-            .unwrap()
+            .env("PATH", &self.0);
+        command
     }
 
     fn read(&self, wave: &str, format: &str) -> Value {

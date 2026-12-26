@@ -73,6 +73,10 @@ dwave watch check --github --json
 # List the issues you applied to (uses your GitHub token's login, else the last
 # login cached; pass --user LOGIN to choose, and check meta.applications.login).
 dwave applied
+
+# Review a wave by repository or inspect the history behind each assignment
+dwave applied --wave 7 --summary
+dwave applied --wave 7 --timeline
 ```
 
 Replace `owner/repo` and `123` with a real repository and issue number. Issue references accept a Wave UUID, `OWNER/REPO#N`, or a GitHub issue URL. Run `dwave --help` or `dwave <command> --help` for every option, or load [Bash or PowerShell completions](https://github.com/freesialuo/dwave/blob/main/docs/commands.md#shell-completions).
@@ -98,7 +102,7 @@ The [user guide](https://github.com/freesialuo/dwave/blob/main/docs/README.md) c
 - [Repositories](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md): listings, issue farms, merge health, and assignment activity
 - [Contribution preparation](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md#contribution-preparation) and [maintainer follow-up](https://github.com/freesialuo/dwave/blob/main/docs/repositories.md#maintainer-follow-up)
 - [GitHub cross-checking](https://github.com/freesialuo/dwave/blob/main/docs/github.md): availability, applicants, and limits
-- [Applications and awards](https://github.com/freesialuo/dwave/blob/main/docs/applications.md): slots, points, changes, and reconciliation
+- [Applications and awards](https://github.com/freesialuo/dwave/blob/main/docs/applications.md): slots, points, assignment history, summaries, changes, and reconciliation
 - [Watching issues](https://github.com/freesialuo/dwave/blob/main/docs/watching.md): watch events and scheduled jobs
 - [JSON output and exit codes](https://github.com/freesialuo/dwave/blob/main/docs/json-output.md)
 - [Configuration](https://github.com/freesialuo/dwave/blob/main/docs/configuration.md) and [cache recovery](https://github.com/freesialuo/dwave/blob/main/docs/cache.md)
