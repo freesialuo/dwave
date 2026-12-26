@@ -51,6 +51,12 @@ impl App<'_> {
 
         let github = self.github()?;
         let mut report = Report::new(View::ApplicationTimeline, Value::Null, list.as_of);
+        if self.now >= end && list.as_of.is_some_and(|at| at < end) {
+            report.meta.partial = true;
+            report.meta.warnings.push(
+                "The application search predates wave end and may omit later applications. Refresh with --fresh".into(),
+            );
+        }
         let mut rows = Vec::new();
         let mut undated = Vec::new();
         for (repo, issues) in repos {
@@ -65,8 +71,21 @@ impl App<'_> {
             )?;
             report.meta.partial |= batch.partial;
             report.meta.warnings.extend(batch.warnings);
-            for history in batch.rows {
+            for mut history in batch.rows {
                 let (app, cached) = issues[&history.number];
+                // A complete page cannot rule out a comment posted after the read.
+                if cached
+                    .zip(history.observed_at)
+                    .is_some_and(|(at, read)| at > read)
+                {
+                    history.applications_complete = false;
+                    history.partial = true;
+                    report.meta.partial = true;
+                    report.meta.warnings.push(format!(
+                        "GitHub history for {repo}#{} predates the confirmed application. Refresh with --fresh",
+                        history.number
+                    ));
+                }
                 let visible = history
                     .applications
                     .iter()
@@ -74,7 +93,9 @@ impl App<'_> {
                 // A search hit alone cannot place an application in this wave.
                 let Some(at) = visible
                     .map(|entry| entry.at)
-                    .or(cached.filter(|_| !history.applications_complete))
+                    .into_iter()
+                    .chain(cached.filter(|_| !history.applications_complete))
+                    .min()
                 else {
                     if !history.applications_complete {
                         undated.push(format!("{repo}#{}", history.number));

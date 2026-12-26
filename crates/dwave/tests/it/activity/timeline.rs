@@ -162,7 +162,7 @@ fn shows_wave_history_and_coverage_without_offline_requests() -> Result<()> {
             first_assignment,
             "maintainer",
         )],
-        &[(LOGIN, START)],
+        &[(LOGIN, second)],
         &[LOGIN],
         "https://github.com/org/project/issues/2",
     );
@@ -216,6 +216,7 @@ fn shows_wave_history_and_coverage_without_offline_requests() -> Result<()> {
 
     let truncated = row(REPO, 2);
     assert_eq!(truncated["partial"], true);
+    assert_eq!(truncated["applied_at"], START);
     assert_eq!(truncated["timeline_complete"], false);
     assert_eq!(truncated["applications_complete"], false);
     assert_eq!(truncated["events"][0]["at"], first_assignment);
@@ -341,5 +342,45 @@ fn timeline_does_not_consume_pending_assignment_changes() -> Result<()> {
     read(&run(&fixture, &["--wave", "2", "--summary", "--json"]), 0)?;
     assert_eq!(changes(10)?["data"][0]["type"], "assigned_to_you");
     assert_eq!(changes(0)?["data"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn timeline_keeps_a_confirmed_application_newer_than_the_history() -> Result<()> {
+    let (fixture, store) = Fixture::seed(None)?;
+    let now = Utc::now();
+    let applied_at = DateTime::from_timestamp(now.timestamp() - 60, 0).unwrap();
+    let mut app = application(REPO, 1, &[]);
+    app.updated_at = Some(applied_at);
+    seed_search(&store, &[(app, applied_at)], now)?;
+    cache_activity(
+        &store,
+        REPO,
+        1,
+        &node(vec![], &[], &[], FIRST_URL),
+        now - TimeDelta::minutes(2),
+    )?;
+
+    let report = read(&run(&fixture, &["--wave", "2", "--timeline", "--json"]), 0)?;
+    assert_eq!(
+        report["data"][0]["applied_at"],
+        json!(applied_at),
+        "{report}"
+    );
+    assert_eq!(report["data"][0]["partial"], true);
+    assert_eq!(report["data"][0]["applications_complete"], false);
+    assert_eq!(report["meta"]["partial"], true);
+    assert!(!report["meta"]["warnings"].as_array().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn timeline_marks_a_search_from_before_wave_end_incomplete() -> Result<()> {
+    let (fixture, store) = Fixture::seed(None)?;
+    cache_applications(&store, LOGIN, &[], Utc::now() - TimeDelta::minutes(1))?;
+    let report = read(&run(&fixture, &["--wave", "5", "--timeline", "--json"]), 0)?;
+    assert_eq!(report["data"], json!([]));
+    assert_eq!(report["meta"]["partial"], true, "{report}");
+    assert!(!report["meta"]["warnings"].as_array().unwrap().is_empty());
     Ok(())
 }
