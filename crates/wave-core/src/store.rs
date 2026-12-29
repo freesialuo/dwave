@@ -895,7 +895,7 @@ impl Store {
         Ok(())
     }
 
-    // A page, the cursor following it, and any generation rollover commit together.
+    /// Commit the page and cursor together and return the exact membership keys written.
     pub(crate) fn commit_page(
         &mut self,
         scope: &str,
@@ -904,11 +904,12 @@ impl Store {
         (generation, position): (i64, i64),
         state: &ScopeState,
         now: DateTime<Utc>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_scope_state(&tx, scope, state, now)?;
+        let mut touched = HashSet::with_capacity(issues.len());
         for (offset, issue) in issues.iter().enumerate() {
             let id = write_issue(&tx, issue, Some(program_id), now)?;
             tx.execute(
@@ -917,6 +918,7 @@ impl Store {
                  ON CONFLICT(scope, generation, issue_id) DO UPDATE SET last_seen=excluded.last_seen, stale=0",
                 params![scope, generation, id, position + offset as i64, now.timestamp_millis()],
             )?;
+            touched.insert(id.into_owned());
         }
         // "Generation" holds the last completed replacement. Leave its membership
         // intact during a partial scan, and mark departures only on completion.
@@ -935,7 +937,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(touched)
     }
 
     pub(crate) fn scope_issues(&self, scope: &str, generation: i64) -> Result<Vec<Value>> {
@@ -959,11 +961,20 @@ impl Store {
         generation: i64,
         ids: &[&str],
     ) -> Result<u64> {
+        // Compare with existing membership using its original stored spelling.
+        // On the final page two as-yet unstored spellings must count only once.
+        let ids = ids
+            .iter()
+            .map(|id| {
+                let logical = crate::engine::issue_identity(id);
+                Ok(issue_key(&self.conn, &logical)?.into_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let count: i64 = self.conn.query_row(
             "SELECT count(*) FROM (
                  SELECT issue_id FROM scope_membership WHERE scope = ?1 AND generation = ?2
                  UNION SELECT value FROM json_each(?3))",
-            params![scope, generation, serde_json::to_string(ids)?],
+            params![scope, generation, serde_json::to_string(&ids)?],
             |row| row.get(0),
         )?;
         Ok(count as u64)

@@ -3764,7 +3764,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .iter()
             .filter(|issue| filter.matches(issue, true, now, repo_id))
             .map(record_id)
-            .map(|id| id.map(str::to_owned))
+            .map(|id| id.map(issue_identity))
             .collect::<Result<_>>()?;
         let held = held.len() as u64;
         // A stale scan that already holds the window restarts.
@@ -3794,7 +3794,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .iter()
                 .filter(|issue| filter.matches(issue, true, now, remote.repo_id.as_deref()))
             {
-                ids.insert(record_id(issue)?.to_owned());
+                ids.insert(issue_identity(record_id(issue)?));
             }
             Ok(())
         };
@@ -3840,13 +3840,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 return Ok(false);
             };
             let page = result?;
-            let touched: HashSet<_> = page
-                .data
-                .iter()
-                .filter_map(|issue| issue["id"].as_str().map(str::to_owned))
-                .collect();
             run.paused = false;
-            self.apply_page(key, remote, page, state, None, request_started_at)?;
+            let touched = self.apply_page(key, remote, page, state, None, request_started_at)?;
             if state.run.is_none() {
                 return Ok(true);
             }
@@ -3854,7 +3849,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             let current_version = self.store.data_version()?;
             let rows = if current_version == data_version {
                 for id in &touched {
-                    matched.remove(id);
+                    matched.remove(&issue_identity(id));
                 }
                 // Repeated rows can be older than the stored issue or change its title.
                 self.store.scope_issues_by_id(key, generation, &touched)?
@@ -4025,7 +4020,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         state: &mut ScopeState,
         cutoff: Option<DateTime<Utc>>,
         request_started_at: DateTime<Utc>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
         let now = Utc::now();
         let run = state.run.as_mut().context("missing scope scan")?;
         let end_of_overlap = run.kind == ScanKind::Incremental
@@ -4050,7 +4045,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         run.dropped_ids.extend(
             dropped
                 .iter()
-                .filter_map(|issue| record_id(issue).ok().map(str::to_owned)),
+                .filter_map(|issue| record_id(issue).ok().map(issue_identity)),
         );
         let newest = page
             .data
@@ -4083,9 +4078,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 run.seen_cursors.clear();
             }
             run.cursor = next;
-            return self
-                .store
-                .commit_departures(key, &remote.program_id, &page.data, state, now);
+            self.store
+                .commit_departures(key, &remote.program_id, &page.data, state, now)?;
+            return Ok(HashSet::new());
         }
         // An incremental scan reads a broader query, whose count is not the scope's.
         if run.kind != ScanKind::Incremental {
@@ -4376,6 +4371,15 @@ impl IssueReference {
             }
         }
         bail!("issue reference must be a Wave UUID, owner/repo#number, or GitHub issue URL")
+    }
+}
+
+/// The identity used to count and compare rows while preserving their wire JSON.
+pub(crate) fn issue_identity(id: &str) -> String {
+    if is_uuid(id) {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_owned()
     }
 }
 

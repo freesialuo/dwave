@@ -6230,3 +6230,124 @@ fn mixed_case_issue_uuid_reuses_the_existing_cache_key() -> Result<()> {
     source.complete();
     Ok(())
 }
+
+#[test]
+fn passthrough_fills_its_window_when_a_cached_uuid_changes_spelling() -> Result<()> {
+    // A strict cap must fill the page. A spare request must remain unused.
+    for max_requests in [2, 3] {
+        let mut store = Store::memory()?;
+        let id = "12fd5c8a-7fbe-4875-988e-6486ac9d7848";
+        store.upsert_issue(&titled(&id.to_uppercase(), "old title"), Utc::now())?;
+        let source = Fixture::new([
+            Reply::Program,
+            page(1, None, Some("two"), 2, vec![titled(id, "new title")]),
+        ]);
+        let config = EngineConfig {
+            max_requests,
+            ..Default::default()
+        };
+        let listed = Engine::new(&mut store, &source, config).list(
+            "stellar",
+            &Filter::default(),
+            ListingOptions {
+                limit: 1,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ids(&listed), [id]);
+        assert_eq!(source.queries().len(), 1);
+        assert!(!listed.partial, "{:?}", listed.warnings);
+        source.complete();
+    }
+    Ok(())
+}
+
+#[test]
+fn passthrough_removes_old_uuid_matches_without_folding_opaque_ids() -> Result<()> {
+    let mut store = Store::memory()?;
+    let id = "12fd5c8a-7fbe-4875-988e-6486ac9d7848";
+    let source = Fixture::new([
+        Reply::Program,
+        page(
+            100,
+            None,
+            Some("two"),
+            20,
+            vec![
+                titled(&id.to_uppercase(), "needle"),
+                titled("abc", "needle"),
+            ],
+        ),
+        page(
+            100,
+            Some("two"),
+            Some("three"),
+            20,
+            vec![titled(id, "other"), titled("ABC", "needle")],
+        ),
+        page(
+            100,
+            Some("three"),
+            Some("four"),
+            20,
+            vec![titled("z", "needle")],
+        ),
+    ]);
+    let config = EngineConfig {
+        max_requests: 4,
+        ..Default::default()
+    };
+    let listed = Engine::new(&mut store, &source, config).list(
+        "stellar",
+        &Filter {
+            search: Some("needle".into()),
+            ..Default::default()
+        },
+        ListingOptions {
+            limit: 2,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(ids(&listed), ["abc", "ABC"]);
+    assert_eq!(listed.total, 3);
+    assert!(!listed.partial, "{:?}", listed.warnings);
+    assert_eq!(source.queries().len(), 3);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn a_repeated_uuid_with_different_case_cannot_complete_a_short_full_sync() -> Result<()> {
+    let mut store = Store::memory()?;
+    let id = "12fd5c8a-7fbe-4875-988e-6486ac9d7848";
+    let upper = titled(&id.to_uppercase(), "old title");
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, Some("probe"), 3, vec![upper.clone()]),
+        page(100, None, Some("last"), 3, vec![upper]),
+        page(
+            100,
+            Some("last"),
+            None,
+            3,
+            vec![titled(id, "new title"), titled("other", "other")],
+        ),
+    ]);
+    let listed = Engine::new(&mut store, &source, EngineConfig::default()).list(
+        "stellar",
+        &Filter::default(),
+        ListingOptions {
+            all: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(listed.data.len(), 2);
+    assert!(
+        listed.partial && !listed.total_exact,
+        "{:?}",
+        listed.warnings
+    );
+    assert!(listed.warnings.iter().any(|w| w.contains("listed 2")));
+    source.complete();
+    Ok(())
+}
