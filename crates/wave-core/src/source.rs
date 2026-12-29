@@ -103,6 +103,16 @@ pub struct Page<T> {
 pub trait WaveSource {
     fn program(&self, slug: &str) -> Result<Program>;
     fn waves(&self, program_id: &str, limit: u32) -> Result<Vec<Wave>>;
+    /// One schedule page. Sources exposing an already complete in-memory schedule
+    /// can keep implementing only `waves`.
+    fn waves_page(&self, program_id: &str, limit: u32, page: u32) -> Result<Page<Wave>> {
+        ensure!(page == 1, "this Wave source has no more schedule pages");
+        Ok(Page {
+            data: self.waves(program_id, limit)?,
+            total: None,
+            next_cursor: None,
+        })
+    }
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>>;
     fn issue(&self, id: &str) -> Result<Option<Issue>>;
 
@@ -187,15 +197,48 @@ impl WaveSource for HttpWaveSource {
     }
 
     fn waves(&self, program_id: &str, limit: u32) -> Result<Vec<Wave>> {
+        Ok(self.waves_page(program_id, limit, 1)?.data)
+    }
+
+    fn waves_page(&self, program_id: &str, limit: u32, page: u32) -> Result<Page<Wave>> {
         validate_segment(program_id)?;
+        ensure!(page > 0, "schedule page must be positive");
+        let limit = limit.clamp(1, PAGE_LIMIT);
         let mut url = self.endpoint(&["wave-programs", program_id, "waves"]);
         url.query_pairs_mut()
-            .append_pair("limit", &limit.clamp(1, PAGE_LIMIT).to_string());
+            .append_pair("limit", &limit.to_string());
+        if page != 1 {
+            url.query_pairs_mut().append_pair("page", &page.to_string());
+        }
         let result: WirePage<Wave> = self.get(url)?.context("Wave listing was not found")?;
         for wave in &result.data {
             ensure_record(wave, "wave")?;
         }
-        Ok(result.data)
+        // The older unpaginated endpoint returns only a data array.
+        let total = result
+            .pagination
+            .as_ref()
+            .and_then(|pagination| pagination.total);
+        let more = result.pagination.is_some_and(|pagination| {
+            pagination
+                .has_next_page
+                .or_else(|| total.map(|total| u64::from(page) * u64::from(limit) < total))
+                .unwrap_or(false)
+        });
+        let next = if more {
+            Some(
+                page.checked_add(1)
+                    .context("Wave schedule page overflow")?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Ok(Page {
+            data: result.data,
+            total,
+            next_cursor: next,
+        })
     }
 
     fn issues_page(&self, query: &RemoteQuery, cursor: Option<&str>) -> Result<Page<Issue>> {

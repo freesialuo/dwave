@@ -5,6 +5,7 @@ use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -138,6 +139,7 @@ const MIGRATIONS: &[&str] = &[
     WATCH_OBSERVATIONS,
     REPO_LISTINGS,
     APPLIED_BASELINES,
+    "CREATE INDEX issues_uuid ON issues(id COLLATE NOCASE, fetched_at DESC);",
 ];
 
 pub struct Store {
@@ -160,6 +162,36 @@ pub struct Cached<T> {
     pub fetched_at: DateTime<Utc>,
 }
 
+/// Older builds stored only the first page as an unmarked array.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredSchedule")]
+pub(crate) struct WaveSchedule {
+    pub data: Vec<Value>,
+    pub next_page: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredSchedule {
+    Paged {
+        data: Vec<Value>,
+        next_page: Option<u32>,
+    },
+    Legacy(Vec<Value>),
+}
+
+impl From<StoredSchedule> for WaveSchedule {
+    fn from(schedule: StoredSchedule) -> Self {
+        match schedule {
+            StoredSchedule::Paged { data, next_page } => Self { data, next_page },
+            StoredSchedule::Legacy(data) => {
+                let next_page = (data.len() >= crate::source::PAGE_LIMIT as usize).then_some(1);
+                Self { data, next_page }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ScopeState {
@@ -169,6 +201,10 @@ pub(crate) struct ScopeState {
     /// no PR link. Legacy incremental scans lost that even for an exact scope.
     #[serde(rename = "no_pr_verified", skip_serializing_if = "std::ops::Not::not")]
     pub pr_verified: bool,
+    /// The application-filtered scope was last built or maintained with
+    /// departures accounted for, even when Wave omits the history field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub applications_verified: bool,
     pub as_of: Option<DateTime<Utc>>,
     // Bounds on observations in the visible generation. A cursor can be
     // resumed much later, and an incremental refresh only revisits a prefix.
@@ -210,6 +246,10 @@ pub(crate) struct Scan {
     /// Older scans have a cursor for neither partition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_pass: Option<bool>,
+    /// For an application-filtered incremental scan, evict the opposite
+    /// partition first. Cursors belong to exactly one partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applications_pass: Option<bool>,
     pub generation: i64,
     pub cursor: Option<String>,
     pub position: i64,
@@ -236,6 +276,7 @@ impl Scan {
             generation,
             kind,
             pr_pass: None,
+            applications_pass: None,
             cursor: None,
             position: 0,
             paused: false,
@@ -405,7 +446,7 @@ impl Store {
         )
     }
 
-    pub(crate) fn cached_waves(&self, program_id: &str) -> Result<Option<Cached<Vec<Value>>>> {
+    pub(crate) fn cached_waves(&self, program_id: &str) -> Result<Option<Cached<WaveSchedule>>> {
         self.cached_metadata(
             "SELECT raw_json, fetched_at FROM waves WHERE program_id = ?1",
             program_id,
@@ -415,7 +456,7 @@ impl Store {
     pub(crate) fn save_waves(
         &self,
         program_id: &str,
-        data: &[Value],
+        data: &WaveSchedule,
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.save_metadata(
@@ -596,6 +637,7 @@ impl Store {
     }
 
     pub fn cached_issue_status(&self, id: &str) -> Result<Option<Cached<Option<Value>>>> {
+        let id = issue_key(&self.conn, id)?;
         let row: Option<(Option<String>, i64)> = self
             .conn
             .query_row(
@@ -624,6 +666,7 @@ impl Store {
 
     /// Last known GitHub identity, retained even when the issue disappears.
     pub fn cached_github_reference(&self, id: &str) -> Result<Option<(String, u64)>> {
+        let id = issue_key(&self.conn, id)?;
         Ok(self
             .conn
             .query_row(
@@ -712,6 +755,7 @@ impl Store {
     }
 
     pub fn set_issue_missing(&mut self, id: &str, fetched_at: DateTime<Utc>) -> Result<()> {
+        let id = issue_key(&self.conn, id)?;
         self.conn.execute(
             "INSERT INTO issues (id, fetched_at) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET raw_json=NULL, fetched_at=excluded.fetched_at
@@ -825,9 +869,9 @@ impl Store {
         write_scope_state(&self.conn, scope, state, now)
     }
 
-    /// A PR may be visible only through Wave's listing predicate. Keep its
-    /// raw issue for history and remove membership only in this no-PR scope.
-    pub(crate) fn commit_pr_departures(
+    /// The opposite remote partition proves a departure even when the raw
+    /// issue lacks explicit application history or a PR link.
+    pub(crate) fn commit_departures(
         &mut self,
         scope: &str,
         program_id: &str,
@@ -851,7 +895,7 @@ impl Store {
         Ok(())
     }
 
-    // A page, the cursor following it, and any generation rollover commit together.
+    /// Commit the page and cursor together and return the exact membership keys written.
     pub(crate) fn commit_page(
         &mut self,
         scope: &str,
@@ -860,11 +904,12 @@ impl Store {
         (generation, position): (i64, i64),
         state: &ScopeState,
         now: DateTime<Utc>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<String>> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         write_scope_state(&tx, scope, state, now)?;
+        let mut touched = HashSet::with_capacity(issues.len());
         for (offset, issue) in issues.iter().enumerate() {
             let id = write_issue(&tx, issue, Some(program_id), now)?;
             tx.execute(
@@ -873,6 +918,7 @@ impl Store {
                  ON CONFLICT(scope, generation, issue_id) DO UPDATE SET last_seen=excluded.last_seen, stale=0",
                 params![scope, generation, id, position + offset as i64, now.timestamp_millis()],
             )?;
+            touched.insert(id.into_owned());
         }
         // "Generation" holds the last completed replacement. Leave its membership
         // intact during a partial scan, and mark departures only on completion.
@@ -891,7 +937,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(touched)
     }
 
     pub(crate) fn scope_issues(&self, scope: &str, generation: i64) -> Result<Vec<Value>> {
@@ -915,11 +961,20 @@ impl Store {
         generation: i64,
         ids: &[&str],
     ) -> Result<u64> {
+        // Compare with existing membership using its original stored spelling.
+        // On the final page two as-yet unstored spellings must count only once.
+        let ids = ids
+            .iter()
+            .map(|id| {
+                let logical = crate::engine::issue_identity(id);
+                Ok(issue_key(&self.conn, &logical)?.into_owned())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let count: i64 = self.conn.query_row(
             "SELECT count(*) FROM (
                  SELECT issue_id FROM scope_membership WHERE scope = ?1 AND generation = ?2
                  UNION SELECT value FROM json_each(?3))",
-            params![scope, generation, serde_json::to_string(ids)?],
+            params![scope, generation, serde_json::to_string(&ids)?],
             |row| row.get(0),
         )?;
         Ok(count as u64)
@@ -1186,13 +1241,26 @@ pub(crate) fn record_id(value: &Value) -> Result<&str> {
         .context("Wave record has no ID")
 }
 
+/// Preserve an existing wire spelling and its membership references. UUIDs
+/// compare case-insensitively; opaque non-UUID fixture/source IDs do not.
+fn issue_key<'a>(conn: &Connection, id: &'a str) -> Result<Cow<'a, str>> {
+    if !crate::engine::is_uuid(id) {
+        return Ok(Cow::Borrowed(id));
+    }
+    let key: Option<String> = conn.query_row(
+        "SELECT id FROM issues WHERE id = ?1 COLLATE NOCASE ORDER BY fetched_at DESC, id LIMIT 1",
+        [id], |row| row.get(0),
+    ).optional()?;
+    Ok(key.map_or(Cow::Borrowed(id), Cow::Owned))
+}
+
 fn write_issue<'a>(
     conn: &Connection,
     issue: &'a Value,
     program_id: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<&'a str> {
-    let id = record_id(issue)?;
+) -> Result<Cow<'a, str>> {
+    let id = issue_key(conn, record_id(issue)?)?;
     // Cursor pages can repeat a historical row. An explicit issue refresh
     // remains authoritative even if its upstream timestamp moved backwards.
     let from_listing = program_id.is_some();

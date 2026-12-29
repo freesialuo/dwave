@@ -55,7 +55,7 @@ pub struct Issue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complexity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub points: Option<u64>,
+    pub points: Option<Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub points_multiplier: Option<Number>,
     #[serde(skip_serializing_if = "Option::is_none")]

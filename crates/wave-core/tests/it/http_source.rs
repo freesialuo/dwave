@@ -453,3 +453,43 @@ fn live_wave_smoke() -> Result<()> {
     assert_eq!(gateway.metrics().requests, 4);
     Ok(())
 }
+
+#[test]
+fn schedule_pages_resume_within_the_request_budget_and_replay_offline() -> Result<()> {
+    use wave_core::{
+        engine::{Engine, EngineConfig, Freshness},
+        store::Store,
+    };
+    let first: Vec<_> = (1..=100)
+        .map(|i| json!({"id":format!("wave-{i}"),"waveNumber":i}))
+        .collect();
+    let transport = FixtureTransport::new([
+        json_response(
+            &json!({"data":first,"pagination":{"page":1,"total":101,"hasNextPage":true}}),
+        ),
+        json_response(
+            &json!({"data":[{"id":"wave-101","waveNumber":101}],"pagination":{"page":2,"total":101,"hasNextPage":false}}),
+        ),
+    ]);
+    let source = HttpWaveSource::new(transport.gateway(2));
+    let mut store = Store::memory()?;
+    let config = EngineConfig {
+        max_requests: 1,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(&mut store, &source, config.clone());
+    let prefix = engine.waves("p", Freshness::Fresh)?;
+    assert_eq!(prefix.data.len(), 100);
+    assert!(prefix.partial && !prefix.warnings.is_empty());
+    assert!(engine.waves("p", Freshness::Offline)?.partial);
+    let mut engine = Engine::new(&mut store, &source, config);
+    let complete = engine.waves("p", Freshness::Default)?;
+    assert_eq!(complete.data.len(), 101);
+    assert_eq!(complete.data[100]["waveNumber"], 101);
+    assert!(!complete.partial);
+    assert_eq!(engine.waves("p", Freshness::Offline)?.data, complete.data);
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].url.query(), Some("limit=100&page=2"));
+    Ok(())
+}

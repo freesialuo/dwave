@@ -625,18 +625,27 @@ impl App<'_> {
         warnings.extend(resolved.warnings.iter().cloned());
         warnings.extend(waves.warnings);
         *partial |= resolved.partial || waves.partial;
+        let schedule_missing = |message| {
+            if waves.partial {
+                anyhow!("the Wave schedule is incomplete; rerun online to select this wave")
+            } else {
+                usage(message)
+            }
+        };
         let selected = match wave {
             WaveSelector::Current => waves
                 .data
                 .into_iter()
                 .find(|wave| active_wave(wave, now))
-                .ok_or_else(|| usage(anyhow!("no wave is active now; see `dwave waves`"))),
+                .ok_or_else(|| {
+                    schedule_missing(anyhow!("no wave is active now; see `dwave waves`"))
+                }),
             WaveSelector::Number(number) => waves
                 .data
                 .into_iter()
                 .find(|wave| wave["waveNumber"] == number)
                 .ok_or_else(|| {
-                    usage(anyhow!(
+                    schedule_missing(anyhow!(
                         "wave {number} is not in the program's schedule; see `dwave waves`"
                     ))
                 }),
