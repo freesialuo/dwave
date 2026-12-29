@@ -45,7 +45,14 @@ struct Snapshot {
 impl Snapshot {
     fn read(path: &Path) -> Result<Self> {
         let raw = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-        serde_json::from_slice(&raw)
+        if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
+            return Err(usage(anyhow!(
+                "{}: UTF-16 report. Resave the file as UTF-8, or redirect the export with PowerShell 7.4 or later",
+                path.display()
+            )));
+        }
+        let json = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        serde_json::from_slice(json)
             .map_err(|error| anyhow!("not a single JSON document ({error})"))
             .and_then(|report| Self::parse(&report))
             .map_err(|error| {
@@ -139,7 +146,21 @@ fn parse_row(record: &Value) -> Result<(Key, Row)> {
 
 /// `100` and `100.0` are the same award.
 fn same_points(left: &Number, right: &Number) -> bool {
-    left == right || left.as_f64() == right.as_f64()
+    // Only compare across representations when the floating-point value is
+    // exactly the integer. Converting the integer to f64 can lose low bits.
+    let integer = |n: &Number| {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    };
+    match (integer(left), integer(right)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => left == right,
+        (a, b) => {
+            let float = if a.is_none() { left } else { right }.as_f64().unwrap();
+            float.fract() == 0.0 && Some(float as i128) == a.or(b)
+        }
+    }
 }
 
 /// `program` is an explicit `--program`, which must match the reports.
@@ -221,7 +242,7 @@ pub(crate) fn diff(before: &Path, after: &Path, program: Option<&str>) -> Result
     }
     if old.as_of.zip(new.as_of).is_some_and(|(old, new)| new < old) {
         warnings.push(
-            "the second report is older than the first, so changes read backwards. Pass the older report first".to_owned(),
+            "the second report uses an older GitHub application search. Wave award observations are dated separately by each row's wave_fetched_at".to_owned(),
         );
     }
     let mut report =

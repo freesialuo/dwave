@@ -460,6 +460,36 @@ fn saved_reports_show_late_awards_and_corrections_that_cancel_out() {
 }
 
 #[test]
+fn diff_preserves_integer_corrections_and_handles_bom_encoded_exports() {
+    let mut f = Fixture::new();
+    let old = 1u64 << 53;
+    f.add(1, json!({"state":"closed", "pointsEarned":old}));
+    f.search(Utc::now());
+    let before = f.report();
+    f.update(1, json!({"state":"closed", "pointsEarned":old + 1}));
+    f.search(Utc::now());
+    f.save("after.json", &f.report());
+    let json = before.to_string();
+    let path = f.root.join("before.json");
+    fs::write(
+        &path,
+        [b"\xef\xbb\xbf".as_slice(), json.as_bytes()].concat(),
+    )
+    .unwrap();
+    let report = f.diff_json();
+    assert_eq!(
+        changes(&report),
+        [json!([1, "award_corrected", old, old + 1, "awarded"])]
+    );
+    let utf16: Vec<_> = [0xff, 0xfe]
+        .into_iter()
+        .chain(json.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    fs::write(path, utf16).unwrap();
+    assert!(f.diff(&[], 2).1.contains("Resave the file as UTF-8"));
+}
+
+#[test]
 fn missing_or_ambiguous_evidence_is_unresolved_rather_than_a_lost_award() {
     let mut fixture = Fixture::new();
     fixture.add(1, json!({"state":"closed", "pointsEarned":100}));
@@ -580,12 +610,15 @@ fn saved_reports_must_be_complete_and_share_one_scope() {
     let error = fixture.diff(&["--program", "other"], 2).1;
     assert!(error.contains("--program other does not match"));
     let mut newer = good.clone();
+    // A newer search in the first report can accompany older Wave evidence.
     newer["meta"]["as_of"] = json!("2099-01-01T00:00:00Z");
+    for row in newer["data"].as_array_mut().unwrap() {
+        row["wave_fetched_at"] = json!("2024-05-08T00:00:00Z");
+    }
     fixture.save("before.json", &newer);
-    assert!(fixture
-        .diff(&[], 0)
-        .1
-        .contains("Pass the older report first"));
+    let warning = fixture.diff(&[], 0).1;
+    assert!(warning.contains("older GitHub application search"));
+    assert!(!warning.contains("Pass the older report first"));
 }
 
 #[test]
