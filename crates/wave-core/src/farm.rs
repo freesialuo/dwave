@@ -57,16 +57,20 @@ pub fn title_tokens(title: &str) -> Vec<String> {
             tokens.push(PLACEHOLDER.to_owned());
             continue;
         }
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+        // In alpha(), the opening parenthesis is significant even when every
+        // character after the identifier is punctuation.
+        let call = word.contains('(');
+        let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
         if word.is_empty() {
             continue;
         }
         let camel =
             word.chars().any(char::is_lowercase) && word.chars().skip(1).any(char::is_uppercase);
         let code = word.chars().any(|c| c.is_ascii_digit())
-            || word.contains(['_', '/', '.', '(', '#', '@', '<', '>'])
+            || word.contains(['_', '/', '.', '#', '@', '<', '>'])
             || word.contains("::");
-        if camel || code {
+        if call || camel || code {
             tokens.push(PLACEHOLDER.to_owned());
             continue;
         }
@@ -355,6 +359,13 @@ mod tests {
         .enumerate()
         .map(|(index, title)| issue("org/diverse", &format!("author-{}", index % 6), title))
         .collect()
+    }
+
+    #[test]
+    fn bare_function_calls_normalize_without_collapsing_parenthetical_prose() {
+        assert_eq!(title_tokens("Fix alpha()"), title_tokens("Fix beta(),"));
+        assert_eq!(title_tokens("Fix alpha()"), ["fix", PLACEHOLDER]);
+        assert_eq!(title_tokens("Fix (typo)"), ["fix", "typo"]);
     }
 
     #[test]

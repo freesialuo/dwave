@@ -84,6 +84,26 @@ pub struct Comment<'a> {
 /// matched case-insensitively, ignoring Markdown emphasis and line breaks,
 /// but not inside quoted lines (`> …`), which repeat someone else's words.
 pub fn is_application_comment(body: &str) -> bool {
+    let mut start = 0;
+    if body.contains('>') {
+        // The parser's source range includes lazy paragraph continuations that carry no '>'.
+        for (event, range) in pulldown_cmark::Parser::new(body).into_offset_iter() {
+            if matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::BlockQuote(_))
+            ) && range.start >= start
+            {
+                if contains_application_phrase(&body[start..range.start]) {
+                    return true;
+                }
+                start = range.end;
+            }
+        }
+    }
+    contains_application_phrase(&body[start..])
+}
+
+fn contains_application_phrase(body: &str) -> bool {
     let text: String = body
         .lines()
         .filter(|line| !line.trim_start().starts_with('>'))
@@ -227,6 +247,8 @@ mod tests {
             "has applied to work on this issue",
             "@alice Has Applied To Work On This Issue as part of the Drips Wave program.",
             "Hi! **has applied** to work on\nthis issue",
+            "> an earlier message\n\nAlice has applied to work on this issue.",
+            "> earlier text\n# Alice has applied to work on this issue",
             "`has applied to work on this issue`",
         ] {
             assert!(is_application_comment(body), "{body}");
@@ -236,6 +258,8 @@ mod tests {
             "I would like to work on this issue",
             "has applied to work on this",
             "> bob has applied to work on this issue\nIs bob still on it?",
+            "> The previous notification says:\nAlice has applied to work on this issue.",
+            ">> Earlier message:\nAlice has applied to work on this issue.",
         ] {
             assert!(!is_application_comment(body), "{body}");
         }
