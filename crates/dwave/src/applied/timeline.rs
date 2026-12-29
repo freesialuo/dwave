@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use wave_core::{
-    applied::{cached_comment_check, AppliedList, CommentCheck, Window},
+    applied::{cached_application_times, AppliedList, Window},
     engine::Freshness,
 };
 
@@ -30,19 +30,19 @@ impl App<'_> {
         // truncated. An early application does not rule out a later one.
         let mut repos = BTreeMap::<String, BTreeMap<u64, _>>::new();
         for app in &list.applications {
-            let cached = cached_comment_check(&self.store, &list.login, &app.repo, app.number)?;
-            let date = match cached {
-                Some((CommentCheck::Applied(at), _))
-                    if at >= end && freshness != Freshness::Fresh =>
-                {
-                    continue
-                }
-                Some((CommentCheck::Applied(at), _)) if (window.since..end).contains(&at) => {
-                    Some(at)
-                }
-                _ if app.updated_at.is_some_and(|at| at < window.since) => continue,
-                _ => None,
-            };
+            let dates = cached_application_times(&self.store, &list.login, &app.repo, app.number)?;
+            if freshness != Freshness::Fresh
+                && dates.iter().min().is_some_and(|first| *first >= end)
+            {
+                continue;
+            }
+            let date = dates
+                .into_iter()
+                .filter(|at| (window.since..end).contains(at))
+                .min();
+            if date.is_none() && app.updated_at.is_some_and(|at| at < window.since) {
+                continue;
+            }
             repos
                 .entry(app.repo.to_ascii_lowercase())
                 .or_default()

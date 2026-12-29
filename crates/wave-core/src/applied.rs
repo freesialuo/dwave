@@ -55,7 +55,7 @@ pub const COMMENT_BATCH: usize = 100;
 /// Comments read per issue: one GraphQL connection or one REST page.
 const COMMENTS_PER_PAGE: u32 = 100;
 /// REST pages of comments read per issue before giving up on it.
-const REST_COMMENT_PAGES: usize = 3;
+pub const REST_COMMENT_PAGES: usize = 3;
 /// GitHub search returns at most 1,000 results: 10 pages of 100.
 const SEARCH_PAGES: usize = 10;
 const HOST: &str = "api.github.com";
@@ -248,13 +248,17 @@ pub struct Window {
 }
 
 impl Window {
+    fn includes(self, at: DateTime<Utc>) -> bool {
+        at >= self.since && self.until.is_none_or(|until| at < until)
+    }
+
     /// Whether the application falls in the window: `None` when that is
     /// unknown, because its comment was not read. An issue last updated
     /// before the window cannot have been applied to in it, since the
     /// comment itself would have updated it.
     pub fn contains(&self, application: &Application) -> Option<bool> {
         match application.applied_at {
-            Some(at) => Some(at >= self.since && self.until.is_none_or(|until| at < until)),
+            Some(at) => Some(self.includes(at)),
             None if application
                 .updated_at
                 .is_some_and(|updated| updated < self.since) =>
@@ -342,6 +346,57 @@ pub enum CommentCheck {
     /// Not known: the comments could not be read this time (see the
     /// warnings), or there are more than were read.
     Unknown,
+}
+
+/// Application dates observed for one login on an issue. A partial page may
+/// confirm a match, but cannot rule out a later application.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct CommentDates {
+    pub(crate) dates: Vec<DateTime<Utc>>,
+    pub(crate) complete: bool,
+}
+
+impl CommentDates {
+    pub(crate) fn from_cache(body: &Value) -> Result<Self> {
+        let first = Option::<DateTime<Utc>>::deserialize(
+            body.get("applied_at")
+                .context("missing applied_at in cached comment check")?,
+        )?;
+        if body.get("dates").is_some() {
+            let history = Self::deserialize(body)?;
+            ensure!(
+                history.dates.iter().min() == first.as_ref(),
+                "inconsistent application dates in cached comment check"
+            );
+            return Ok(history);
+        }
+        // Legacy positives only recorded the first date. Legacy negatives
+        // were written only after the last page.
+        Ok(Self {
+            dates: first.into_iter().collect(),
+            complete: first.is_none(),
+        })
+    }
+
+    fn check(&self, window: Option<Window>) -> CommentCheck {
+        match self
+            .dates
+            .iter()
+            .filter(|at| window.is_none_or(|w| w.includes(**at)))
+            .min()
+        {
+            Some(&at) => CommentCheck::Applied(at),
+            None if self.complete => CommentCheck::NotApplied,
+            None => CommentCheck::Unknown,
+        }
+    }
+
+    fn save(&self, store: &Store, key: &str, now: DateTime<Utc>) -> Result<()> {
+        let mut body = serde_json::to_value(self)?;
+        // Other consumers and older clients still read the first date.
+        body["applied_at"] = json!(self.dates.iter().min());
+        write_row(store, key, &body, now)
+    }
 }
 
 /// The comment checks of a list of issues, in the same order.
@@ -799,6 +854,19 @@ impl AppliedClient {
         freshness: Freshness,
         now: DateTime<Utc>,
     ) -> Result<CommentBatch> {
+        self.comments_in_window(store, login, issues, freshness, now, None)
+    }
+
+    /// Return the first observed matching date within the requested window.
+    pub fn comments_in_window(
+        &self,
+        store: &Store,
+        login: &str,
+        issues: &[(String, u64)],
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        window: Option<Window>,
+    ) -> Result<CommentBatch> {
         validate_login(login)?;
         let mut batch = CommentBatch {
             results: vec![CommentCheck::Unknown; issues.len()],
@@ -812,42 +880,31 @@ impl AppliedClient {
                 batch.results[index] = CommentCheck::NotApplied;
                 continue;
             };
-            let cached = read_row(store, &key)?;
-            let answer = cached.as_ref().map(|row| {
-                let applied_at = row.body["applied_at"]
-                    .as_str()
-                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                    .map(|at| at.with_timezone(&Utc));
-                (applied_at, row.fetched_at)
-            });
-            let reuse = match answer {
-                Some((Some(_), _)) => freshness != Freshness::Fresh,
-                Some((None, at)) => !freshness.allows_fetch(Some(at), self.ttl, now),
-                None => false,
-            };
-            if reuse || freshness == Freshness::Offline {
-                batch.results[index] = match answer {
-                    Some((Some(at), _)) => CommentCheck::Applied(at),
-                    // Offline, a read that found no application is trusted
-                    // for the TTL only: the user may have applied since.
-                    Some((None, at)) if !self.trusts_negative(at, freshness, now) => {
-                        offline_stale += 1;
-                        CommentCheck::Unknown
+            if freshness != Freshness::Fresh {
+                let cached = read_row(store, &key)?;
+                let (answer, stale_negative) = self.cached_application(
+                    store,
+                    login,
+                    (repo, *number),
+                    cached.as_ref(),
+                    window,
+                    now,
+                )?;
+                if answer != CommentCheck::Unknown || freshness == Freshness::Offline {
+                    if answer == CommentCheck::Unknown {
+                        offline_stale += usize::from(stale_negative);
+                        offline_missing += usize::from(!stale_negative);
                     }
-                    Some((None, _)) => CommentCheck::NotApplied,
-                    None => {
-                        offline_missing += 1;
-                        CommentCheck::Unknown
-                    }
-                };
-                continue;
+                    batch.results[index] = answer;
+                    continue;
+                }
             }
             queue.push((index, repo.clone(), *number));
         }
         if offline_missing > 0 {
             batch.partial = true;
             batch.warnings.push(format!(
-                "{offline_missing} issue(s) have no cached comment check in offline mode, so a recent application to them may be missed"
+                "{offline_missing} issue(s) have no cached comment check that settles the requested period offline; rerun online to check their applications"
             ));
         }
         if offline_stale > 0 {
@@ -862,21 +919,82 @@ impl AppliedClient {
         match self.token().map(str::to_owned) {
             Some(token) => {
                 for chunk in queue.chunks(COMMENT_BATCH) {
-                    self.graphql_comments(store, login, &token, chunk, now, &mut batch)?;
+                    self.graphql_comments(store, login, &token, chunk, (now, window), &mut batch)?;
                 }
             }
             None => {
                 batch.warnings.push(UNAUTHENTICATED.into());
                 for (index, repo, number) in &queue {
-                    let check = self.rest_comments(login, repo, *number, &mut batch);
-                    if check != CommentCheck::Unknown {
-                        write_check(store, login, repo, *number, check, now)?;
+                    let dates = self.rest_comments(login, repo, *number, &mut batch, window);
+                    let check = dates.check(window);
+                    if dates.complete || !dates.dates.is_empty() {
+                        dates.save(store, &comment_key(login, repo, *number)?, now)?;
                     }
                     batch.results[*index] = check;
                 }
             }
         }
         Ok(batch)
+    }
+
+    /// The bool distinguishes an expired negative read from absent evidence
+    /// for the offline warning. An older single-date cache proves a match but
+    /// cannot disprove a repeat later in a wave.
+    fn cached_application(
+        &self,
+        store: &Store,
+        login: &str,
+        (repo, number): (&str, u64),
+        direct: Option<&CachedRow>,
+        window: Option<Window>,
+        now: DateTime<Utc>,
+    ) -> Result<(CommentCheck, bool)> {
+        let covers = |at: DateTime<Utc>| {
+            self.trusts_negative(at, Freshness::Default, now)
+                && window.is_none_or(|w| {
+                    at >= w.since && w.until.is_none_or(|end| now < end || at >= end)
+                })
+        };
+        let mut answer = CommentCheck::Unknown;
+        let mut stale = false;
+        if let Some(row) = direct {
+            let dates = CommentDates::from_cache(&row.body)?;
+            answer = dates.check(window);
+            // GitHub serves direct pages oldest first. A first application at
+            // or after the end excludes the issue even from an older cache.
+            if let Some(end) = window.and_then(|w| w.until) {
+                if dates.dates.iter().min().is_some_and(|first| *first >= end) {
+                    return Ok((CommentCheck::NotApplied, false));
+                }
+            }
+            if matches!(answer, CommentCheck::Applied(_)) {
+                return Ok((answer, false));
+            }
+            if answer == CommentCheck::NotApplied && !covers(row.fetched_at) {
+                stale = true;
+                answer = CommentCheck::Unknown;
+            }
+        }
+        let Some(window) = window else {
+            return Ok((answer, stale));
+        };
+        // Activity and timeline reads already retain individual reapplications.
+        let Some((dates, at)) =
+            crate::github::activity::cached_applicant_dates(store, repo, number, login)?
+        else {
+            return Ok((answer, stale));
+        };
+        if at > now
+            || at < window.since
+            || (answer == CommentCheck::NotApplied && direct.is_some_and(|row| row.fetched_at > at))
+        {
+            return Ok((answer, stale));
+        }
+        match dates.check(Some(window)) {
+            hit @ CommentCheck::Applied(_) => Ok((hit, false)),
+            CommentCheck::NotApplied if covers(at) => Ok((CommentCheck::NotApplied, false)),
+            _ => Ok((answer, stale)),
+        }
     }
 
     fn stop(&self, batch: &mut CommentBatch, error: &anyhow::Error) {
@@ -898,9 +1016,10 @@ impl AppliedClient {
         login: &str,
         token: &str,
         chunk: &[(usize, String, u64)],
-        now: DateTime<Utc>,
+        read: (DateTime<Utc>, Option<Window>),
         batch: &mut CommentBatch,
     ) -> Result<()> {
+        let (now, window) = read;
         if let Some(reason) = self.halted.get() {
             batch.partial = true;
             batch.warnings.push(reason.clone());
@@ -963,8 +1082,12 @@ impl AppliedClient {
                             .is_none_or(|at| at.as_str() == Some(issue_alias.as_str()))
                 })
             });
+            let mut dates = CommentDates::default();
             let check = match (node.is_null(), error) {
-                (true, Some(error)) if error["type"] == "NOT_FOUND" => CommentCheck::NotApplied,
+                (true, Some(error)) if error["type"] == "NOT_FOUND" => {
+                    dates.complete = true;
+                    CommentCheck::NotApplied
+                }
                 (_, Some(error)) => {
                     batch.partial = true;
                     batch.warnings.push(format!(
@@ -980,17 +1103,18 @@ impl AppliedClient {
                         .push(format!("GitHub returned no comments for {repo}#{number}"));
                     CommentCheck::Unknown
                 }
-                (false, None) => match find_application(&node["comments"]["nodes"], login) {
-                    Some(Some(at)) => CommentCheck::Applied(at),
-                    Some(None) if node["comments"]["pageInfo"]["hasNextPage"] == false => {
-                        CommentCheck::NotApplied
-                    }
-                    Some(None) => {
-                        batch.partial = true;
-                        batch.warnings.push(format!(
-                            "{repo}#{number} has more than {COMMENTS_PER_PAGE} comments; only the first {COMMENTS_PER_PAGE} were read for an application"
-                        ));
-                        CommentCheck::Unknown
+                (false, None) => match application_dates(&node["comments"]["nodes"], login) {
+                    Some(found) => {
+                        dates.dates = found;
+                        dates.complete = node["comments"]["pageInfo"]["hasNextPage"] == false;
+                        let check = dates.check(window);
+                        if check == CommentCheck::Unknown {
+                            batch.partial = true;
+                            batch.warnings.push(format!(
+                                "{repo}#{number} has more than {COMMENTS_PER_PAGE} comments; only the first {COMMENTS_PER_PAGE} were read for an application"
+                            ));
+                        }
+                        check
                     }
                     None => {
                         batch.partial = true;
@@ -1001,8 +1125,8 @@ impl AppliedClient {
                     }
                 },
             };
-            if check != CommentCheck::Unknown {
-                write_check(store, login, repo, *number, check, now)?;
+            if dates.complete || !dates.dates.is_empty() {
+                dates.save(store, &comment_key(login, repo, *number)?, now)?;
             }
             batch.results[*index] = check;
         }
@@ -1015,7 +1139,9 @@ impl AppliedClient {
         repo: &str,
         number: u64,
         batch: &mut CommentBatch,
-    ) -> CommentCheck {
+        window: Option<Window>,
+    ) -> CommentDates {
+        let mut dates = CommentDates::default();
         let mut next = Some(format!(
             "https://{HOST}/repos/{}/issues/{number}/comments?per_page={COMMENTS_PER_PAGE}",
             repo.to_ascii_lowercase()
@@ -1025,7 +1151,7 @@ impl AppliedClient {
             if let Some(reason) = self.halted.get() {
                 batch.partial = true;
                 batch.warnings.push(reason.clone());
-                return CommentCheck::Unknown;
+                return dates;
             }
             if pages == REST_COMMENT_PAGES || !safe_comments_url(&url) {
                 batch.partial = true;
@@ -1033,7 +1159,7 @@ impl AppliedClient {
                     "{repo}#{number} has more than {} comments; only the first ones were read for an application",
                     REST_COMMENT_PAGES as u32 * COMMENTS_PER_PAGE
                 ));
-                return CommentCheck::Unknown;
+                return dates;
             }
             pages += 1;
             let mut request = GetRequest::new(url);
@@ -1046,7 +1172,10 @@ impl AppliedClient {
                         .downcast_ref::<HttpStatus>()
                         .is_some_and(|status| status.status == 410) =>
                 {
-                    return CommentCheck::NotApplied;
+                    return CommentDates {
+                        dates: vec![],
+                        complete: true,
+                    };
                 }
                 Err(error) => {
                     let halts = error
@@ -1060,32 +1189,41 @@ impl AppliedClient {
                             "GitHub could not read the comments of {repo}#{number}: {error:#}"
                         ));
                     }
-                    return CommentCheck::Unknown;
+                    return dates;
                 }
             };
             if response.status == 404 {
-                return CommentCheck::NotApplied;
+                return CommentDates {
+                    dates: vec![],
+                    complete: true,
+                };
             }
             let Some(body) = response.body else {
                 batch.partial = true;
                 batch
                     .warnings
                     .push(format!("GitHub returned no comments for {repo}#{number}"));
-                return CommentCheck::Unknown;
+                return dates;
             };
-            match find_application(&body, login) {
-                Some(Some(at)) => return CommentCheck::Applied(at),
-                Some(None) => next = next_url(&response.headers).map(String::from),
+            match application_dates(&body, login) {
+                Some(found) => {
+                    dates.dates.extend(found);
+                    next = next_url(&response.headers).map(String::from);
+                    dates.complete = next.is_none();
+                    if dates.check(window) != CommentCheck::Unknown {
+                        return dates;
+                    }
+                }
                 None => {
                     batch.partial = true;
                     batch.warnings.push(format!(
                         "GitHub returned unexpected comments for {repo}#{number}"
                     ));
-                    return CommentCheck::Unknown;
+                    return dates;
                 }
             }
         }
-        CommentCheck::NotApplied
+        dates
     }
 }
 
@@ -1165,23 +1303,34 @@ fn parse_search_item(item: &Value) -> Option<Application> {
 /// `None` when `comments` is not a list of comments. Whether a comment is
 /// an application is [`crate::applications::applicant`]'s call.
 pub fn find_application(comments: &Value, login: &str) -> Option<Option<DateTime<Utc>>> {
+    Some(application_dates(comments, login)?.into_iter().min())
+}
+
+fn application_dates(comments: &Value, login: &str) -> Option<Vec<DateTime<Utc>>> {
     let comments = comments.as_array()?;
-    Some(comments.iter().find_map(|comment| {
-        let graphql = comment.get("author").is_some();
-        let comment_view = Comment {
-            author: if graphql {
-                comment["author"]["login"].as_str()
-            } else {
-                comment["user"]["login"].as_str()
-            },
-            bot: comment["author"]["__typename"] == "Bot" || comment["user"]["type"] == "Bot",
-            created_at: time(&comment["createdAt"]).or_else(|| time(&comment["created_at"])),
-            body: comment["body"].as_str().unwrap_or_default(),
-        };
-        applicant(&comment_view)
-            .filter(|author| author.eq_ignore_ascii_case(login))
-            .and(comment_view.created_at)
-    }))
+    Some(
+        comments
+            .iter()
+            .filter_map(|comment| {
+                let graphql = comment.get("author").is_some();
+                let comment_view = Comment {
+                    author: if graphql {
+                        comment["author"]["login"].as_str()
+                    } else {
+                        comment["user"]["login"].as_str()
+                    },
+                    bot: comment["author"]["__typename"] == "Bot"
+                        || comment["user"]["type"] == "Bot",
+                    created_at: time(&comment["createdAt"])
+                        .or_else(|| time(&comment["created_at"])),
+                    body: comment["body"].as_str().unwrap_or_default(),
+                };
+                applicant(&comment_view)
+                    .filter(|author| author.eq_ignore_ascii_case(login))
+                    .and(comment_view.created_at)
+            })
+            .collect(),
+    )
 }
 
 /// One query reading the first comments of every issue. Repository names
@@ -1304,6 +1453,23 @@ pub fn cached_comment_check(
             });
         (check, row.fetched_at)
     }))
+}
+
+/// Directly observed application times for fallback when timeline history is
+/// incomplete. Older cache entries contribute their single known date.
+pub fn cached_application_times(
+    store: &Store,
+    login: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<DateTime<Utc>>> {
+    let Ok(key) = comment_key(login, repo, number) else {
+        return Ok(Vec::new());
+    };
+    match read_row(store, &key)? {
+        Some(row) => Ok(CommentDates::from_cache(&row.body)?.dates),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Records what reading `repo#number`'s comments found for `login`, as
@@ -2305,6 +2471,83 @@ mod tests {
         assert_eq!(again.results[..2], batch.results[..2]);
         assert_eq!(again.results[2], CommentCheck::Unknown);
         assert!(again.partial);
+    }
+
+    #[test]
+    fn direct_comment_reads_keep_the_in_window_reapplication_across_pages_and_cache_hits() {
+        let first: DateTime<Utc> = "2026-11-20T00:00:00Z".parse().unwrap();
+        let again: DateTime<Utc> = "2026-12-03T00:00:00Z".parse().unwrap();
+        let window = Some(Window {
+            since: "2026-12-01T00:00:00Z".parse().unwrap(),
+            until: Some(now()),
+        });
+        let issues = vec![("o/r".to_owned(), 1)];
+        for token in [None, Some("fixture-token")] {
+            let store = Store::memory().unwrap();
+            // An older build only saved the first-ever application date.
+            cache_comment_check(&store, LOGIN, "o/r", 1, Some(first), now()).unwrap();
+            let (offline, _) = scripted(0, token, vec![]);
+            let cached = offline
+                .comments_in_window(&store, LOGIN, &issues, Freshness::Offline, now(), window)
+                .unwrap();
+            assert_eq!(cached.results, [CommentCheck::Unknown]);
+            assert!(cached.partial);
+            let responses = if token.is_some() {
+                let nodes: Vec<_> = [first, again]
+                    .into_iter()
+                    .map(|at| {
+                        json!({
+                            "author":{"login":LOGIN},"createdAt":at,"body":APPLIED_PHRASE
+                        })
+                    })
+                    .collect();
+                vec![(
+                    "https://api.github.com/graphql",
+                    200,
+                    None,
+                    json!({"data":{"r0":{"i1":{
+                        "comments":{"nodes":nodes,"pageInfo":{"hasNextPage":false}}
+                    }}}}),
+                )]
+            } else {
+                let body =
+                    |at| json!([{"user":{"login":LOGIN},"created_at":at,"body":APPLIED_PHRASE}]);
+                vec![
+                    (
+                        "https://api.github.com/repos/o/r/issues/1/comments?per_page=100",
+                        200,
+                        Some(
+                            r#"<https://api.github.com/repos/o/r/issues/1/comments?page=2>; rel="next""#,
+                        ),
+                        body(first),
+                    ),
+                    (
+                        "https://api.github.com/repos/o/r/issues/1/comments?page=2",
+                        200,
+                        None,
+                        body(again),
+                    ),
+                ]
+            };
+            let (client, _) = scripted(2, token, responses);
+            let read = client
+                .comments_in_window(&store, LOGIN, &issues, Freshness::Default, now(), window)
+                .unwrap();
+            assert_eq!(read.results, [CommentCheck::Applied(again)]);
+            assert!(!read.partial);
+            let cached = offline
+                .comments_in_window(&store, LOGIN, &issues, Freshness::Offline, now(), window)
+                .unwrap();
+            assert_eq!(cached.results, read.results);
+            assert!(!cached.partial);
+            assert_eq!(
+                offline
+                    .comments(&store, LOGIN, &issues, Freshness::Offline, now())
+                    .unwrap()
+                    .results,
+                [CommentCheck::Applied(first)]
+            );
+        }
     }
 
     #[test]

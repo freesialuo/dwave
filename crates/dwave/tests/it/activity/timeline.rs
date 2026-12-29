@@ -294,6 +294,19 @@ fn timeline_confirms_in_window_applications_from_shared_history() -> Result<()> 
         assert_eq!(applications.len(), 1, "{row}");
         assert_eq!(applications[0]["at"], within);
     }
+    for flags in [&[][..], &["--reconcile"][..]] {
+        let mut args = vec!["--wave", "1", "--json"];
+        args.extend(flags);
+        let ordinary = read(&run(&fixture, &args), 0)?;
+        let records = ordinary["data"].as_array().unwrap();
+        assert_eq!(records.len(), 2, "{ordinary}");
+        assert!(records.iter().all(|row| row["applied_at"] == within));
+    }
+    let report = read(&run(&fixture, &["--wave", "1", "--summary", "--json"]), 0)?;
+    assert_eq!(
+        report["data"].as_array().unwrap().last().unwrap()["applications"],
+        2
+    );
     Ok(())
 }
 

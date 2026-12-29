@@ -80,7 +80,7 @@ pub(super) fn comment_url(repo: &str, number: u64, value: &Value) -> Option<Stri
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct TimelineEvidence {
-    applications: Vec<VisibleApplication>,
+    pub(super) applications: Vec<VisibleApplication>,
     current_assignees: Option<Vec<String>>,
 }
 

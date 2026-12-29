@@ -17,7 +17,7 @@ use wave_core::{
     applied::{
         applicant_login, cached_comment_check, cancelled, parse_since, slot, status, summarize,
         summarize_slots, validate_login, Application, AppliedClient, AppliedList, ChangeScan,
-        CommentCheck, Slot, Window, COMMENT_BATCH,
+        CommentCheck, Slot, Window, COMMENT_BATCH, REST_COMMENT_PAGES,
     },
     config::parse_duration,
     engine::{Freshness, Refresh, WaveLookup},
@@ -82,6 +82,8 @@ impl Exclusion {
     }
 
     fn relevant<'a>(&'a self, filter: &'a Filter) -> impl Iterator<Item = &'a Application> {
+        // Exclusion matches repository and number regardless of GitHub state:
+        // Wave can still list an application GitHub now describes as closed.
         self.list.applications.iter().filter(move |app| {
             self.keys.contains(&Self::key(&app.repo, app.number))
                 && (filter.repos.is_empty()
@@ -89,10 +91,6 @@ impl Exclusion {
                         .repos
                         .iter()
                         .any(|repo| repo.eq_ignore_ascii_case(&app.repo)))
-                && filter
-                    .state
-                    .as_deref()
-                    .is_none_or(|state| state.eq_ignore_ascii_case(&app.state))
         })
     }
 
@@ -267,7 +265,14 @@ impl App<'_> {
             .iter()
             .map(|app| (app.repo.clone(), app.number))
             .collect();
-        let batch = client.comments(&self.store, &login, &references, freshness, self.now)?;
+        let batch = client.comments_in_window(
+            &self.store,
+            &login,
+            &references,
+            freshness,
+            self.now,
+            window,
+        )?;
         warnings.extend(batch.warnings);
         partial |= batch.partial;
         let mut kept = Vec::new();
@@ -277,7 +282,7 @@ impl App<'_> {
             match check {
                 CommentCheck::Applied(at) => app.applied_at = Some(at),
                 CommentCheck::NotApplied => continue,
-                CommentCheck::Unknown if recent => app.applied_at = None,
+                CommentCheck::Unknown if recent || window.is_some() => app.applied_at = None,
                 CommentCheck::Unknown => {}
             }
             if let Some(window) = &window {
@@ -840,7 +845,7 @@ impl App<'_> {
                 rows.div_ceil(COMMENT_BATCH as u64) + recheck.div_ceil(COMMENT_BATCH as u64)
             })
         } else {
-            rows.map(|rows| rows + recheck)
+            rows.map(|rows| (rows + recheck) * REST_COMMENT_PAGES as u64)
         };
         let requests = match (search.search, comments) {
             (Some(search_pages), Some(comments)) => Some(search.identity + search_pages + comments),
