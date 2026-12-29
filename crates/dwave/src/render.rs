@@ -714,7 +714,7 @@ fn human(out: &mut impl Write, report: &Report, color: bool) -> io::Result<()> {
             }
             if body {
                 writeln!(out, "\nDescription:")?;
-                match data["body"].as_str().filter(|text| !text.trim().is_empty()) {
+                match wave_core::classify::issue_description(data) {
                     Some(text) => {
                         for line in text.lines() {
                             writeln!(out, "{}", clean(line))?;

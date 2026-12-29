@@ -89,6 +89,13 @@ const RULES: &[Rule] = &[
     },
 ];
 
+/// Text of a Wave issue, including records that use the description field.
+pub fn issue_description(issue: &Value) -> Option<&str> {
+    ["body", "description"]
+        .into_iter()
+        .find_map(|key| issue[key].as_str().filter(|text| !text.trim().is_empty()))
+}
+
 /// Returns task categories and their matching cues from the issue's own labels, title and body.
 ///
 /// Each category records up to one cue per source. Descriptions use a narrower set of cues
@@ -103,12 +110,7 @@ pub fn classify(issue: &Value) -> Value {
         .map(normalize)
         .collect();
     let title = normalize(issue["title"].as_str().unwrap_or_default());
-    let body = issue["body"]
-        .as_str()
-        .filter(|body| !body.trim().is_empty())
-        .or_else(|| issue["description"].as_str())
-        .unwrap_or_default();
-    let body = normalize(&visible_body(body));
+    let body = normalize(&visible_body(issue_description(issue).unwrap_or_default()));
 
     let mut matches = Vec::new();
     for rule in RULES {

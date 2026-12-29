@@ -181,3 +181,41 @@ fn powershell_loads_the_script_and_completes() {
         "#,
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_keeps_spaces_in_cache_and_config_paths() {
+    let root = scratch("file-arguments");
+    fs::write(root.join("work file"), "").unwrap();
+    let out = command("bash", &root)
+        .env("DWAVE_BIN", DWAVE)
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            r#"
+            eval "$("$DWAVE_BIN" completions bash)"
+            # Readline normally supplies this builtin's completion context.
+            compopt() { :; }
+            for flag in --db --config; do
+                COMP_WORDS=(dwave "$flag" wor)
+                COMP_CWORD=2
+                _dwave dwave wor "$flag"
+                [[ ${#COMPREPLY[@]} == 1 && ${COMPREPLY[0]} == 'work file' ]] || exit 1
+            done
+            COMP_WORDS=(dwave cache rebuild --to wor)
+            COMP_CWORD=4
+            _dwave dwave wor --to
+            [[ ${#COMPREPLY[@]} == 1 && ${COMPREPLY[0]} == 'work file' ]] || exit 1
+        "#,
+        ])
+        .output();
+    match out {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            eprintln!("skipped: bash is not installed")
+        }
+        out => {
+            stdout(&out.unwrap());
+        }
+    }
+}

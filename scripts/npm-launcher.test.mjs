@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -89,4 +90,33 @@ test('launcher preserves argument boundaries and propagates exit codes 0 and 10'
     assert.equal(result.stderr, '');
   }
   assert.deepEqual(children(), [native, native]);
+});
+
+test('terminating the launcher also terminates its native child', {
+  skip: process.platform === 'win32',
+  timeout: 10_000,
+}, async (t) => {
+  const { root } = fixture(t, { [hostTarget]: 'native' });
+  const native = join(root, 'native', hostTarget, 'native');
+  mkdirSync(dirname(native), { recursive: true });
+  copyFileSync(process.execPath, native);
+  const launcher = spawn(process.execPath, [
+    join(root, 'bin', 'dwave.cjs'), '-e',
+    'console.log(process.pid); setInterval(() => {}, 1000)',
+  ], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const finished = once(launcher, 'exit');
+  t.after(() => launcher.kill('SIGKILL'));
+  const [ready] = await once(launcher.stdout, 'data');
+  const pid = Number(ready.toString().trim());
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  let childExited = false;
+  t.after(() => {
+    if (childExited) return;
+    try { process.kill(pid, 'SIGKILL'); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  });
+  launcher.kill('SIGTERM');
+  assert.deepEqual(await finished, [143, null]);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  childExited = true;
 });

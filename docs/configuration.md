@@ -4,7 +4,7 @@
 
 Override either path for one run with `--config <path>` / `DWAVE_CONFIG` and `--db <path>` / `DWAVE_DB`. To isolate a run (a scratch cache, CI, or an agent sandbox), point both at scratch paths; there is no need to override `HOME`.
 
-Read and change settings with `dwave config get <key>` and `dwave config set <key> <value>`, which validates the value before saving it.
+Read and change settings with `dwave config get <key>` and `dwave config set <key> <value>`, which validates the value before saving it. Edits through a symbolic link update the target configuration. A dangling configuration link must be repaired before an edit.
 
 ## Configuration keys
 
