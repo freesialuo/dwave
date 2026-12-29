@@ -133,7 +133,7 @@ impl RepoHealth {
             window_days: WINDOW_DAYS,
             merged_prs,
             merged_prs_capped: capped(merged, MERGED_SAMPLE),
-            median_merge_hours: median(&hours).map(round_tenth),
+            median_merge_hours: median(&hours),
             p75_merge_hours: nearest_rank(&hours, 0.75).map(round_tenth),
             outside_authors: authors.len() as u64,
             closed_unmerged_prs,
@@ -179,6 +179,10 @@ impl RepoHealth {
     pub fn to_json(&self, now: DateTime<Utc>) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(fields) = value.as_object_mut() {
+            fields.insert(
+                "median_merge_hours".into(),
+                json!(self.median_merge_hours.map(round_tenth)),
+            );
             fields.insert("healthy".into(), self.healthy(now).into());
         }
         value
@@ -514,10 +518,12 @@ impl HealthClient {
         }
 
         if let Some(reason) = stopped {
+            batch.partial = true;
             batch.warnings.push(reason);
         }
         // A query that failed as a whole fails every repository in it alike.
         for failure in failures {
+            batch.partial = true;
             if !batch.warnings.contains(&failure) {
                 batch.warnings.push(failure);
             }
@@ -781,6 +787,52 @@ mod tests {
             "closed": { "nodes": closed },
             "open": { "totalCount": 7 },
         })
+    }
+
+    #[test]
+    fn threshold_uses_unrounded_median_after_cache_roundtrip() -> Result<()> {
+        let store = Store::memory()?;
+        for (language, limit) in [("TypeScript", 12), ("Rust", 48)] {
+            for extra_minutes in [0, 2] {
+                let merged_at = now() - TimeDelta::days(1);
+                let created =
+                    merged_at - TimeDelta::hours(limit) - TimeDelta::minutes(extra_minutes);
+                let prs = (0..8)
+                    .map(|i| {
+                        merged(
+                            &created.to_rfc3339(),
+                            &merged_at.to_rfc3339(),
+                            user(&format!("author{i}")),
+                        )
+                    })
+                    .collect();
+                let mut data = node(prs, vec![]);
+                data["primaryLanguage"]["name"] = json!(language);
+                let health = RepoHealth::from_node(&data, now()).unwrap();
+                cache_health(&store, "org/demo", Some(&health), now())?;
+                let saved = read(&store, "org/demo")?.unwrap().health.unwrap();
+                assert_eq!(
+                    saved.to_json(now())["median_merge_hours"],
+                    json!(limit as f64)
+                );
+                assert_eq!(saved.healthy(now()), extra_minutes == 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_stop_with_stale_health_for_every_repo_is_partial() -> Result<()> {
+        let store = Store::memory()?;
+        let old = sample("Rust", 2.0, 8, "2026-12-15T00:00:00Z");
+        cache_health(&store, "org/demo", Some(&old), now() - TimeDelta::days(1))?;
+        let (github, _) = client(0, Some("token"), vec![]);
+        let result = github.health(&store, &repos(&["org/demo"]), Freshness::Default, now())?;
+        assert_eq!(result.results, [Some(old)]);
+        assert_eq!(result.check.stale, 1);
+        assert!(result.warnings.iter().any(|w| w == BUDGET_WARNING));
+        assert!(result.partial);
+        Ok(())
     }
 
     #[test]

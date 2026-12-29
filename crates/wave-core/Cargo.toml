@@ -13,6 +13,7 @@ chrono.workspace = true
 directories.workspace = true
 fs2.workspace = true
 httpdate.workspace = true
+pulldown-cmark.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

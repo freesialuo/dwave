@@ -1307,19 +1307,19 @@ impl GitHubClient {
         };
         // An error at a repository covers its issues, and one below an
         // issue (in its timeline, say) covers that issue.
-        let error_at = |alias: [&str; 2]| {
-            errors.iter().find(|error| {
-                error["path"]
-                    .as_array()
-                    .is_some_and(|at| at.iter().zip(alias).all(|(at, alias)| at == alias))
-            })
-        };
         for (((key, repo, number, _), slot), (repo_alias, issue_alias)) in
             chunk.iter().zip(slots).zip(&aliases)
         {
             let repository = data.get(repo_alias).unwrap_or(&Value::Null);
             let node = &repository[issue_alias.as_str()];
-            let error = error_at([repo_alias, issue_alias]);
+            let relevant = errors.iter().filter(|error| {
+                error["path"].as_array().is_some_and(|path| {
+                    path.iter()
+                        .zip([repo_alias, issue_alias])
+                        .all(|(field, alias)| field == alias)
+                })
+            });
+            let error = relevant.clone().next();
             let missing = || format!("GitHub issue {repo}#{number} is unavailable");
             // GitHub names the repository or the issue itself as not found.
             // Deeper down, the same error is about a part of the answer.
@@ -1327,42 +1327,63 @@ impl GitHubClient {
                 error["type"] == "NOT_FOUND"
                     && error["path"].as_array().is_some_and(|at| at.len() <= 2)
             };
-            *slot = Some(match (node.is_null(), error) {
-                // A deleted, transferred, or private repository or issue.
-                (true, Some(error)) if not_found(error) => {
-                    let cached = CachedStatus::missing(now);
-                    write_status(store, key, &cached)?;
-                    cached.result(repo, *number)
-                }
-                (_, Some(error)) => GitHubResult::failed(format!(
-                    "GitHub could not check {repo}#{number}: {}",
+            if node.is_null() && error.is_some_and(not_found) {
+                let cached = CachedStatus::missing(now);
+                write_status(store, key, &cached)?;
+                *slot = Some(cached.result(repo, *number));
+                continue;
+            }
+
+            // A renamed repository answers under its new name, and so do its PR URLs.
+            let renamed = repository["nameWithOwner"]
+                .as_str()
+                .filter(|name| !name.eq_ignore_ascii_case(repo) && valid_repo(name).is_ok());
+            let own = renamed.unwrap_or(repo);
+            let status = if error.is_none() {
+                parse_issue(own, node)
+            } else if relevant.clone().all(|e| {
+                matches!(
+                    e["path"][2].as_str(),
+                    Some("timelineItems" | "closedByPullRequestsReferences")
+                )
+            }) {
+                // Only PR fields failed. A confirmed closure or assignment already
+                // settles availability and supersedes an older available verdict.
+                node["state"]
+                    .as_str()
+                    .filter(|state| matches!(*state, "OPEN" | "CLOSED"))
+                    .and_then(|state| taken_without_prs(own, state, graphql_assignees(node)?))
+            } else {
+                None
+            };
+            let Some(mut status) = status else {
+                let message = match error {
+                    Some(error) => format!(
+                        "GitHub could not check {repo}#{number}: {}",
+                        error_message(error)
+                    ),
+                    None if node.is_null() => missing(),
+                    None => format!("GitHub returned unexpected content for {repo}#{number}"),
+                };
+                *slot = Some(GitHubResult::failed(message));
+                continue;
+            };
+            let evidence = parse_applications(&node["comments"]);
+            status.applications = evidence.as_ref().map(|e| Box::new(e.summary()));
+            let cached = CachedStatus {
+                application_events: evidence.map(|e| e.events),
+                renamed: renamed.map(str::to_owned),
+                ..CachedStatus::found(status, now)
+            };
+            write_status(store, key, &cached)?;
+            let mut result = cached.result_for(repo, *number, read);
+            if let Some(error) = error {
+                result.warn(format!(
+                    "GitHub could not read PR links for {repo}#{number}: {}",
                     error_message(error)
-                )),
-                (true, None) => GitHubResult::failed(missing()),
-                (false, None) => {
-                    // A renamed repository answers under its new name, and
-                    // so do the URLs of its pull requests.
-                    let renamed = repository["nameWithOwner"].as_str().filter(|name| {
-                        !name.eq_ignore_ascii_case(repo) && valid_repo(name).is_ok()
-                    });
-                    match parse_issue(renamed.unwrap_or(repo), node) {
-                        Some(mut status) => {
-                            let evidence = parse_applications(&node["comments"]);
-                            status.applications = evidence.as_ref().map(|e| Box::new(e.summary()));
-                            let cached = CachedStatus {
-                                application_events: evidence.map(|e| e.events),
-                                renamed: renamed.map(str::to_owned),
-                                ..CachedStatus::found(status, now)
-                            };
-                            write_status(store, key, &cached)?;
-                            cached.result_for(repo, *number, read)
-                        }
-                        None => GitHubResult::failed(format!(
-                            "GitHub returned unexpected content for {repo}#{number}"
-                        )),
-                    }
-                }
-            });
+                ));
+            }
+            *slot = Some(result);
         }
         Ok(())
     }
@@ -1541,14 +1562,21 @@ impl IssueFacts {
     /// so the status holds none ([`GhIssueStatus::prs`] is `None`) and is
     /// [`GhIssueStatus::truncated`]: its lists are not compared.
     fn taken(&self, repo: &str) -> Option<GhIssueStatus> {
-        let assignees = self.assignees.iter().cloned();
-        let status = GhIssueStatus::derive(repo, &self.state, assignees, [], None, true);
-        status.taken_by?;
-        Some(GhIssueStatus {
-            prs: None,
-            ..status
-        })
+        taken_without_prs(repo, &self.state, self.assignees.iter().cloned())
     }
+}
+
+fn taken_without_prs(
+    repo: &str,
+    state: &str,
+    assignees: impl IntoIterator<Item = String>,
+) -> Option<GhIssueStatus> {
+    let status = GhIssueStatus::derive(repo, state, assignees, [], None, true);
+    status.taken_by?;
+    Some(GhIssueStatus {
+        prs: None,
+        ..status
+    })
 }
 
 impl GitHubClient {
@@ -1842,16 +1870,21 @@ pub(crate) fn error_message(error: &Value) -> String {
     }
 }
 
+fn graphql_assignees(node: &Value) -> Option<Vec<String>> {
+    node["assignees"]["nodes"]
+        .as_array()?
+        .iter()
+        .map(|user| user["login"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// The status in one `issue` node of a batch response. `None` when the
 /// node is not a complete answer: a part GitHub left out or nulled (as it
 /// does when resolving it fails) could be the pull request that takes the
 /// issue.
 fn parse_issue(repo: &str, node: &Value) -> Option<GhIssueStatus> {
     let state = node["state"].as_str()?;
-    let mut assignees = Vec::new();
-    for user in node["assignees"]["nodes"].as_array()? {
-        assignees.push(user["login"].as_str()?.to_owned());
-    }
+    let assignees = graphql_assignees(node)?;
     let pull_request = |node: &Value, closes: bool| -> Option<GhPr> {
         Some(GhPr::new(
             node["url"].as_str()?,
@@ -3265,6 +3298,45 @@ mod tests {
             offline.results[1].warnings,
             ["no cached GitHub response in offline mode"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn graphql_pr_field_failure_preserves_decisive_issue_facts_in_cache() -> Result<()> {
+        for (state, names, reason) in [
+            ("CLOSED", vec![], TakenBy::Closed),
+            ("OPEN", vec!["sam"], TakenBy::Assignee),
+        ] {
+            let store = Store::memory()?;
+            cache_status(
+                &store,
+                "o/r",
+                17,
+                Some(&GhIssueStatus::new("o/r", "open", [], [])),
+                time(),
+            )?;
+            let mut issue = node(state, &names, json!([]), json!([]));
+            issue["timelineItems"] = Value::Null;
+            let github = scripted(
+                1,
+                Some("token"),
+                [graphql(json!({
+                    "data":{"r0":{"i17":issue}},
+                    "errors":[{"path":["r0","i17","timelineItems"],"message":"timeline unavailable"}],
+                }))],
+            )?;
+            let now = time() + TimeDelta::minutes(1);
+            for mode in [Freshness::Fresh, Freshness::Offline] {
+                let result = &github.statuses(&store, &[("o/r", 17)], mode, now)?.results[0];
+                assert!(result.verified());
+                let status = result.status.as_ref().unwrap();
+                assert_eq!(status.available, Some(false));
+                assert_eq!(status.taken_by, Some(reason));
+                assert!(status.truncated && status.prs.is_none());
+                assert_eq!(result.as_of, Some(now));
+            }
+            assert_eq!(github.requests(), 1);
+        }
         Ok(())
     }
 
