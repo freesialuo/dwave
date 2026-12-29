@@ -428,3 +428,37 @@ fn broken_cache_pages_do_not_prevent_recovery_of_independent_history() -> Result
     assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
+
+#[test]
+fn rebuild_skips_unreadable_inspections_and_preserves_independent_scopes() -> Result<()> {
+    let files = Fixture::new()?;
+    let store = Store::open(files.source())?;
+    let db = Connection::open(files.source())?;
+    db.execute_batch(
+        r#"INSERT INTO github_cache(url,body,fetched_at) VALUES
+           ('inspection:v1:o/bad','{"repo":"o/bad","files":23}','2026-01-01T00:00:00Z');
+           INSERT INTO issues(id,raw_json,fetched_at) VALUES
+           ('good','{"id":"good"}',1000),('bad','{',1000),('unrelated','{',1000);
+           INSERT INTO sync_state VALUES ('intact','{}',1000),('incomplete','{}',1000);
+           INSERT INTO scope_membership VALUES
+           ('intact',1,'good',0,1000,0),('incomplete',1,'good',0,1000,0),
+           ('incomplete',1,'bad',1,1000,0);"#,
+    )?;
+    drop(db);
+    drop(store);
+    let diagnosis = doctor(files.source());
+    assert!(diagnosis
+        .problems
+        .iter()
+        .any(|s| s.contains("github_cache")));
+    let report = rebuild(files.source(), files.destination())?;
+    assert!(report.partial);
+    assert_eq!(report.recovered["github_cache"], 0);
+    assert_eq!(report.recovered["sync_state"], 1);
+    assert_eq!(report.recovered["scope_membership"], 1);
+    let db = Connection::open(files.destination())?;
+    let scope: String = db.query_row("SELECT scope FROM scope_membership", [], |r| r.get(0))?;
+    assert_eq!(scope, "intact");
+    assert_eq!(doctor(files.destination()).status, CacheStatus::Healthy);
+    Ok(())
+}

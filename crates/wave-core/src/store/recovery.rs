@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::types::ValueRef;
 use rusqlite::{params_from_iter, Connection, ErrorCode, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -261,6 +261,9 @@ fn valid_github_body(key: &str, text: &str) -> bool {
     if key.starts_with("applied:search:") {
         return serde_json::from_str::<crate::applied::CachedSearch>(text).is_ok();
     }
+    if key.starts_with("inspection:v1:") {
+        return serde_json::from_str::<crate::inspect::Inspection>(text).is_ok();
+    }
     if key.starts_with("activity:v1:") {
         return serde_json::from_str::<crate::github::activity::History>(text).is_ok();
     }
@@ -364,6 +367,7 @@ fn scan_table(
     table: &str,
     output: Option<&Connection>,
     report: &mut RebuildReport,
+    damaged_scopes: &mut Option<BTreeSet<String>>,
 ) -> Result<()> {
     let columns = schema
         .prepare("SELECT name, type, [notnull] OR pk FROM pragma_table_info(?1) ORDER BY cid")?
@@ -402,20 +406,32 @@ fn scan_table(
             } else if last_read.is_some_and(|last| id <= last) {
                 return Ok(false);
             }
-            let Some(values) = values(table, &columns, row) else {
-                invalid += 1;
-                return Ok(true);
-            };
-            if let Some(insert) = &mut insert {
-                if let Err(e) = insert.execute(params_from_iter(values)) {
-                    if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) {
-                        invalid += 1;
-                        return Ok(true);
+            let copied = match (values(table, &columns, row), &mut insert) {
+                (None, _) => false,
+                (Some(values), Some(insert)) => match insert.execute(params_from_iter(values)) {
+                    Ok(_) => true,
+                    Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+                        false
                     }
-                    return Err(e).context("write destination cache");
+                    Err(e) => return Err(e).context("write destination cache"),
+                },
+                (Some(_), None) => true,
+            };
+            if copied {
+                recovered += 1;
+            } else {
+                invalid += 1;
+                if table == "scope_membership" {
+                    if let Some(scopes) = damaged_scopes {
+                        match row.get::<_, String>("scope") {
+                            Ok(scope) => {
+                                scopes.insert(scope);
+                            }
+                            Err(_) => *damaged_scopes = None,
+                        }
+                    }
                 }
             }
-            recovered += 1;
             Ok(true)
         })?;
         let Some(error) = error else { break };
@@ -426,6 +442,9 @@ fn scan_table(
             return Err(error.into());
         }
         if order == "ASC" {
+            if table == "scope_membership" {
+                *damaged_scopes = None;
+            }
             report
                 .skipped
                 .push(format!("{table}: unreadable rows ({error})"));
@@ -478,30 +497,50 @@ fn scan_tables(
             .skipped
             .push(format!("{unknown} unrecognized table(s)"));
     }
-    let mut broken_listing = false;
+    // Foreign keys reject membership rows whose issue or state could not
+    // be recovered. Only those scopes lose coverage unless the membership
+    // table itself is unreadable and we cannot identify the affected scopes.
+    let mut damaged_scopes = Some(BTreeSet::new());
     for table in known {
-        let before = report.skipped.len();
         if actual.contains(&table) {
             if !expected.contains(&table) {
                 report
                     .source_issues
                     .push(format!("{table}: unexpected for schema version {version}"));
             }
-            scan_table(db, &schema, &table, output, &mut report)?;
+            scan_table(
+                db,
+                &schema,
+                &table,
+                output,
+                &mut report,
+                &mut damaged_scopes,
+            )?;
         } else if expected.contains(&table) {
             report.skipped.push(format!("{table}: missing table"));
-        }
-        if report.skipped.len() != before
-            && matches!(table.as_str(), "issues" | "sync_state" | "scope_membership")
-        {
-            broken_listing = true;
+            if table == "scope_membership" {
+                damaged_scopes = None;
+            }
         }
     }
-    if let Some(output) = output.filter(|_| broken_listing) {
-        // An incomplete membership must never look like a complete sync.
-        output.execute("DELETE FROM sync_state", [])?;
+    if let Some(output) = output {
+        match damaged_scopes {
+            Some(scopes) if scopes.is_empty() => return Ok(report),
+            Some(scopes) => {
+                let mut drop_scope = output.prepare("DELETE FROM sync_state WHERE scope = ?1")?;
+                for scope in scopes {
+                    drop_scope.execute([scope])?;
+                }
+            }
+            None => {
+                output.execute("DELETE FROM sync_state", [])?;
+            }
+        }
         for table in ["sync_state", "scope_membership"] {
-            if report.recovered.insert(table.into(), 0).unwrap_or(0) != 0 {
+            let count: i64 =
+                output.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            let count = u64::try_from(count)?;
+            if report.recovered.insert(table.into(), count).unwrap_or(0) > count {
                 report
                     .skipped
                     .push(format!("{table}: discarded incomplete listings"));
