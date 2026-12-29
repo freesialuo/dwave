@@ -3354,3 +3354,53 @@ fn wave_follow_up_requires_an_explicit_scope() {
     }
     assert!(!fixture.root.join("cache.db").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn config_edits_follow_existing_file_links() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new("linked-config");
+    let link = fixture.root.join("config.toml");
+    symlink("settings.toml", &link).unwrap();
+    // A dangling link must survive an unsuccessful edit.
+    assert_status(&fixture.run(&["config", "set", "max_requests", "30"]), 1);
+    assert!(link.is_symlink());
+    fs::write(fixture.root.join("settings.toml"), "max_requests = 40\n").unwrap();
+    assert_status(&fixture.run(&["config", "set", "max_requests", "30"]), 0);
+    assert!(link.is_symlink());
+    let out = fixture.run(&[
+        "--config",
+        "settings.toml",
+        "config",
+        "get",
+        "max_requests",
+        "--json",
+    ]);
+    assert_eq!(envelope(&out, 0)["data"]["value"], 30);
+}
+
+#[test]
+fn issue_body_uses_the_same_description_as_classification() {
+    let fixture = Fixture::new("description-only");
+    fixture
+        .store()
+        .upsert_issue(
+            &json!({
+                "id": ISSUE_ID, "body": "   ", "description": "Please add unit tests."
+            }),
+            Utc::now(),
+        )
+        .unwrap();
+    let out = fixture.run(&[
+        "issue",
+        "show",
+        ISSUE_ID,
+        "--offline",
+        "--body",
+        "--classify",
+    ]);
+    assert_status(&out, 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Description:\nPlease add unit tests."));
+    assert!(text.contains("body: unit tests"));
+}

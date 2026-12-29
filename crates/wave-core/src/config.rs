@@ -349,33 +349,42 @@ impl ConfigFile {
     }
 
     pub fn load(&self) -> Result<Config> {
-        let config = self.read_config()?;
+        let config = Self::read_config(&self.path)?;
         config
             .validate()
             .with_context(|| format!("validate {}", self.path.display()))?;
         Ok(config)
     }
 
-    fn read_config(&self) -> Result<Config> {
-        let contents = match fs::read_to_string(&self.path) {
+    fn read_config(path: &Path) -> Result<Config> {
+        let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Config::default()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("read {}", self.path.display()))
-            }
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
-        toml::from_str(&contents).with_context(|| format!("parse {}", self.path.display()))
+        toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))
     }
 
     /// Reload under the same lock used for writes to preserve simultaneous edits.
     pub fn update<T>(&self, edit: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
-        let parent = self
-            .path
+        // Resolve an existing file link before choosing the lock and staging
+        // paths so edits through either name serialize on the same target.
+        let target;
+        let path = if self.path.is_symlink() {
+            target = self
+                .path
+                .canonicalize()
+                .with_context(|| format!("resolve configuration link {}", self.path.display()))?;
+            target.as_path()
+        } else {
+            self.path.as_path()
+        };
+        let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        let lock_path = sibling_with_suffix(&self.path, ".lock")?;
+        let lock_path = sibling_with_suffix(path, ".lock")?;
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -385,11 +394,11 @@ impl ConfigFile {
         lock.lock()
             .with_context(|| format!("lock {}", lock_path.display()))?;
 
-        let mut config = self.read_config()?;
+        let mut config = Self::read_config(path)?;
         let output = edit(&mut config)?;
         config.validate()?;
         let encoded = toml::to_string_pretty(&config)?;
-        let staging = sibling_with_suffix(&self.path, ".next")?;
+        let staging = sibling_with_suffix(path, ".next")?;
         {
             let mut file =
                 File::create(&staging).with_context(|| format!("open {}", staging.display()))?;
@@ -398,8 +407,7 @@ impl ConfigFile {
             file.sync_all()
                 .with_context(|| format!("sync {}", staging.display()))?;
         }
-        fs::rename(&staging, &self.path)
-            .with_context(|| format!("replace {}", self.path.display()))?;
+        fs::rename(&staging, path).with_context(|| format!("replace {}", path.display()))?;
         Ok(output)
     }
 }

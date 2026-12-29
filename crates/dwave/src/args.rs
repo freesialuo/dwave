@@ -23,11 +23,11 @@ pub struct Cli {
     pub ndjson: bool,
 
     /// Override the SQLite cache path.
-    #[arg(global = true, long, env = "DWAVE_DB", value_name = "PATH")]
+    #[arg(global = true, long, env = "DWAVE_DB", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub db: Option<PathBuf>,
 
     /// Override the TOML configuration path.
-    #[arg(global = true, long, env = "DWAVE_CONFIG", value_name = "PATH")]
+    #[arg(global = true, long, env = "DWAVE_CONFIG", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub config: Option<PathBuf>,
 
     /// Show request metrics on stderr.
@@ -649,7 +649,7 @@ pub enum CacheCommand {
     /// Recover into a new file and validate it. Never switch databases automatically.
     Rebuild {
         /// New destination path in an existing private directory.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
         to: PathBuf,
     },
     /// Show counts for the local cache.
