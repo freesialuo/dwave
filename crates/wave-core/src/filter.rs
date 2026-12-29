@@ -361,11 +361,32 @@ impl Filter {
             && (self.has_pr == Some(false) || self.assigned == Some(false))
     }
 
+    pub(crate) fn matches_repo(&self, issue: &Value, repo_id: Option<&str>) -> bool {
+        self.repos.is_empty()
+            || repo_id.is_some_and(|id| {
+                issue["repo"]["id"]
+                    .as_str()
+                    .or_else(|| issue["repoId"].as_str())
+                    == Some(id)
+            })
+            || repo_name(issue).is_some_and(|name| {
+                self.repos
+                    .iter()
+                    .any(|repo| repo.eq_ignore_ascii_case(name))
+            })
+    }
+
     /// Whether `issue` passes every local check. With `wave_pr`, the row comes
     /// from a listing built with this filter's PR predicate: Wave then counts
     /// it as having a PR even where it shows no link. A visible link still
     /// contradicts a no-PR listing, which may be older than the row.
-    pub(crate) fn matches(&self, issue: &Value, wave_pr: bool, now: DateTime<Utc>) -> bool {
+    pub(crate) fn matches(
+        &self,
+        issue: &Value,
+        wave_pr: bool,
+        now: DateTime<Utc>,
+        repo_id: Option<&str>,
+    ) -> bool {
         let state = issue["state"].as_str();
         let pending = issue["pendingApplicationsCount"].as_u64();
         let label_rows = issue["labels"].as_array();
@@ -392,12 +413,7 @@ impl Filter {
                 // payload has no explicit application history.
                 has_applications(issue).is_none_or(|actual| actual != never)
             })
-            && (self.repos.is_empty()
-                || repo_name(issue).is_some_and(|name| {
-                    self.repos
-                        .iter()
-                        .any(|repo| repo.eq_ignore_ascii_case(name))
-                }))
+            && self.matches_repo(issue, repo_id)
             && self.labels.iter().all(|wanted| {
                 label_rows.is_some_and(|labels| {
                     labels.iter().any(|label| {

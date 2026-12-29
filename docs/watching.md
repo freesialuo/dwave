@@ -21,7 +21,7 @@ Human watch output shows the last known `OWNER/REPO#N` alongside the Wave ID whe
 - `assignees_changed` (`from`, `to`)
 - `pr_linked` (`url`) / `pr_unlinked` (`url`)
 - `state_changed` (`from`, `to`)
-- `points_changed` (`from`, `to`)
+- `points_changed` (`from`, `to`, including fractional base points)
 - `github_changed` (`from`, `to`; compares state, assignees, and `linked_prs`, which every version records, plus each PR's state where both snapshots have `prs`; for a `truncated` status it compares state, assignees, the verdict (becoming unknown is not a change; unknown becoming taken is), the PRs both list, and closing PRs, not the lists themselves, and only state and assignees when its PRs were not read). When GitHub confirms the facts but they leave the verdict open (`available: null`), the snapshot still records them and the run is partial.
 - `disappeared` / `reappeared`
 

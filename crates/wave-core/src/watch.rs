@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::engine::Freshness;
 use crate::filter::is_present;
@@ -28,7 +28,7 @@ pub struct Snapshot {
     pub assignees: Vec<Value>,
     pub pr_link: Option<String>,
     pub state: Option<String>,
-    pub points: Option<u64>,
+    pub points: Option<Number>,
     pub github: Option<GhIssueStatus>,
     pub github_as_of: Option<DateTime<Utc>>,
 }
@@ -53,7 +53,7 @@ impl Snapshot {
             assignees,
             pr_link: text("prLink").filter(|link| !link.is_empty()),
             state: text("state"),
-            points: field("points").and_then(Value::as_u64),
+            points: field("points").and_then(Value::as_number).cloned(),
             github: None,
             github_as_of: None,
         }
@@ -94,8 +94,8 @@ pub enum ChangeKind {
         to: Option<String>,
     },
     PointsChanged {
-        from: Option<u64>,
-        to: Option<u64>,
+        from: Option<Number>,
+        to: Option<Number>,
     },
     #[serde(rename = "github_changed")]
     GitHubChanged {
@@ -187,7 +187,8 @@ impl<'a> Watcher<'a> {
                 };
                 if let Some(issue) = &issue {
                     ensure!(
-                        issue["id"].as_str() == Some(id),
+                        issue["id"].as_str().is_some_and(|actual| actual == id
+                            || (crate::engine::is_uuid(id) && actual.eq_ignore_ascii_case(id))),
                         "Wave returned a different issue for {id}"
                     );
                     self.store.upsert_issue(issue, self.now)?;
@@ -325,18 +326,19 @@ impl Store {
 
     pub fn watch_add(&self, id: &str, note: Option<&str>, now: DateTime<Utc>) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO watchlist(issue_id,note,added_at) VALUES(?1,?2,?3)
+            "INSERT INTO watchlist(issue_id,note,added_at) VALUES(
+             coalesce((SELECT issue_id FROM watchlist WHERE ?4 AND issue_id=?1 COLLATE NOCASE LIMIT 1),?1),?2,?3)
              ON CONFLICT(issue_id) DO UPDATE SET note=COALESCE(excluded.note,watchlist.note)",
-            params![id, note, db_time(now)],
+            params![id, note, db_time(now), crate::engine::is_uuid(id)],
         )?;
         Ok(())
     }
 
     pub fn watch_remove(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM watchlist WHERE issue_id=?1", [id])?
-            > 0)
+        Ok(self.conn.execute(
+            "DELETE FROM watchlist WHERE issue_id=?1 OR (?2 AND issue_id=?1 COLLATE NOCASE)",
+            params![id, crate::engine::is_uuid(id)],
+        )? > 0)
     }
 
     pub fn watchlist(&self) -> Result<Vec<WatchEntry>> {
@@ -367,17 +369,24 @@ impl Store {
                     (SELECT p.data FROM snapshots p
                      WHERE p.issue_id=s.issue_id AND p.id<s.id ORDER BY p.id DESC LIMIT 1)
              FROM snapshots s
-             WHERE (?1 IS NULL OR s.issue_id=?1) AND (?2 IS NULL OR s.taken_at>=?2)
+             WHERE (?1 IS NULL OR s.issue_id=?1 OR (?3 AND s.issue_id=?1 COLLATE NOCASE)) AND (?2 IS NULL OR s.taken_at>=?2)
              ORDER BY s.id DESC",
         )?;
-        let rows = query.query_map(params![id, since.map(db_time)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?;
+        let rows = query.query_map(
+            params![
+                id,
+                since.map(db_time),
+                id.is_some_and(crate::engine::is_uuid)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )?;
         rows.map(|row| {
             let (issue_id, taken_at, current, previous) = row?;
             let taken_at = taken_at.parse().context("invalid snapshot timestamp")?;
@@ -514,8 +523,8 @@ fn events(
     }
     if previous.points != current.points {
         push(ChangeKind::PointsChanged {
-            from: previous.points,
-            to: current.points,
+            from: previous.points.clone(),
+            to: current.points.clone(),
         });
     }
     match (&previous.github, &current.github) {
@@ -571,6 +580,40 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         "2026-11-24T12:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn fractional_point_changes_retain_the_numeric_scores() -> Result<()> {
+        let mut store = Store::memory()?;
+        let source = Fixture(RefCell::new(VecDeque::new()));
+        store.watch_add(ID, None, now())?;
+        for (i, (points, previous)) in [
+            (json!(7.5), None),
+            (json!(8.5), Some(json!(7.5))),
+            (json!(9), Some(json!(8.5))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = now() + TimeDelta::seconds(i as i64);
+            let row = json!({"id": ID, "points": points});
+            assert_eq!(
+                serde_json::to_value(crate::Issue::try_from(&row)?)?["points"],
+                points
+            );
+            store.upsert_issue(&row, at)?;
+            let result =
+                Watcher::new(&mut store, &source, at, TTL, Freshness::Offline).check(None)?;
+            if let Some(from) = previous {
+                let events = serde_json::to_value(&result.changes)?;
+                assert_eq!(result.changes.len(), 1);
+                assert_eq!(events[0]["from"], from);
+                assert_eq!(events[0]["to"], points);
+            } else {
+                assert!(result.changes.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -637,8 +680,8 @@ mod tests {
                     to: Some("in_progress".into())
                 },
                 &ChangeKind::PointsChanged {
-                    from: Some(100),
-                    to: Some(250)
+                    from: Some(100.into()),
+                    to: Some(250.into())
                 },
             ]
         );

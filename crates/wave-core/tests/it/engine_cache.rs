@@ -6110,3 +6110,123 @@ fn an_absence_inferred_from_a_listing_leaves_the_cached_uuid_alone() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn an_application_departure_is_removed_before_a_resumed_pr_partition() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = issue("a", 5, false, "2026-01-01T00:00:00Z");
+    let mut applied = row.clone();
+    applied["updatedAt"] = json!("2026-01-01T01:00:00Z");
+    // An application that is no longer pending may be visible only through
+    // Wave's hasApplications partition.
+    let source = Fixture::new([
+        Reply::Program,
+        page(1, None, None, 1, vec![row.clone()]),
+        page(100, None, None, 1, vec![row]),
+        Reply::Program,
+        page(100, None, None, 1, vec![applied]),
+        page(100, None, None, 0, vec![]),
+        page(100, None, None, 0, vec![]),
+    ]);
+    let filter = Filter {
+        never_applied: Some(true),
+        has_pr: Some(false),
+        ..Filter::default()
+    };
+    let all = ListingOptions {
+        all: true,
+        ..Default::default()
+    };
+    let first =
+        Engine::new(&mut store, &source, EngineConfig::default()).list("stellar", &filter, all)?;
+    assert_eq!(ids(&first), ["a"]);
+    let short = EngineConfig {
+        max_requests: 2,
+        ..Default::default()
+    };
+    let interrupted = Engine::new(&mut store, &source, short).list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            freshness: Freshness::Fresh,
+            ..all
+        },
+    )?;
+    assert!(interrupted.partial);
+    let resumed =
+        Engine::new(&mut store, &source, EngineConfig::default()).list("stellar", &filter, all)?;
+    assert!(resumed.data.is_empty() && resumed.total_exact && !resumed.partial);
+    let sent: Vec<_> = source
+        .queries()
+        .iter()
+        .map(|q| (q.has_applications, q.has_pr))
+        .collect();
+    assert_eq!(
+        &sent[2..],
+        &[
+            (Some(true), None),
+            (Some(false), Some(true)),
+            (Some(false), Some(false))
+        ]
+    );
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn catalogue_name_finds_available_rows_with_the_previous_name() -> Result<()> {
+    let mut store = Store::memory()?;
+    let row = available_issue("a", "owner/previous", Some(REPO_UUID), 50);
+    let source = Fixture::new([
+        Reply::Program,
+        catalogue_page(None, 1, 1, false, vec![repo_record(REPO, REPO_UUID, 1, 0)]),
+        page(1, None, None, 1, vec![row.clone()]),
+        page(100, None, None, 1, vec![row]),
+    ]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    let ranked = engine.ranked_repos("stellar", &ranked_by(RepoOrder::Available))?;
+    assert_eq!(ranked.data[0][AVAILABLE_FIELD]["issues"], 1);
+    let mut filter = available_filter();
+    filter.repos = vec![REPO.into()];
+    let offline = engine.list(
+        "stellar",
+        &filter,
+        ListingOptions {
+            all: true,
+            freshness: Freshness::Offline,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(ids(&offline), ["a"]);
+    assert!(!offline.partial);
+    source.complete();
+    Ok(())
+}
+
+#[test]
+fn mixed_case_issue_uuid_reuses_the_existing_cache_key() -> Result<()> {
+    let mut store = Store::memory()?;
+    let id = "12fd5c8a-7fbe-4875-988e-6486ac9d7848";
+    let upper = id.to_uppercase();
+    let source = Fixture::new([Reply::Issue(Some(json!({"id":upper}))), Reply::Issue(None)]);
+    let mut engine = Engine::new(&mut store, &source, EngineConfig::default());
+    for (reference, mode) in [
+        (id, Freshness::Fresh),
+        (id, Freshness::Default),
+        (&upper, Freshness::Offline),
+    ] {
+        let result = engine.issue(reference, mode, "stellar")?;
+        assert_eq!(result.data.unwrap()["id"], upper);
+        assert!(!result.partial);
+    }
+    assert!(engine
+        .issue(id, Freshness::Fresh, "stellar")?
+        .data
+        .is_none());
+    assert!(engine
+        .issue(&upper, Freshness::Offline, "stellar")?
+        .data
+        .is_none());
+    source.complete();
+    Ok(())
+}

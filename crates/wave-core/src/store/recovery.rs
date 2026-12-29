@@ -303,7 +303,7 @@ fn valid_text(table: &str, name: &str, text: &str, row: &Row<'_>) -> bool {
         ("snapshots", "data") => serde_json::from_str::<Snapshot>(text).is_ok(),
         ("applied_baselines", "body") => crate::applied::valid_baseline(text),
         ("sync_state", "state_json") => serde_json::from_str::<ScopeState>(text).is_ok(),
-        ("waves", "raw_json") => serde_json::from_str::<Vec<serde_json::Value>>(text).is_ok(),
+        ("waves", "raw_json") => serde_json::from_str::<super::WaveSchedule>(text).is_ok(),
         (_, "raw_json" | "body") => serde_json::from_str::<serde_json::Value>(text).is_ok(),
         (_, "added_at" | "taken_at" | "fetched_at") => text.parse::<DateTime<Utc>>().is_ok(),
         _ => true,

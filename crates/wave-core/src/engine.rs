@@ -693,22 +693,123 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
     }
 
     pub fn waves(&mut self, program_id: &str, freshness: Freshness) -> Result<Refresh<Vec<Value>>> {
+        use crate::store::WaveSchedule;
+        // Serialize schedule page checkpoints so one refresh cannot replace a
+        // completed schedule with a prefix from another run.
+        let guard = if freshness == Freshness::Offline {
+            None
+        } else {
+            self.store
+                .lock_scope(&format!("waves:{program_id}"), SCOPE_LOCK_WAIT)?
+        };
         let cached = self.store.cached_waves(program_id)?;
         let now = Utc::now();
         let ttl = self.config.waves_ttl;
-        let as_of = cached.as_ref().map(|value| value.fetched_at);
-        if freshness.allows_fetch(as_of, ttl, now) {
-            match self.request(|source| source.waves(program_id, PAGE_LIMIT)) {
-                Some(result) => {
-                    let data = result?;
-                    let now = Utc::now();
-                    self.store.save_waves(program_id, &data, now)?;
-                    return Ok(Refresh::fetched(data, now));
+        let as_of = cached.as_ref().map(|row| row.fetched_at);
+        let next = cached.as_ref().and_then(|row| row.data.next_page);
+        let cached_result = |budget| {
+            let rows = cached.clone().map(|row| Cached {
+                data: row.data.data,
+                fetched_at: row.fetched_at,
+            });
+            let mut result = cached_value(rows, Vec::new(), budget, "waves", ttl, now);
+            if next.is_some() {
+                result.partial = true;
+                result.warnings.push(
+                    "the cached Wave schedule is incomplete; rerun online to continue".into(),
+                );
+            }
+            result
+        };
+        if freshness == Freshness::Offline
+            || (next.is_none() && !freshness.allows_fetch(as_of, ttl, now))
+        {
+            return Ok(cached_result(false));
+        }
+        if guard.is_none() {
+            let mut result = cached_result(false);
+            result.partial = true;
+            result
+                .warnings
+                .push("another process is refreshing the Wave schedule".into());
+            return Ok(result);
+        }
+        let mut page = if freshness == Freshness::Fresh {
+            1
+        } else {
+            next.unwrap_or(1)
+        };
+        let mut rows = if page == 1 {
+            Vec::new()
+        } else {
+            cached.as_ref().unwrap().data.data.clone()
+        };
+        let mut seen: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        // A resumed schedule is only as recent as its first page.
+        let mut as_of = if page > 1 { as_of } else { None };
+        let mut advanced = false;
+        loop {
+            let Some(result) =
+                self.request(|source| source.waves_page(program_id, PAGE_LIMIT, page))
+            else {
+                if advanced {
+                    return Ok(Refresh {
+                        data: rows, as_of, partial: true,
+                        warnings: vec!["request budget reached before finishing the Wave schedule; rerun to continue".into()],
+                    });
                 }
-                None => return Ok(cached_value(cached, Vec::new(), true, "waves", ttl, now)),
+                return Ok(cached_result(true));
+            };
+            let fetched = result?;
+            let before = rows.len();
+            for row in fetched.data {
+                if row["id"]
+                    .as_str()
+                    .is_none_or(|id| seen.insert(id.to_owned()))
+                {
+                    rows.push(row);
+                }
+            }
+            let more = fetched.next_cursor.is_some();
+            ensure!(
+                !more || rows.len() > before,
+                "Wave schedule page made no progress"
+            );
+            let short = !more
+                && fetched
+                    .total
+                    .is_some_and(|total| (rows.len() as u64) < total);
+            let next_page = if short {
+                Some(1)
+            } else if more {
+                Some(page.checked_add(1).context("Wave schedule page overflow")?)
+            } else {
+                None
+            };
+            let at = *as_of.get_or_insert_with(Utc::now);
+            let schedule = WaveSchedule {
+                data: rows,
+                next_page,
+            };
+            self.store.save_waves(program_id, &schedule, at)?;
+            rows = schedule.data;
+            if short {
+                return Ok(Refresh {
+                    data: rows, as_of, partial: true,
+                    warnings: vec!["Wave's final schedule page fell short of its reported total; rerun online to refresh the schedule".into()],
+                });
+            }
+            match next_page {
+                Some(next) => {
+                    page = next;
+                    advanced = true;
+                }
+                None => return Ok(Refresh::fetched(rows, at)),
             }
         }
-        Ok(cached_value(cached, Vec::new(), false, "waves", ttl, now))
     }
 
     /// One page of a program's repositories, cached for the listing TTL.
@@ -2712,11 +2813,17 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         );
         let schedule = if filter.applicants_wave.is_some() {
             let cached = self.store.cached_waves(program_key)?;
-            Some(u64::from(options.freshness.allows_fetch(
-                cached.map(|waves| waves.fetched_at),
-                self.config.waves_ttl,
-                now,
-            )))
+            Some(u64::from(
+                online
+                    && (cached
+                        .as_ref()
+                        .is_some_and(|waves| waves.data.next_page.is_some())
+                        || options.freshness.allows_fetch(
+                            cached.map(|waves| waves.fetched_at),
+                            self.config.waves_ttl,
+                            now,
+                        )),
+            ))
         } else {
             None
         };
@@ -2753,7 +2860,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 // Only the pages still missing for the requested window: a
                 // resumable listing continues after the rows it holds. A
                 // local recheck can drop a row and cost one more page.
-                let held = self.passthrough_held(&key, &state, filter, options, now)?;
+                let held = self.passthrough_held(
+                    &key,
+                    &state,
+                    filter,
+                    options,
+                    now,
+                    plan.remote.repo_id.as_deref(),
+                )?;
                 next_run.pages = plan.estimated_requests.map(|_| {
                     options
                         .target(filter)
@@ -2770,7 +2884,15 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                         .run
                         .as_ref()
                         .is_some_and(|run| run.pr_pass == plan.remote.has_pr);
-                let recent_pages = (Some(if both { 2 } else { 1 }), Bound::AtLeast);
+                let application_departures = plan.remote.has_applications.is_some()
+                    && !state
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.applications_pass == plan.remote.has_applications);
+                let recent_pages = (
+                    Some(1 + u64::from(both) + u64::from(application_departures)),
+                    Bound::AtLeast,
+                );
                 let (pages, bound) = match next {
                     NextSync::Full => {
                         let probe = is_stale(state.probed_at, self.config.listing_ttl, now);
@@ -2886,7 +3008,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         }
         let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
             || state.short.is_some()
-            || unverified_pr_filter(remote, state))
+            || unverified_pr_filter(remote, state)
+            || unverified_applications(remote, state))
             && state
                 .estimated_requests
                 .is_none_or(|estimate| estimate < remaining);
@@ -3035,7 +3158,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             // prefix or a compatible listing. Select the result again.
             snapshot = self.store.read_snapshot()?;
             let (next_plan, next_key, next_state) =
-                self.listing_plan(program_id, repo_id, filter, options)?;
+                self.listing_plan(program_id, repo_id.clone(), filter, options)?;
             let completed_since_selection = next_state.as_of.is_some()
                 && next_state.run.is_none()
                 && (next_key != key
@@ -3066,18 +3189,18 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         plan.max_requests = self.config.max_requests;
         let cached_count = matches.len();
         // Whether a user's single `--repo` scope holds any issue of it.
-        let own_rows = matches.iter().any(|issue| {
-            repo_name(issue).is_some_and(|name| {
-                filter
-                    .repos
-                    .iter()
-                    .any(|repo| repo.eq_ignore_ascii_case(name))
-            })
-        });
-        matches.retain(|issue| filter.matches(issue, state.pr_verified, now));
+        let own_rows = matches
+            .iter()
+            .any(|issue| filter.matches_repo(issue, repo_id.as_deref()));
+        matches.retain(|issue| filter.matches(issue, state.pr_verified, now, repo_id.as_deref()));
         let as_of = state.visible_as_of();
         let unverified_pr = as_of.is_some() && !state.pr_verified;
         let unverified_pr = filter.has_pr.filter(|_| unverified_pr);
+        let unverified_apps = unverified_applications(&plan.remote, &state);
+        if unverified_apps {
+            partial = true;
+            warnings.push("this older cached listing may include issues that left the application filter; rerun online with --fresh --full to verify".into());
+        }
         if let Some(has_pr) = unverified_pr {
             partial = true;
             let (name, effect) = pr_filter_words(has_pr);
@@ -3122,7 +3245,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             };
         partial |= unread;
         let mut deferred = false;
-        let mut total_exact = unverified_pr.is_none();
+        let mut total_exact = unverified_pr.is_none() && !unverified_apps;
         if let Some((listed, total)) = state.short {
             partial = true;
             total_exact = false;
@@ -3306,7 +3429,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             } else {
                 as_of
             };
-            let verified = plan.remote.has_pr.is_none() || state.pr_verified;
+            let verified = (plan.remote.has_pr.is_none() || state.pr_verified)
+                && !unverified_applications(&plan.remote, &state);
             let rank = (verified, observed, std::cmp::Reverse(key));
             if state.run.is_none() {
                 complete.push((rank, state));
@@ -3586,7 +3710,9 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             Mode::Passthrough => {
                 is_old
                     || (state.run.is_some()
-                        && (self.matches(key, state, filter, now)?.len() as u64)
+                        && (self
+                            .matches(key, state, filter, now, plan.remote.repo_id.as_deref())?
+                            .len() as u64)
                             < options.target(filter))
             }
         })
@@ -3598,10 +3724,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         state: &ScopeState,
         filter: &Filter,
         now: DateTime<Utc>,
+        repo_id: Option<&str>,
     ) -> Result<Vec<Value>> {
         let mut issues = self.store.scope_issues(key, state.visible_generation())?;
         // Only page listings, which always carry the PR predicate, ask.
-        issues.retain(|issue| filter.matches(issue, true, now));
+        issues.retain(|issue| filter.matches(issue, true, now, repo_id));
         Ok(issues)
     }
 
@@ -3622,6 +3749,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         filter: &Filter,
         options: ListingOptions,
         now: DateTime<Utc>,
+        repo_id: Option<&str>,
     ) -> Result<u64> {
         let stale =
             options
@@ -3634,7 +3762,7 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             .store
             .scope_issues(key, run.generation)?
             .iter()
-            .filter(|issue| filter.matches(issue, true, now))
+            .filter(|issue| filter.matches(issue, true, now, repo_id))
             .map(record_id)
             .map(|id| id.map(str::to_owned))
             .collect::<Result<_>>()?;
@@ -3662,7 +3790,10 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 .allows_fetch(state.visible_as_of(), self.config.listing_ttl, now);
         let target = options.target(filter);
         let add_matches = |ids: &mut HashSet<String>, rows: Vec<Value>| -> Result<()> {
-            for issue in rows.iter().filter(|issue| filter.matches(issue, true, now)) {
+            for issue in rows
+                .iter()
+                .filter(|issue| filter.matches(issue, true, now, remote.repo_id.as_deref()))
+            {
                 ids.insert(record_id(issue)?.to_owned());
             }
             Ok(())
@@ -3753,7 +3884,8 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
             // filter verified, whenever it fits.
             let auto_full = (is_stale(state.full_at, self.config.full_interval, now)
                 || state.short.is_some()
-                || unverified_pr_filter(remote, state))
+                || unverified_pr_filter(remote, state)
+                || unverified_applications(remote, state))
                 && state
                     .estimated_requests
                     .is_none_or(|estimate| estimate < self.remaining());
@@ -3824,14 +3956,14 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         // prLink=null even for hasPr=true, so a scope with a PR predicate needs
         // both partitions of the same update window. Never reuse a legacy broad
         // cursor for a partition.
-        if let Some(has_pr) = remote.has_pr.filter(|_| {
-            state
-                .run
-                .as_ref()
-                .is_some_and(|run| run.kind == ScanKind::Incremental && run.pr_pass.is_none())
+        if state.run.as_ref().is_some_and(|run| {
+            run.kind == ScanKind::Incremental
+                && ((remote.has_pr.is_some() && run.pr_pass.is_none())
+                    || (remote.has_applications.is_some() && run.applications_pass.is_none()))
         }) {
             let mut scan = Scan::new(ScanKind::Incremental, state);
-            scan.pr_pass = Some(!has_pr);
+            scan.pr_pass = remote.has_pr.map(|v| !v);
+            scan.applications_pass = remote.has_applications.map(|v| !v);
             state.run = Some(scan);
         }
         let mut incremental = RemoteQuery {
@@ -3842,7 +3974,12 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
         };
         while let Some(run) = &state.run {
             let query = if run.kind == ScanKind::Incremental {
-                incremental.has_pr = run.pr_pass;
+                incremental.has_applications = run.applications_pass;
+                incremental.has_pr = if run.applications_pass == remote.has_applications {
+                    run.pr_pass
+                } else {
+                    None
+                };
                 &incremental
             } else {
                 remote
@@ -3934,19 +4071,21 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 bail!("Wave returned a repeated cursor for this scope");
             }
         }
-        if run.pr_pass.is_some() && run.pr_pass != remote.has_pr {
+        let app_departure =
+            run.applications_pass.is_some() && run.applications_pass != remote.has_applications;
+        if app_departure || (run.pr_pass.is_some() && run.pr_pass != remote.has_pr) {
             if next.is_none() {
-                run.pr_pass = remote.has_pr;
+                if app_departure {
+                    run.applications_pass = remote.has_applications;
+                } else {
+                    run.pr_pass = remote.has_pr;
+                }
                 run.seen_cursors.clear();
             }
             run.cursor = next;
-            return self.store.commit_pr_departures(
-                key,
-                &remote.program_id,
-                &page.data,
-                state,
-                now,
-            );
+            return self
+                .store
+                .commit_departures(key, &remote.program_id, &page.data, state, now);
         }
         // An incremental scan reads a broader query, whose count is not the scope's.
         if run.kind != ScanKind::Incremental {
@@ -3984,6 +4123,11 @@ impl<'a, S: WaveSource + ?Sized> Engine<'a, S> {
                 } else {
                     (short, None)
                 };
+            }
+            if remote.has_applications.is_some()
+                && (run.kind == ScanKind::Full || state.full_at == state.as_of)
+            {
+                state.applications_verified = true;
             }
             state.generation = generation;
             state.as_of = if run.kind == ScanKind::Pass {
@@ -4137,6 +4281,15 @@ fn unverified_pr_filter(remote: &RemoteQuery, state: &ScopeState) -> bool {
     remote.has_pr.is_some() && state.as_of.is_some() && !state.pr_verified
 }
 
+// A legacy full sync is complete. Legacy incremental scans after that
+// could not observe departures older than the next overlap window.
+fn unverified_applications(remote: &RemoteQuery, state: &ScopeState) -> bool {
+    remote.has_applications.is_some()
+        && !state.applications_verified
+        && state.full_at.is_some()
+        && state.full_at != state.as_of
+}
+
 /// Whether a scan that is not continued makes way for a new one: a full
 /// refresh restarts an incremental scan, and one from before the PR
 /// partitions has a cursor for neither of them.
@@ -4226,7 +4379,7 @@ impl IssueReference {
     }
 }
 
-fn is_uuid(value: &str) -> bool {
+pub(crate) fn is_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
