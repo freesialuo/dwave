@@ -283,11 +283,7 @@ fn valid_github_body(key: &str, text: &str) -> bool {
         body.get("health")
             .is_some_and(|v| v.is_null() || crate::health::RepoHealth::deserialize(v).is_ok())
     } else if key.starts_with("applied:comments:") {
-        body.get("applied_at").is_some_and(|v| {
-            v.is_null()
-                || v.as_str()
-                    .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
-        })
+        crate::applied::CommentDates::from_cache(&body).is_ok()
     } else {
         crate::github::valid_cached_page(key, &body)
     }

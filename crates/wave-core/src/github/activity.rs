@@ -244,6 +244,35 @@ fn activity_key(repo: &str, number: u64) -> Result<String> {
     Ok(format!("activity:v1:{}#{number}", valid_repo(repo)?))
 }
 
+/// The dated application comments from a previous activity/timeline read.
+pub(crate) fn cached_applicant_dates(
+    store: &Store,
+    repo: &str,
+    number: u64,
+    login: &str,
+) -> Result<Option<(crate::applied::CommentDates, DateTime<Utc>)>> {
+    let Some(page) = read_cache(store, &activity_key(repo, number)?)? else {
+        return Ok(None);
+    };
+    let history: History = serde_json::from_value(page.body)?;
+    let Some(evidence) = history.timeline_evidence else {
+        return Ok(None);
+    };
+    let dates = evidence
+        .applications
+        .into_iter()
+        .filter(|app| app.login.eq_ignore_ascii_case(login) && app.at <= page.fetched_at)
+        .map(|app| app.at)
+        .collect();
+    Ok(Some((
+        crate::applied::CommentDates {
+            dates,
+            complete: !history.applications_truncated,
+        },
+        page.fetched_at,
+    )))
+}
+
 /// Cache the assignment timeline and application dates of a GraphQL Issue
 /// node with the same coverage rules as a live activity check.
 pub fn cache_activity(

@@ -268,6 +268,27 @@ fn applied_lists_cached_applications_with_wave_details_and_limits() {
     assert_eq!(summary["window"], Value::Null);
     assert_eq!(out["meta"]["partial"], false);
 
+    // The legacy direct check only gives the first application. A complete
+    // comment history confirms there were no repeats in the later windows.
+    for (repo, number, date) in [
+        ("org/project", 4, "2026-12-03T10:00:00Z"),
+        ("other/repo", 7, "2026-11-10T10:00:00Z"),
+    ] {
+        let history = json!({
+            "timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage":false}},
+            "comments": {"nodes":[{"author":{"login":LOGIN,"__typename":"User"},
+                        "createdAt":date, "body":"has applied to work on this issue"}],
+                        "pageInfo":{"hasPreviousPage":false}}
+        });
+        wave_core::github::activity::cache_activity(
+            &fixture.store(),
+            repo,
+            number,
+            &history,
+            Utc::now(),
+        )
+        .unwrap();
+    }
     // Wave 2 runs through December: the November application is out.
     let wave = envelope(
         &fixture.run(&["--offline", "--json", "applied", "--wave", "2"]),
@@ -1686,6 +1707,55 @@ fn exclude_applied_leaves_out_applications_and_fills_the_page() {
 }
 
 #[test]
+fn exclude_applied_pages_include_all_eligible_rows_despite_state_drift() {
+    let fixture = seeded("exclude-state-drift");
+    let store = fixture.store();
+    let now = Utc::now();
+    cache_applications(
+        &store,
+        LOGIN,
+        &[application("org/project", 5, "closed", &[])],
+        now,
+    )
+    .unwrap();
+    for number in 1..=5 {
+        cache_comment_check(
+            &store,
+            LOGIN,
+            "org/project",
+            number,
+            (number == 5).then_some(now),
+            now,
+        )
+        .unwrap();
+    }
+    let list = |flags: &[&str]| {
+        let mut args = vec![
+            "--offline",
+            "--json",
+            "issues",
+            "--preset",
+            "unassigned",
+            "--exclude-applied",
+        ];
+        args.extend(flags);
+        let report = envelope(&fixture.run(&args), 0);
+        assert_eq!(report["meta"]["partial"], false);
+        report["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["gitHubIssueNumber"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = list(&["--limit", "2"]);
+    let last = list(&["--limit", "2", "--page", "2"]);
+    assert_eq!(first, [4, 3]);
+    assert_eq!(last, [2, 1]);
+    assert_eq!([first, last].concat(), list(&["--all"]));
+}
+
+#[test]
 fn exclude_applied_explain_states_the_github_requests_without_making_any() {
     let fixture = seeded("exclude-applied-explain");
     let explain = |extra: &[&str]| {
@@ -1713,6 +1783,25 @@ fn exclude_applied_explain_states_the_github_requests_without_making_any() {
             "comments": 1, "cached": true, "authenticated": true, "login_known": true,
         })
     );
+    // A single unauthenticated issue can consume three REST comment pages.
+    let unauthenticated = envelope(
+        &fixture.run(&[
+            "--json",
+            "issues",
+            "--preset",
+            "unassigned",
+            "--exclude-applied",
+            "--explain",
+            "--limit",
+            "1",
+        ]),
+        0,
+    );
+    let cost = &unauthenticated["data"]["next_run"]["applied"];
+    assert_eq!(cost["authenticated"], false);
+    assert_eq!(cost["comments"], 3);
+    assert_eq!(cost["requests"], 3);
+    assert_eq!(cost["bound"], "at_most");
     let offline = explain(&["--offline"]);
     assert_eq!(offline["data"]["next_run"]["applied"]["requests"], 0);
     let human = fixture
